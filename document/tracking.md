@@ -7,7 +7,7 @@
 
 ## Tổng quan các Phase
 - [x] Phase 1: Làm rõ & chốt Business Requirements
-- [ ] Phase 2: Thảo luận & chốt Kiến trúc / Kỹ thuật (Technical Design)
+- [x] Phase 2: Thảo luận & chốt Kiến trúc / Kỹ thuật (Technical Design)
 - [ ] Phase 3: Lập kế hoạch triển khai chi tiết (Implementation Plan)
 - [ ] Phase 4: Implement & Verify từng module
 - [ ] Phase 5: Kiểm thử tích hợp, Review & Nghiệm thu
@@ -19,3 +19,5 @@
 | 1 | Phase 1 | Chốt quy tắc làm việc & trao đổi làm rõ Business Requirements với user | Orchestrator + User | Hội thoại chốt yêu cầu | `[x]` Done |
 | 2 | Phase 1 | Tạo tài liệu Business Requirements và khởi tạo Tracking Log | `@fixer` | `document/business-requirements.md`, `document/tracking.md` | `[x]` Done |
 | 3 | Phase 1 | Di chuyển project vào `job-market-listener/`, khởi tạo Git local và cập nhật quy tắc commit | `@fixer` | `job-market-listener/`, `.git/`, `document/tracking.md` | `[x]` Done |
+| 4 | Phase 2 | Thảo luận kỹ thuật với user; thiết kế kiến trúc hệ thống và schema PostgreSQL + pgvector | `@architect`, `@db-reviewer` | Kiến trúc Go/React/Docker & SQL DDL | `[x]` Done |
+| 5 | Phase 2 | Tổng hợp tài liệu Technical Design và cập nhật Tracking Log | `@fixer` | `document/technical-design.md`, `document/tracking.md` | `[x]` Done |
