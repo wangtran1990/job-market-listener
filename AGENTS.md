@@ -8,12 +8,12 @@
 
 ## 2. Ràng buộc Kỹ thuật & Kiến trúc (trích từ `document/technical-design.md`)
 - **Stack công nghệ**:
-  - Backend: Go 1.22+ (`net/http` ServeMux, `pgx/v5`, `pgvector-go`, `goose` embed migrations, `go-rod` + `go-rod/stealth` lazy fallback, `golang.org/x/time/rate`, `log/slog`, custom OpenAI-compatible HTTP client).
-  - Frontend: React + Vite + TypeScript + TanStack Query + React Router + Recharts (build static và phục vụ từ Go).
-  - Database: PostgreSQL 16 (`pgvector >= 0.8.0`, `pg_trgm`).
+  - Backend: Go 1.27 (`net/http` ServeMux, `pgx/v5`, `pgvector-go`, `goose` embed migrations, `go-rod` + `go-rod/stealth` lazy fallback, `golang.org/x/time/rate`, `log/slog`, custom OpenAI-compatible HTTP client).
+  - Frontend: React 19 + Vite 8 + TypeScript 7 + TanStack Query 5 + React Router 8 (`react-router`) + Recharts 3 (build static và phục vụ từ Go).
+  - Database: PostgreSQL 18 (`pgvector 0.8.7`, `pg_trgm`).
 - **Mô hình triển khai**:
   - 1 binary Go duy nhất `jml` (`serve | crawl | reprocess | migrate`).
-  - 2 Docker containers: `db` (`pgvector/pgvector:pg16`) và `app` (runtime `debian-slim` kèm `chromium`, `poppler-utils`).
+  - 2 Docker containers: `db` (`pgvector/pgvector:pg18-trixie`) và `app` (builder `node:26-trixie-slim` + `golang:1.27-trixie`, runtime `debian:trixie-slim` kèm `chromium`, `poppler-utils`).
 - **Dependency Rules**:
   - `internal/store` và `internal/llm` là **leaf packages** (không import ngược các package nghiệp vụ khác).
   - Chỉ định nghĩa duy nhất interface `crawler.Source` cho các adapter nguồn dữ liệu; không tạo interface dư thừa.

@@ -17,10 +17,10 @@ Hệ thống thu thập, chuẩn hóa và phân tích thị trường việc là
 - **Ops Panel**: Theo dõi lịch sử crawl, trạng thái hàng đợi xử lý, ngân sách token LLM, bật/tắt nguồn và retry job lỗi.
 
 ## Tech Stack & Cấu trúc thư mục
-- **Backend**: Go 1.22+ (`net/http`, `pgx/v5`, `pgvector-go`, `goose`, `go-rod`), 1 binary `jml`.
-- **Database**: PostgreSQL 16 + `pgvector` + `pg_trgm`.
-- **Frontend**: React + Vite + TypeScript + TanStack Query + React Router + Recharts.
-- **Triển khai**: Docker Compose (2 containers: `db` và `app`).
+- **Backend**: Go 1.27 (`net/http`, `pgx/v5`, `pgvector-go`, `goose`, `go-rod`), 1 binary `jml`.
+- **Database**: PostgreSQL 18 + `pgvector 0.8.7` + `pg_trgm`.
+- **Frontend**: React 19 + Vite 8 + TypeScript 7 + TanStack Query 5 + React Router 8 (`react-router`) + Recharts 3 (Node.js 26 LTS).
+- **Triển khai**: Docker Compose (2 containers: `db` `pgvector/pgvector:pg18-trixie` và `app` `debian:trixie-slim`).
 
 ```text
 job-market-listener/

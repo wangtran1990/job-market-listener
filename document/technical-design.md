@@ -3,17 +3,35 @@
 ## 1. Nguyên tắc & Stack công nghệ
 - **Kiến trúc tổng thể**: 1 binary Go duy nhất (`jml`) với các subcommand `serve | crawl | reprocess | migrate`. Không sử dụng message broker riêng, không tách microservice.
 - **Triển khai Docker (2 containers)**:
-  - `db`: `pgvector/pgvector:pg16` (PostgreSQL 16 + `pgvector >= 0.8.0` + `pg_trgm`).
-  - `app`: Multi-stage build (build React/Vite TS -> build Go binary -> runtime `debian:bookworm-slim` cài sẵn `chromium` và `poppler-utils`).
+  - `db`: `pgvector/pgvector:pg18-trixie` (PostgreSQL 18 + `pgvector 0.8.7` + `pg_trgm`).
+  - `app`: Multi-stage build (`node:26-trixie-slim` build React/Vite TS -> `golang:1.27-trixie` build Go binary -> runtime `debian:trixie-slim` cài sẵn `chromium` và `poppler-utils`).
   - Bảo mật & tài nguyên: Bind `127.0.0.1:8080:8080`, cấu hình `shm_size: 1gb` cho Chromium, bảo vệ các endpoint quản trị bằng `ADMIN_TOKEN` (tùy chọn tắt ở môi trường dev).
-- **Backend (Go 1.22+)**:
-  - HTTP router: `net/http` (`ServeMux` chuẩn Go 1.22+).
+- **Backend (Go 1.27)**:
+  - HTTP router: `net/http` (`ServeMux` chuẩn Go).
   - Database: `pgx/v5`, `pgvector-go`, `goose` (nhúng SQL migrations qua `embed`).
   - Crawling & Rate limit: `go-rod` + `go-rod/stealth` (khởi tạo lazy khi gặp Cloudflare/anti-bot), `golang.org/x/time/rate`, `log/slog`.
   - AI/LLM: Custom OpenAI-compatible HTTP client (~150 LOC) dùng `net/http` chuẩn, hỗ trợ OpenRouter hoặc các provider tương thích OpenAI.
 - **Frontend**:
-  - React + Vite + TypeScript + TanStack Query + React Router + Recharts.
+  - React 19 + Vite 8 + TypeScript 7 + TanStack Query 5 + React Router 8 (`react-router` unified package) + Recharts 3.
   - Build thành static assets và phục vụ trực tiếp từ Go binary (`embed.FS`).
+
+### Bảng phiên bản chuẩn (Pinned Stable Targets)
+| Thành phần | Phiên bản / Docker Tag | Ghi chú |
+| :--- | :--- | :--- |
+| Go | `1.27.4` (`golang:1.27-trixie`) | Builder image |
+| PostgreSQL + pgvector | `18` + `0.8.7` (`pgvector/pgvector:pg18-trixie`) | Database + `pg_trgm` |
+| Runtime Base Image | `debian:trixie-slim` | Kèm `chromium`, `poppler-utils` |
+| Node.js (LTS) | `26.14.0` (`node:26-trixie-slim`) | Frontend builder |
+| `pgx/v5` | `v5.13.x` | `github.com/jackc/pgx/v5` |
+| `pgvector-go` | `v0.4.1` | `github.com/pgvector/pgvector-go` |
+| `goose` | `v3.30.2` | `github.com/pressly/goose/v3` |
+| `go-rod` / `stealth` | `v0.116.2` / `v0.4.9` | `github.com/go-rod/rod`, `stealth` |
+| `react` | `19.2.8` | Kèm `react-is` nếu Recharts yêu cầu |
+| `vite` / `@vitejs/plugin-react` | `8.4.1` / `6.2.1` | Bundler |
+| `typescript` | `7.0.2` | Type-checking |
+| `@tanstack/react-query` | `5.105.0` | Server state & caching |
+| `react-router` | `8.5.2` | Unified package (không dùng `react-router-dom`) |
+| `recharts` | `3.11.3` | Biểu đồ Dashboard |
 
 ---
 
@@ -60,7 +78,7 @@ job-market-listener/
 
 ---
 
-## 3. Cơ sở dữ liệu (PostgreSQL 16 + `pgvector >= 0.8.0` + `pg_trgm`)
+## 3. Cơ sở dữ liệu (PostgreSQL 18 + `pgvector 0.8.7` + `pg_trgm`)
 
 Hệ thống sử dụng đúng **6 bảng cốt lõi** sau:
 
