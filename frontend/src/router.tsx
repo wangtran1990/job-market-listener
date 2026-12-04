@@ -1,13 +1,8 @@
 import { BrowserRouter, Routes, Route } from "react-router";
-
-function PagePlaceholder({ title }: { title: string }) {
-  return (
-    <main>
-      <h1>{title}</h1>
-      <p>Page under construction — @designer will build the full UI next.</p>
-    </main>
-  );
-}
+import { Dashboard } from "./pages/Dashboard";
+import { JobExplorer } from "./pages/JobExplorer";
+import { CVMatch } from "./pages/CVMatch";
+import { Ops } from "./pages/Ops";
 
 /**
  * Application router. Uses the unified `react-router` package (v8), NOT
@@ -17,10 +12,10 @@ export function Router() {
   return (
     <BrowserRouter>
       <Routes>
-        <Route path="/" element={<PagePlaceholder title="Dashboard" />} />
-        <Route path="/jobs" element={<PagePlaceholder title="Job Explorer" />} />
-        <Route path="/cv-match" element={<PagePlaceholder title="CV Match" />} />
-        <Route path="/ops" element={<PagePlaceholder title="Ops" />} />
+        <Route path="/" element={<Dashboard />} />
+        <Route path="/jobs" element={<JobExplorer />} />
+        <Route path="/cv-match" element={<CVMatch />} />
+        <Route path="/ops" element={<Ops />} />
       </Routes>
     </BrowserRouter>
   );

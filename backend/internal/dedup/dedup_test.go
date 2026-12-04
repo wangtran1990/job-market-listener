@@ -158,7 +158,7 @@ func TestRunTier3(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := &mockLLM{responses: []string{tc.response}}
 			v, c, r := RunTier3(context.Background(), Posting{ID: 1, Title: "Go Dev", Company: "C", City: "HCM", Body: "x"},
-				CanonicalJob{ID: 2, Title: "Go Dev", Company: "C", City: "HCM", Summary: "y"}, m)
+				CanonicalJob{ID: 2, Title: "Go Dev", Company: "C", City: "HCM", Summary: "y"}, 0.42, 0.81, m)
 			if v != tc.wantVerdict {
 				t.Errorf("verdict = %q, want %q", v, tc.wantVerdict)
 			}
@@ -179,7 +179,7 @@ func TestRunTier3CacheHitNoLLMCall(t *testing.T) {
 	// This test documents that the pipeline (not dedup) handles caching.
 	// dedup.RunTier3 always calls the LLM; cache logic lives in pipeline.
 	m := &mockLLM{responses: []string{`{"verdict": "distinct", "confidence": 1.0, "reason": "clear"}`}}
-	v, _, _ := RunTier3(context.Background(), Posting{ID: 1}, CanonicalJob{ID: 2}, m)
+	v, _, _ := RunTier3(context.Background(), Posting{ID: 1}, CanonicalJob{ID: 2}, 0.0, 0.0, m)
 	if v != "distinct" {
 		t.Errorf("verdict = %q", v)
 	}

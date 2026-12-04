@@ -86,7 +86,7 @@ func Decide(candidates []store.DedupCandidate) (action string, targetID *int64, 
 // the verdict, confidence, and reason. The caller (pipeline) is responsible for
 // checking the dedup_decisions cache before invoking this and for saving the
 // result afterwards.
-func RunTier3(ctx context.Context, posting Posting, candidate CanonicalJob, llm LLMClient) (verdict string, confidence float64, reason string) {
+func RunTier3(ctx context.Context, posting Posting, candidate CanonicalJob, titleSim, vecSim float64, llm LLMClient) (verdict string, confidence float64, reason string) {
 	system, err := prompts.FS.ReadFile("dedup_adjudicate.txt")
 	if err != nil {
 		return "uncertain", 0, fmt.Sprintf("prompt load failed: %v", err)
@@ -97,7 +97,7 @@ func RunTier3(ctx context.Context, posting Posting, candidate CanonicalJob, llm 
 			"title_similarity: %.3f\nvector_similarity: %.3f\n",
 		posting.ID, posting.Title, posting.Company, posting.City, posting.Body,
 		candidate.ID, candidate.Title, candidate.Company, candidate.City, candidate.Summary,
-		0.0, 0.0,
+		titleSim, vecSim,
 	)
 	content, _, err := llm.Chat(ctx, "extract", string(system), user, true)
 	if err != nil {

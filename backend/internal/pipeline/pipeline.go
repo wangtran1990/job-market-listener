@@ -146,7 +146,7 @@ func (p *Pipeline) processItem(ctx context.Context, j store.JobPosting) error {
 	}
 
 	var metrics store.ExtractedMetrics
-	if err := json.Unmarshal([]byte(content), &metrics); err != nil {
+	if err := json.Unmarshal([]byte(trimJSONFence(content)), &metrics); err != nil {
 		return p.fail(ctx, j.ID, fmt.Sprintf("invalid extract JSON: %v", err))
 	}
 
@@ -274,7 +274,7 @@ func (p *Pipeline) tier3(ctx context.Context, j store.JobPosting, candidates []s
 			City:    "",
 			Summary: orEmpty(cand.Summary),
 		}
-		verdict, confidence, reason = dedup.RunTier3(ctx, dp, dc, p.llm)
+		verdict, confidence, reason = dedup.RunTier3(ctx, dp, dc, float64(cand.TitleSim), float64(cand.VecSim), p.llm)
 		if err := p.store.SaveDedupDecision(ctx, store.DedupDecision{
 			JobPostingID:         j.ID,
 			CandidateCanonicalID: cand.CanonicalJobID,
@@ -373,6 +373,16 @@ func float64Ptr(f *float64) float64 {
 		return 0
 	}
 	return *f
+}
+
+// trimJSONFence strips leading ```json / ``` fences and trailing ``` from an
+// LLM JSON response so it can be unmarshalled safely. Pure helper.
+func trimJSONFence(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(s, "```json")
+	s = strings.TrimPrefix(s, "```")
+	s = strings.TrimSuffix(s, "```")
+	return strings.TrimSpace(s)
 }
 
 var _ = time.Second

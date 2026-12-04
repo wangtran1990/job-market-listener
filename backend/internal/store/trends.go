@@ -112,7 +112,7 @@ LIMIT $2
 		if err := rows.Scan(&s.Skill, &s.CurrentCount, &s.PrevCount); err != nil {
 			return nil, fmt.Errorf("scan skill trend: %w", err)
 		}
-		if s.CurrentCount > 0 {
+		if s.PrevCount > 0 {
 			pct := float64(s.CurrentCount-s.PrevCount) / float64(s.PrevCount) * 100
 			s.PctChange = &pct
 		}

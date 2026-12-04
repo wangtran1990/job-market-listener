@@ -287,3 +287,24 @@ func TestPipelineSuccessPath(t *testing.T) {
 		t.Errorf("chat=%d embed=%d, want 1/1", ll.chatCalls, ll.embedCalls)
 	}
 }
+
+func TestTrimJSONFence(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "plain json", in: `{"a":1}`, want: `{"a":1}`},
+		{name: "json fence", in: "```json\n{\"a\":1}\n```", want: `{"a":1}`},
+		{name: "bare fence", in: "```\n{\"a\":1}\n```", want: `{"a":1}`},
+		{name: "no fence", in: "  {\"a\":1}  ", want: `{"a":1}`},
+		{name: "empty", in: "", want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := trimJSONFence(tc.in); got != tc.want {
+				t.Errorf("trimJSONFence(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

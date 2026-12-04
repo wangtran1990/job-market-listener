@@ -75,7 +75,8 @@ CREATE TABLE canonical_jobs (
     ),
     CONSTRAINT chk_canonical_exp_range CHECK (
         exp_years_min IS NULL OR exp_years_max IS NULL OR exp_years_min <= exp_years_max
-    )
+    ),
+    CONSTRAINT chk_canonical_seen CHECK (first_seen_at <= last_seen_at)
 );
 
 CREATE INDEX idx_canonical_posted_at ON canonical_jobs (posted_at DESC NULLS LAST);
@@ -117,6 +118,7 @@ CREATE TABLE job_postings (
     posted_at           TIMESTAMPTZ,
     first_seen_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_seen_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT chk_postings_seen CHECK (first_seen_at <= last_seen_at),
     CONSTRAINT uq_job_postings_source_id UNIQUE (source, source_job_id)
 );
 
