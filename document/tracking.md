@@ -21,3 +21,4 @@
 | 3 | Phase 1 | Di chuyển project vào `job-market-listener/`, khởi tạo Git local và cập nhật quy tắc commit | `@fixer` | `job-market-listener/`, `.git/`, `document/tracking.md` | `[x]` Done |
 | 4 | Phase 2 | Thảo luận kỹ thuật với user; thiết kế kiến trúc hệ thống và schema PostgreSQL + pgvector | `@architect`, `@db-reviewer` | Kiến trúc Go/React/Docker & SQL DDL | `[x]` Done |
 | 5 | Phase 2 | Tổng hợp tài liệu Technical Design và cập nhật Tracking Log | `@fixer` | `document/technical-design.md`, `document/tracking.md` | `[x]` Done |
+| 6 | Phase 2 | Tạo `AGENTS.md` và `README.md` ghi lại thông tin & quy tắc dự án | `@fixer` | `AGENTS.md`, `README.md`, `document/tracking.md` | `[x]` Done |
