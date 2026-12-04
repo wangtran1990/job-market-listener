@@ -1,0 +1,15 @@
+.git
+.env
+.env.*
+!.env.example
+document
+node_modules
+frontend/node_modules
+frontend/dist
+backend/internal/api/dist/*
+!backend/internal/api/dist/.gitkeep
+!backend/internal/api/dist/index.html
+jml
+backend/jml
+.DS_Store
+Thumbs.db

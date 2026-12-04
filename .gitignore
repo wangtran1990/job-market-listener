@@ -1,0 +1,26 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies & build outputs
+node_modules/
+frontend/dist/
+backend/internal/api/dist/*
+!backend/internal/api/dist/.gitkeep
+!backend/internal/api/dist/index.html
+
+# Binaries & test artifacts
+jml
+backend/jml
+*.exe
+*.out
+coverage.txt
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

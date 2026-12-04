@@ -1,0 +1,282 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// UpsertPosting implements Tier 1 deterministic upsert (§3.2 pattern 1).
+// When content_hash is unchanged, extracted_metrics / extraction_status are preserved.
+// When content_hash changes, extraction_status and dedup_status reset to 'pending'.
+func (s *Store) UpsertPosting(ctx context.Context, p JobPosting) (id int64, isNew bool, changed bool, err error) {
+	rawPayload := p.RawPayload
+	if len(rawPayload) == 0 {
+		rawPayload = json.RawMessage(`{}`)
+	}
+	const q = `
+WITH existing AS (
+    SELECT id, content_hash
+    FROM job_postings
+    WHERE source = $1 AND source_job_id = $2
+),
+upserted AS (
+    INSERT INTO job_postings (
+        source, source_job_id, last_crawl_run_id, url, url_norm,
+        content_hash, raw_payload, raw_title, company_raw, company_norm, city, posted_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+    ON CONFLICT (source, source_job_id) DO UPDATE SET
+        last_crawl_run_id  = EXCLUDED.last_crawl_run_id,
+        url                = EXCLUDED.url,
+        url_norm           = EXCLUDED.url_norm,
+        last_seen_at       = now(),
+        posted_at          = COALESCE(EXCLUDED.posted_at, job_postings.posted_at),
+        raw_title          = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                  THEN EXCLUDED.raw_title ELSE job_postings.raw_title END,
+        company_raw        = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                  THEN EXCLUDED.company_raw ELSE job_postings.company_raw END,
+        company_norm       = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                  THEN EXCLUDED.company_norm ELSE job_postings.company_norm END,
+        city               = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                  THEN EXCLUDED.city ELSE job_postings.city END,
+        content_hash       = EXCLUDED.content_hash,
+        raw_payload        = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                  THEN EXCLUDED.raw_payload ELSE job_postings.raw_payload END,
+        extraction_status  = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                  THEN 'pending' ELSE job_postings.extraction_status END,
+        extraction_attempts = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                   THEN 0 ELSE job_postings.extraction_attempts END,
+        dedup_status       = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                  THEN 'pending' ELSE job_postings.dedup_status END
+    RETURNING id
+)
+SELECT u.id, e.id IS NULL, e.content_hash IS DISTINCT FROM $6
+FROM upserted u
+LEFT JOIN existing e ON true
+`
+	err = s.pool.QueryRow(ctx, q,
+		p.Source, p.SourceJobID, p.LastCrawlRunID, p.URL, p.URLNorm,
+		p.ContentHash, rawPayload, p.RawTitle, p.CompanyRaw, p.CompanyNorm, p.City, p.PostedAt,
+	).Scan(&id, &isNew, &changed)
+	if err != nil {
+		return 0, false, false, fmt.Errorf("upsert posting: %w", err)
+	}
+	return id, isNew, changed, nil
+}
+
+func (s *Store) ClaimPendingExtraction(ctx context.Context, limit int) ([]JobPosting, error) {
+	const q = `
+UPDATE job_postings
+SET extraction_status = 'processing'
+WHERE id IN (
+    SELECT id FROM job_postings
+    WHERE extraction_status = 'pending'
+    ORDER BY id
+    FOR UPDATE SKIP LOCKED
+    LIMIT $1
+)
+RETURNING id, source, source_job_id, canonical_job_id, last_crawl_run_id,
+          url, url_norm, content_hash, raw_payload, raw_title, company_raw,
+          company_norm, city, extraction_version, extraction_status,
+          extraction_attempts, extraction_error, extracted_at, dedup_status,
+          posted_at, first_seen_at, last_seen_at
+`
+	rows, err := s.pool.Query(ctx, q, limit)
+	return s.scanPostings(ctx, rows, err)
+}
+
+func (s *Store) MarkExtracted(ctx context.Context, id int64, metrics ExtractedMetrics, version int) error {
+	metricsJSON, err := json.Marshal(metrics)
+	if err != nil {
+		return fmt.Errorf("marshal metrics: %w", err)
+	}
+	const q = `
+UPDATE job_postings
+SET extraction_status = 'done',
+    extracted_at = now(),
+    extracted_metrics = $2,
+    extraction_version = $3
+WHERE id = $1
+`
+	if _, err := s.pool.Exec(ctx, q, id, metricsJSON, version); err != nil {
+		return fmt.Errorf("mark extracted: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) MarkExtractFailed(ctx context.Context, id int64, errMsg string, maxAttempts int) error {
+	const q = `
+UPDATE job_postings
+SET extraction_attempts = extraction_attempts + 1,
+    extraction_error = $2,
+    extraction_status = CASE WHEN extraction_attempts + 1 >= $3 THEN 'dead' ELSE 'pending' END
+WHERE id = $1
+`
+	if _, err := s.pool.Exec(ctx, q, id, errMsg, maxAttempts); err != nil {
+		return fmt.Errorf("mark extract failed: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) ClaimPendingDedup(ctx context.Context, limit int) ([]JobPosting, error) {
+	const q = `
+UPDATE job_postings
+SET dedup_status = 'processing'
+WHERE id IN (
+    SELECT id FROM job_postings
+    WHERE extraction_status = 'done' AND dedup_status = 'pending'
+    ORDER BY id
+    FOR UPDATE SKIP LOCKED
+    LIMIT $1
+)
+RETURNING id, source, source_job_id, canonical_job_id, last_crawl_run_id,
+          url, url_norm, content_hash, raw_payload, raw_title, company_raw,
+          company_norm, city, extraction_version, extraction_status,
+          extraction_attempts, extraction_error, extracted_at, dedup_status,
+          posted_at, first_seen_at, last_seen_at
+`
+	rows, err := s.pool.Query(ctx, q, limit)
+	return s.scanPostings(ctx, rows, err)
+}
+
+func (s *Store) MarkDedupResult(ctx context.Context, postingID int64, canonicalID *int64, status string) error {
+	const q = `
+UPDATE job_postings
+SET canonical_job_id = $2,
+    dedup_status = $3
+WHERE id = $1
+`
+	if _, err := s.pool.Exec(ctx, q, postingID, canonicalID, status); err != nil {
+		return fmt.Errorf("mark dedup result: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) RetryDead(ctx context.Context) (int64, error) {
+	const q = `
+UPDATE job_postings
+SET extraction_status = 'pending',
+    extraction_attempts = 0,
+    extraction_error = NULL,
+    dedup_status = 'pending'
+WHERE extraction_status = 'dead'
+`
+	cmd, err := s.pool.Exec(ctx, q)
+	if err != nil {
+		return 0, fmt.Errorf("retry dead: %w", err)
+	}
+	return cmd.RowsAffected(), nil
+}
+
+func (s *Store) GetPipelineStatus(ctx context.Context, dailyBudget int64) (PipelineStatus, error) {
+	const q = `
+SELECT
+    COUNT(*) FILTER (WHERE extraction_status = 'pending') AS pending,
+    COUNT(*) FILTER (WHERE extraction_status = 'processing') AS processing,
+    COUNT(*) FILTER (WHERE extraction_status = 'done') AS done,
+    COUNT(*) FILTER (WHERE extraction_status = 'failed') AS failed,
+    COUNT(*) FILTER (WHERE extraction_status = 'dead') AS dead
+FROM job_postings
+`
+	var st PipelineStatus
+	st.DailyTokenBudget = dailyBudget
+	err := s.pool.QueryRow(ctx, q).Scan(
+		&st.Pending, &st.Processing, &st.Done, &st.Failed, &st.Dead,
+	)
+	if err != nil {
+		return PipelineStatus{}, fmt.Errorf("pipeline status counts: %w", err)
+	}
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	const usageQ = `
+SELECT day, purpose, model, prompt_tokens, completion_tokens, requests
+FROM llm_usage
+WHERE day = $1
+ORDER BY purpose, model
+`
+	rows, err := s.pool.Query(ctx, usageQ, today)
+	if err != nil {
+		return PipelineStatus{}, fmt.Errorf("llm usage today: %w", err)
+	}
+	defer rows.Close()
+	var used int64
+	for rows.Next() {
+		var u LLMUsage
+		if err := rows.Scan(&u.Day, &u.Purpose, &u.Model, &u.PromptTokens, &u.CompletionTokens, &u.Requests); err != nil {
+			return PipelineStatus{}, fmt.Errorf("scan llm usage: %w", err)
+		}
+		used += u.PromptTokens + u.CompletionTokens
+		st.LLMUsage = append(st.LLMUsage, u)
+	}
+	st.DailyTokensUsed = used
+	return st, rows.Err()
+}
+
+func (s *Store) ResetForReprocess(ctx context.Context, since *time.Time) (int64, error) {
+	if since == nil {
+		const q = `
+UPDATE job_postings
+SET extraction_status = 'pending',
+    extraction_attempts = 0
+WHERE extraction_status IN ('failed', 'dead')
+`
+		cmd, err := s.pool.Exec(ctx, q)
+		if err != nil {
+			return 0, fmt.Errorf("reset reprocess: %w", err)
+		}
+		return cmd.RowsAffected(), nil
+	}
+	const q = `
+UPDATE job_postings
+SET extraction_status = 'pending',
+    extraction_attempts = 0
+WHERE extraction_status IN ('failed', 'dead')
+  AND last_seen_at >= $1
+`
+	cmd, err := s.pool.Exec(ctx, q, *since)
+	if err != nil {
+		return 0, fmt.Errorf("reset reprocess: %w", err)
+	}
+	return cmd.RowsAffected(), nil
+}
+
+func (s *Store) scanPostings(ctx context.Context, rows pgx.Rows, err error) ([]JobPosting, error) {
+	if err != nil {
+		return nil, fmt.Errorf("query postings: %w", err)
+	}
+	defer rows.Close()
+	var out []JobPosting
+	for rows.Next() {
+		var p JobPosting
+		var metricsJSON []byte
+		var extractionError sql.NullString
+		var lastSeen sql.NullTime
+		if err := rows.Scan(
+			&p.ID, &p.Source, &p.SourceJobID, &p.CanonicalJobID, &p.LastCrawlRunID,
+			&p.URL, &p.URLNorm, &p.ContentHash, &p.RawPayload, &p.RawTitle,
+			&p.CompanyRaw, &p.CompanyNorm, &p.City, &p.ExtractionVersion,
+			&p.ExtractionStatus, &p.ExtractionAttempts, &extractionError, &p.ExtractedAt,
+			&p.DedupStatus, &p.PostedAt, &p.FirstSeenAt, &lastSeen,
+		); err != nil {
+			return nil, fmt.Errorf("scan posting: %w", err)
+		}
+		if extractionError.Valid {
+			p.ExtractionError = &extractionError.String
+		}
+		if lastSeen.Valid {
+			p.LastSeenAt = lastSeen.Time
+		}
+		if len(metricsJSON) > 0 {
+			var m ExtractedMetrics
+			if err := json.Unmarshal(metricsJSON, &m); err != nil {
+				return nil, fmt.Errorf("unmarshal metrics: %w", err)
+			}
+			p.ExtractedMetrics = &m
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}

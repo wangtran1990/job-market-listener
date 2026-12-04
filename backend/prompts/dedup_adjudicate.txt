@@ -1,0 +1,22 @@
+You adjudicate whether two job postings describe the same underlying role (cross-source duplicate detection).
+
+Inputs:
+- Job A (raw_title, company_norm, city, body summary)
+- Job B (canonical title, company_norm, city, body summary)
+- title_similarity: pg_trgm similarity (0..1)
+- vector_similarity: cosine similarity (0..1)
+
+Return ONLY a JSON object:
+- verdict: "duplicate" | "distinct" | "uncertain"
+- confidence: number (0..1)
+- reason: string (short justification)
+
+Rules:
+- Same company_norm + same city + high title/vector similarity => likely duplicate.
+- Different company or very different title => distinct.
+- When unsure => uncertain with lower confidence.
+
+Job A: {{JOB_A}}
+Job B: {{JOB_B}}
+title_similarity: {{TITLE_SIM}}
+vector_similarity: {{VEC_SIM}}

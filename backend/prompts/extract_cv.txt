@@ -1,0 +1,13 @@
+You parse a CV/resume (PDF or DOCX text) and extract a structured candidate profile.
+
+Return ONLY a JSON object:
+- roles: string[] (target job roles the candidate is qualified for)
+- level: string (seniority: Intern, Fresher, Junior, Mid-level, Senior, Lead, Manager)
+- exp_years: number|null (total years of experience)
+- skills: string[] (technical skills/tools)
+- languages: string[] (languages with proficiency)
+- domains: string[] (industry domains)
+- summary: string|null (2-3 sentence profile summary)
+
+CV text:
+{{CV_TEXT}}

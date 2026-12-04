@@ -25,3 +25,9 @@
 | 7 | Phase 2 | Tra cứu phiên bản stable mới nhất và cập nhật đồng bộ tài liệu kỹ thuật | `@librarian`, `@fixer` | `document/technical-design.md`, `AGENTS.md`, `README.md`, `document/tracking.md` | `[x]` Done |
 | 8 | Phase 3 | Lập kế hoạch triển khai chi tiết (M1–M6 & Phase 5) kèm verification gates | `@planner` | Kế hoạch triển khai chi tiết | `[x]` Done |
 | 9 | Phase 3 | Ghi `document/implementation-plan.md` và cập nhật Tracking Log | `@fixer` | `document/implementation-plan.md`, `document/tracking.md` | `[x]` Done |
+| 10 | Phase 4 | M1: Khởi tạo khung Backend Go, Frontend React/TS, API Contract, Migration 00001 và Docker skeleton | `@go-specialist`, `@ts-specialist`, `@fixer` | `backend/`, `frontend/`, `Dockerfile`, `docker-compose.yml`, `.env.example` | `[x]` Done |
+| 11 | Phase 4 | M2: Verify integration tests store/llm/config/crawler thật trên PostgreSQL 18 container | `@fixer` | `backend/internal/store/store_integration_test.go`, `backend/internal/llm/...` | `[x]` Done |
+| 12 | Phase 4 | M3: Implement 4 crawler adapters + scheduler (Lane B) | `@go-specialist` | `backend/internal/crawler/{vietnamworks,topdev,topcv,itviec}`, `backend/internal/scheduler` | `[x]` Done |
+| 13 | Phase 4 | M4: Core Pipeline, Dedup 3 tầng, Analytics & CV Matching | `@go-specialist` | `backend/internal/dedup/`, `backend/internal/pipeline/`, `backend/internal/analytics/`, `backend/internal/cv/` | `[x]` Done |
+| 14 | Phase 4 | M5: HTTP API handlers, CLI binary wiring, SPA embed, api_test | `@go-specialist` | `backend/internal/api/`, `backend/cmd/jml/main.go` | `[x]` Done |
+| 15 | Phase 4 | M6: Frontend Dashboard 4 màn hình (Dashboard, JobExplorer, CVMatch, Ops) | `@ts-specialist`, `@designer` | `frontend/src/pages/`, `frontend/src/components/`, `frontend/src/router.tsx` | `[x]` Done |
