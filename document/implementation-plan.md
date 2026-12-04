@@ -1,0 +1,140 @@
+# Implementation Plan — Vietnam IT Job Market Listener
+
+## 0. Nguyên tắc chung cho Phase 4
+
+### 0.1. Chiến lược Phiên bản Host vs Docker
+- **Docker / CI target (chuẩn production)**: Pin chính xác phiên bản theo `document/technical-design.md`:
+  - `golang:1.27-trixie` (Go `1.27.4`)
+  - `node:26-trixie-slim` (Node.js `26.14.0`)
+  - `pgvector/pgvector:pg18-trixie` (PostgreSQL `18` + `pgvector 0.8.7` + `pg_trgm`)
+  - `debian:trixie-slim` (kèm `chromium`, `poppler-utils`)
+- **Host phát triển (local)**: Nếu máy host chưa cài Go/pdftotext hoặc chạy phiên bản Node khác (`node v24`), mọi thao tác build, test Go và chạy tích hợp DB/Chromium sẽ thực thi qua Docker container (`docker compose run` / `docker build`) để đảm bảo tính nhất quán tuyệt đối.
+
+### 0.2. Ràng buộc YAGNI & Kiến trúc
+- `internal/store` và `internal/llm` là **leaf packages** (không import các package nghiệp vụ khác).
+- Chỉ định nghĩa 1 interface duy nhất là `crawler.Source`; các module còn lại dùng struct/function cụ thể.
+- Giữ đúng **6 bảng cốt lõi**: `crawl_runs`, `source_configs`, `canonical_jobs`, `job_postings`, `dedup_decisions`, `llm_usage`.
+- Không thêm message broker, OCR, lịch sử nhiều phiên bản CV, multi-user auth/RBAC, OpenAPI codegen hay materialized view.
+- Không trả nguyên văn JD qua API; không lưu file/nội dung CV vào DB.
+
+### 0.3. Sơ đồ phụ thuộc & 3 Lane song song
+Sau khi hoàn thành **M1 (Foundation)**, công việc được chia thành 3 lane song song trước khi hội tụ ở **M5**:
+
+```text
+          ┌──▶ Lane A (@go-specialist): M2 (store, llm, prompts) ──▶ M4 (pipeline, dedup, analytics, cv) ──┐
+M1 ───────┼──▶ Lane B (@go-specialist): M3 (4 crawlers + fetcher + scheduler) ─────────────────────────────┼──▶ M5 (api + cmd/jml)
+          └──▶ Lane C (@ts-specialist + @designer): M6 (Frontend React/Vite 4 màn hình) ───────────────────┘
+```
+
+---
+
+## 1. Kế hoạch chi tiết Phase 4 (Milestones M1–M6)
+
+### M1: Foundation, API Contract & Docker Skeleton
+- **Phụ trách**: `@fixer` + `@go-specialist` + `@ts-specialist`
+- **Phụ thuộc**: Không (bước đầu tiên của Phase 4)
+- **Phạm vi file**:
+  - `backend/go.mod`, `backend/internal/config/config.go`
+  - `backend/internal/api/dto.go` (cố định REST DTOs khớp 100% với Frontend)
+  - `backend/migrations/00001_init.sql` (đặt `SET lock_timeout = '3s';`, tạo 6 bảng + extensions `vector`, `pg_trgm` + toàn bộ indexes/constraints)
+  - `backend/migrations/embed.go` (`//go:embed *.sql`)
+  - `frontend/package.json`, `frontend/tsconfig.json`, `frontend/vite.config.ts`, `frontend/src/api/types.ts` (khớp 1:1 với `dto.go`)
+  - `Dockerfile` (multi-stage: `node:26-trixie-slim` -> `golang:1.27-trixie` -> `debian:trixie-slim`), `docker-compose.yml`, `.env.example`, `.gitignore`, `.dockerignore`
+- **Verification Gate M1**:
+  - `docker compose config` hợp lệ.
+  - `db` container khởi động healthy (`pgvector/pgvector:pg18-trixie`), chạy `goose` migration `00001_init.sql` thành công, kiểm tra đủ 6 bảng và extensions.
+  - Frontend skeleton cài dependencies (`npm ci` / `npm install`) và `tsc --noEmit` pass.
+  - Go module biên dịch sạch (`go build ./...` trong `golang:1.27-trixie`).
+
+### M2: Leaf Packages (`store`, `llm`) & Prompts
+- **Phụ trách**: `@go-specialist` (Lane A)
+- **Phụ thuộc**: M1
+- **Phạm vi file**:
+  - `backend/internal/store/`: `db.go`, `crawl_runs.go`, `sources.go`, `postings.go` (Tier 1 upsert), `canonical.go` (Tier 2 blocking + CRUD), `dedup.go`, `usage.go`, `store_test.go`
+  - `backend/internal/llm/`: `client.go` (OpenAI-compatible HTTP client ~150 LOC, retry/backoff, usage tracking), `types.go`, `client_test.go`
+  - `backend/prompts/`: `embed.go`, `extract_jd.txt`, `dedup_adjudicate.txt`, `extract_cv.txt`, `match_cv_jd.txt`
+- **Verification Gate M2**:
+  - `internal/store` và `internal/llm` không import bất kỳ package nội bộ nào khác ngoài `config` (hoặc nhận config qua struct).
+  - Unit tests `internal/llm` (mock `httptest.Server` cho chat completion & embedding) pass.
+  - Integration tests `internal/store` chạy với PostgreSQL 18 + pgvector container (Tier 1 upsert giữ nguyên `extracted_metrics` khi `content_hash` không đổi, reset khi đổi; Tier 2 blocking trả đúng ứng viên) pass.
+
+### M3: Crawler Adapters & Scheduler
+- **Phụ trách**: `@go-specialist` (Lane B)
+- **Phụ thuộc**: M1
+- **Phạm vi file**:
+  - `backend/internal/crawler/crawler.go` (interface `Source`, `Fetcher` HTTP-first + lazy `go-rod`/`stealth`, `golang.org/x/time/rate` 3–6s + jitter, `NormalizeURL`, `ContentHash`)
+  - `backend/internal/crawler/vietnamworks/` + `fixtures/` + `*_test.go`
+  - `backend/internal/crawler/topdev/` + `fixtures/` + `*_test.go`
+  - `backend/internal/crawler/topcv/` + `fixtures/` + `*_test.go`
+  - `backend/internal/crawler/itviec/` + `fixtures/` + `*_test.go`
+  - `backend/internal/scheduler/scheduler.go` (`07:00` & `19:00` `Asia/Ho_Chi_Minh`, jitter `±20m`, `pg_try_advisory_lock`) + `scheduler_test.go`
+- **Verification Gate M3**:
+  - Fixture unit tests cho cả 4 nguồn (HTML/JSON mẫu offline) pass 100%, trích xuất đúng `source_job_id`, `raw_title`, `company_raw`, `url`, `posted_at`.
+  - Test early-stop khi trang toàn tin đã biết và test cô lập lỗi giữa các nguồn pass.
+  - Test `scheduler` tính thời điểm chạy tiếp theo kèm jitter và `advisory_lock` pass.
+
+### M4: Core Pipeline, Dedup 3 tầng, Analytics & CV Matching
+- **Phụ trách**: `@go-specialist` (Lane A)
+- **Phụ thuộc**: M2
+- **Phạm vi file**:
+  - `backend/internal/dedup/dedup.go` (auto-merge `cosine >= 0.95 && title_sim >= 0.80`, LLM adjudication merge `duplicate && confidence >= 0.70`, cache `dedup_decisions`) + `dedup_test.go`
+  - `backend/internal/pipeline/worker.go` (worker pool `N=4`, `FOR UPDATE SKIP LOCKED`, kiểm tra `LLM_DAILY_TOKEN_BUDGET`, retry tối đa 3 lần -> `dead`, quy đổi lương VND theo `USD_TO_VND_RATE`) + `pipeline_test.go`
+  - `backend/internal/analytics/analytics.go` (WoW/MoM/YoY timezone `Asia/Ho_Chi_Minh`, top skills, series, facets) + `analytics_test.go`
+  - `backend/internal/cv/parser.go` (magic bytes `%PDF`/`PK`, `pdftotext -layout` timeout 20s, từ chối < 200 chars, DOCX `archive/zip` + `encoding/xml`, xóa file tạm trong `defer`) + `backend/internal/cv/matcher.go` (hnsw `iterative_scan = relaxed_order` Top 30 -> pre-score Top 15 -> `LLM_MODEL_MATCH` semaphore 4 -> Top 10) + `cv_test.go`
+- **Verification Gate M4**:
+  - Unit & integration tests cho `dedup`, `pipeline`, `analytics`, `cv` pass.
+  - Kiểm tra `cv` từ chối file > 5MB, sai magic bytes, PDF scan < 200 ký tự, và không có bất kỳ thao tác ghi CV vào DB.
+
+### M5: HTTP API & CLI Binary (`cmd/jml`)
+- **Phụ trách**: `@go-specialist`
+- **Phụ thuộc**: M2, M3, M4, M6 (nhúng static build từ `frontend/dist`)
+- **Phạm vi file**:
+  - `backend/internal/api/server.go`, `middleware.go` (`ADMIN_TOKEN` constant-time compare, `http.MaxBytesReader` 5MB cho CV), `handlers_trends.go`, `handlers_jobs.go`, `handlers_cv.go`, `handlers_ops.go`, `spa.go`, `api_test.go`
+  - `backend/cmd/jml/main.go` (subcommands: `serve | crawl | reprocess | migrate`)
+  - `frontend/dist_embed.go` (hoặc `backend/internal/api/static/`)
+- **Verification Gate M5**:
+  - `jml migrate`, `jml serve`, `jml crawl --dry-run` (hoặc mock), `jml reprocess` chạy đúng.
+  - `api_test.go`: Kiểm tra `401` khi thiếu/sai `ADMIN_TOKEN` trên `/api/crawl/*`, `/api/pipeline/*`, `/api/sources`; kiểm tra `/api/jobs` và `/api/jobs/{id}` không trả nguyên văn `raw_payload`/JD; kiểm tra `/api/healthz` trả `200`.
+
+### M6: Frontend Web Dashboard (4 Màn hình)
+- **Phụ trách**: `@ts-specialist` + `@designer` (Lane C)
+- **Phụ thuộc**: M1 (`frontend/src/api/types.ts`)
+- **Phạm vi file**:
+  - `frontend/src/api/client.ts`, `frontend/src/api/queries.ts`
+  - `frontend/src/components/` (Layout, Sidebar/Navbar, KPI cards, Charts, FilterBar, JobDrawer, Toast/ErrorBoundary)
+  - `frontend/src/pages/Dashboard.tsx` (KPI WoW/MoM/YoY, Recharts time-series & top skills)
+  - `frontend/src/pages/JobExplorer.tsx` (URL-synced filters, pagination, detail drawer + `source_links`)
+  - `frontend/src/pages/CVMatch.tsx` (upload PDF/DOCX, bộ lọc `posted_within` 7/14/30d, Top 10 cards hiển thị `match_score`, lý do, `skill_gaps`, `cv_suggestions`, `source_links`)
+  - `frontend/src/pages/Ops.tsx` (`ADMIN_TOKEN` input lưu `sessionStorage`, `crawl_runs`, `pipeline_status`, `llm_usage`, source toggles, trigger crawl, retry dead)
+  - `frontend/src/App.tsx`, `frontend/src/main.tsx`
+- **Verification Gate M6**:
+  - `npm run build` và `npx tsc --noEmit` không lỗi, không warning type.
+  - Kiểm tra responsive layout và hoạt động đầy đủ với mock API / dev proxy.
+
+---
+
+## 2. Kế hoạch Phase 5 (Kiểm thử tích hợp, Review & Nghiệm thu)
+
+- **P5.1 — Integration Test trên Docker**:
+  - `docker compose build` và `docker compose up -d` toàn bộ stack (`db` + `app`).
+  - Verify `/api/healthz`, chạy `jml migrate`, test pipeline end-to-end với dữ liệu mẫu, test upload CV thật (PDF/DOCX) qua `/api/cv/match`, kiểm tra 4 màn hình trên trình duyệt.
+- **P5.2 — Code Review (`@reviewer`)**:
+  - Kiểm tra toàn bộ codebase Go & TypeScript: error handling, concurrency/context cancellation, bảo mật (`ADMIN_TOKEN`, `MaxBytesReader`, không lộ secret/raw JD), tuân thủ dependency rules (`store`, `llm` leaf packages).
+- **P5.3 — Database & Query Review (`@db-reviewer`)**:
+  - Kiểm tra lại `00001_init.sql` (constraints, indexes, `lock_timeout`) và chạy `EXPLAIN (ANALYZE, BUFFERS)` cho 4 query pattern chính (Tier 1 upsert, Tier 2 blocking, WoW/MoM/YoY trending, CV matching iterative HNSW).
+- **P5.4 — Cập nhật `README.md` (`@fixer`)**:
+  - Bổ sung hướng dẫn cài đặt, cấu hình `.env`, các lệnh `docker compose` và CLI `jml` hoàn chỉnh.
+- **P5.5 — Nghiệm thu & Commit cuối (`Orchestrator` + `@fixer`)**:
+  - Verify toàn bộ tiêu chí Business Requirements & Technical Design, đánh dấu `[x]` Phase 5 trong `document/tracking.md` và commit hoàn tất dự án.
+
+---
+
+## 3. Rủi ro chính & Cách xử lý
+
+| Rủi ro | Tác động | Cách xử lý trong quá trình triển khai |
+| :--- | :--- | :--- |
+| Môi trường host thiếu Go / `pdftotext` hoặc lệch phiên bản Node | Không chạy test trực tiếp trên host | Chạy `go test`, `go build` và integration test bên trong Docker container (`golang:1.27-trixie` / `app` image) |
+| Thay đổi cấu trúc HTML/API của 4 sàn tuyển dụng | Crawler parse lỗi hoặc thiếu field | Dùng fixture tests offline trong M3; cô lập lỗi theo nguồn; lưu `raw_payload` để `jml reprocess` |
+| Sai lệch DTO giữa Go backend và TS frontend | Lỗi runtime khi tích hợp ở M5 | Cố định `dto.go` và `types.ts` ngay tại M1 trước khi chia 3 lane song song |
+| Chromium + Go worker vượt RAM trên máy cá nhân | OOM container `app` | Khởi tạo `go-rod` lazy, đóng page ngay sau fetch, giới hạn `shm_size: 1gb` và worker concurrency `N=4` |
+| Chi phí hoặc rate limit API LLM (OpenRouter) | Gián đoạn pipeline hoặc tốn phí | Kiểm tra `LLM_DAILY_TOKEN_BUDGET` trước mỗi batch, bỏ qua khi `content_hash` không đổi, dùng mock LLM cho unit test |

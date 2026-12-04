@@ -8,7 +8,7 @@
 ## Tổng quan các Phase
 - [x] Phase 1: Làm rõ & chốt Business Requirements
 - [x] Phase 2: Thảo luận & chốt Kiến trúc / Kỹ thuật (Technical Design)
-- [ ] Phase 3: Lập kế hoạch triển khai chi tiết (Implementation Plan)
+- [x] Phase 3: Lập kế hoạch triển khai chi tiết (Implementation Plan)
 - [ ] Phase 4: Implement & Verify từng module
 - [ ] Phase 5: Kiểm thử tích hợp, Review & Nghiệm thu
 
@@ -23,3 +23,5 @@
 | 5 | Phase 2 | Tổng hợp tài liệu Technical Design và cập nhật Tracking Log | `@fixer` | `document/technical-design.md`, `document/tracking.md` | `[x]` Done |
 | 6 | Phase 2 | Tạo `AGENTS.md` và `README.md` ghi lại thông tin & quy tắc dự án | `@fixer` | `AGENTS.md`, `README.md`, `document/tracking.md` | `[x]` Done |
 | 7 | Phase 2 | Tra cứu phiên bản stable mới nhất và cập nhật đồng bộ tài liệu kỹ thuật | `@librarian`, `@fixer` | `document/technical-design.md`, `AGENTS.md`, `README.md`, `document/tracking.md` | `[x]` Done |
+| 8 | Phase 3 | Lập kế hoạch triển khai chi tiết (M1–M6 & Phase 5) kèm verification gates | `@planner` | Kế hoạch triển khai chi tiết | `[x]` Done |
+| 9 | Phase 3 | Ghi `document/implementation-plan.md` và cập nhật Tracking Log | `@fixer` | `document/implementation-plan.md`, `document/tracking.md` | `[x]` Done |
