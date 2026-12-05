@@ -181,7 +181,7 @@ export function matchCV(
   signal?: AbortSignal,
 ): Promise<CVMatchResponse> {
   const form = new FormData();
-  form.append("file", file);
+  form.append("cv", file);
   form.append("filters", JSON.stringify(filters));
 
   return request<CVMatchResponse>("/api/cv/match", {

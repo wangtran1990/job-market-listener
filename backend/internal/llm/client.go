@@ -106,7 +106,7 @@ func (c *Client) postJSON(ctx context.Context, path string, data []byte, v any) 
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return Usage{}, fmt.Errorf("read response: %w", err)
 	}

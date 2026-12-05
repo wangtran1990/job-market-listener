@@ -18,7 +18,7 @@ func ADMINTokenMiddleware(next http.Handler, token string, log *slog.Logger) htt
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !enabled {
-			next.ServeHTTP(w, r)
+			http.Error(w, `{"error":"admin disabled"}`, http.StatusServiceUnavailable)
 			return
 		}
 		provided := ""

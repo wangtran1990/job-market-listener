@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	pdfMinTextLen = 200
-	pdfTimeout    = 20 * time.Second
+	pdfMinTextLen       = 200
+	pdfTimeout          = 20 * time.Second
+	docxMaxUncompressed = 10 << 20 // 10MB cap on document.xml
+	docxMaxTextLen      = 200_000  // cap on extracted text
 )
 
 // ParseCV extracts plain text from a PDF or DOCX file.
@@ -76,13 +78,17 @@ func parseDOCX(data []byte) (string, error) {
 	if docXML == nil {
 		return "", errors.New("word/document.xml not found in docx")
 	}
+	if docXML.UncompressedSize64 > docxMaxUncompressed {
+		return "", fmt.Errorf("document.xml too large (%d bytes, max %d)", docXML.UncompressedSize64, docxMaxUncompressed)
+	}
 	rc, err := docXML.Open()
 	if err != nil {
 		return "", fmt.Errorf("open document.xml: %w", err)
 	}
 	defer rc.Close()
+	limited := io.LimitReader(rc, docxMaxUncompressed)
 
-	dec := xml.NewDecoder(rc)
+	dec := xml.NewDecoder(limited)
 	var buf strings.Builder
 	for {
 		tok, err := dec.Token()
@@ -99,6 +105,9 @@ func parseDOCX(data []byte) (string, error) {
 			}
 			buf.WriteString(t)
 			buf.WriteString("\n")
+			if buf.Len() > docxMaxTextLen {
+				return "", fmt.Errorf("document.xml text exceeds %d characters", docxMaxTextLen)
+			}
 		}
 	}
 	return strings.TrimSpace(buf.String()), nil

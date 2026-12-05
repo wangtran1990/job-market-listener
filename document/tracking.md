@@ -36,3 +36,4 @@
 | 18 | Phase 5 | P5.3 db-reviewer: 2 FAIL fixes applied (@fixer fix-5), re-verified gofmt/vet/build clean | `@fixer` | DB findings resolved, gofmt/vet/build clean | `[x]` Done |
 | 19 | Phase 5 | P5.4 README: `README.md` rewritten with full quick start/env/CLI/ops | `@fixer` | `README.md` hoàn chỉnh | `[x]` Done |
 | 20 | Phase 5 | P5.5 Acceptance: đối chiếu `business-requirements.md` §2–§7 với bằng chứng P5.1 | `@fixer` | Nghiệm thu hoàn tất | `[x]` Done |
+| 21 | Phase 6 (Hardening P1) | Security remediation: admin fail-closed 503, DOCX 10MB/200k caps, 2× LimitReader (crawler 10MB, llm 8MB), frontend form field `file`→`cv` | `@oracle` audit + `@fixer` | `middleware.go:21`, `cv/parser.go`, `crawler.go:303`, `llm/client.go:109`, `client.ts:184`; verify: gofmt clean, vet clean, build ok, tests pass (api/cv/crawler/llm) | `[x]` Done |

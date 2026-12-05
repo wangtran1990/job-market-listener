@@ -18,6 +18,8 @@ backend/jml
 coverage.txt
 
 # OS & editor files
+# Deepwork session state (git-local, OpenCode-readable)
+.slim/deepwork/
 .DS_Store
 Thumbs.db
 *.swp
