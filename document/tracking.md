@@ -10,7 +10,7 @@
 - [x] Phase 2: Thảo luận & chốt Kiến trúc / Kỹ thuật (Technical Design)
 - [x] Phase 3: Lập kế hoạch triển khai chi tiết (Implementation Plan)
 - [ ] Phase 4: Implement & Verify từng module
-- [ ] Phase 5: Kiểm thử tích hợp, Review & Nghiệm thu
+- [x] Phase 5: Kiểm thử tích hợp, Review & Nghiệm thu
 
 ## Nhật ký hành động (Step-by-step Action Log)
 
@@ -31,3 +31,8 @@
 | 13 | Phase 4 | M4: Core Pipeline, Dedup 3 tầng, Analytics & CV Matching | `@go-specialist` | `backend/internal/dedup/`, `backend/internal/pipeline/`, `backend/internal/analytics/`, `backend/internal/cv/` | `[x]` Done |
 | 14 | Phase 4 | M5: HTTP API handlers, CLI binary wiring, SPA embed, api_test | `@go-specialist` | `backend/internal/api/`, `backend/cmd/jml/main.go` | `[x]` Done |
 | 15 | Phase 4 | M6: Frontend Dashboard 4 màn hình (Dashboard, JobExplorer, CVMatch, Ops) | `@ts-specialist`, `@designer` | `frontend/src/pages/`, `frontend/src/components/`, `frontend/src/router.tsx` | `[x]` Done |
+| 16 | Phase 5 | P5.1 Integration Test on Docker (build db/app, migrate up/down/up, healthz, crawl 4 sources, extraction_status counts, restart persistence) | `@fixer` | Verified: db+app multi-stage build, migrate up/down/up idempotent, healthz 200, ports bound 127.0.0.1 only, crawl_runs 4 rows valid statuses, extraction_status counts, restart persistence | `[x]` Done |
+| 17 | Phase 5 | P5.2 Reviewer (C1/C2): Critical findings fixed by @go-specialist/@ts-specialist, re-verified `typecheck`+`build`+`go test` all pass | `@fixer` | Review findings resolved, backend+frontend verification green | `[x]` Done |
+| 18 | Phase 5 | P5.3 db-reviewer: 2 FAIL fixes applied (@fixer fix-5), re-verified gofmt/vet/build clean | `@fixer` | DB findings resolved, gofmt/vet/build clean | `[x]` Done |
+| 19 | Phase 5 | P5.4 README: `README.md` rewritten with full quick start/env/CLI/ops | `@fixer` | `README.md` hoàn chỉnh | `[x]` Done |
+| 20 | Phase 5 | P5.5 Acceptance: đối chiếu `business-requirements.md` §2–§7 với bằng chứng P5.1 | `@fixer` | Nghiệm thu hoàn tất | `[x]` Done |
