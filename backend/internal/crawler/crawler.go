@@ -466,8 +466,8 @@ func RunAll(ctx context.Context, sources []Source, emit func(RawJob) (known bool
 	return results
 }
 
-func runSource(ctx context.Context, s Source, emit func(RawJob) (known bool, err error), store UpsertFunc) RunResult {
-	res := RunResult{Source: s.Name()}
+func runSource(ctx context.Context, s Source, emit func(RawJob) (known bool, err error), store UpsertFunc) (res RunResult) {
+	res = RunResult{Source: s.Name()}
 	start := time.Now()
 	defer func() {
 		res.Duration = time.Since(start)

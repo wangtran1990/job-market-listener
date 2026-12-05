@@ -107,7 +107,7 @@ RETURNING id
 func (s *Store) MergeIntoCanonical(ctx context.Context, canonicalID int64, source string, skills []string, lastSeen time.Time) error {
 	const q = `
 UPDATE canonical_jobs
-SET sources = ARRAY(SELECT DISTINCT x FROM unnest(sources || $2::TEXT[]) AS x),
+SET sources = ARRAY(SELECT DISTINCT x FROM unnest(sources || ARRAY[$2::TEXT]) AS x),
     skills = ARRAY(SELECT DISTINCT x FROM unnest(skills || $3::TEXT[]) AS x),
     last_seen_at = $4,
     updated_at = now()
@@ -219,19 +219,29 @@ LIMIT $` + fmt.Sprint(len(args)+1) + ` OFFSET $` + fmt.Sprint(len(args)+2)
 }
 
 func scanCanonicalJob(rows pgx.Rows, c *CanonicalJob) error {
-	return rows.Scan(
+	var emb *pgvector.Vector
+	if err := rows.Scan(
 		&c.ID, &c.Title, &c.CompanyRaw, &c.CompanyNorm, &c.Role, &c.Level, &c.Skills,
 		&c.SalaryMin, &c.SalaryMax, &c.SalaryCurrency, &c.SalaryNegotiable,
 		&c.SalaryMinVND, &c.SalaryMaxVND, &c.City, &c.District, &c.WorkMode,
 		&c.ExpYearsMin, &c.ExpYearsMax, &c.LanguageReq, &c.Domain, &c.Summary,
-		&c.Sources, &c.PostedAt, &c.FirstSeenAt, &c.LastSeenAt, &c.Embedding,
+		&c.Sources, &c.PostedAt, &c.FirstSeenAt, &c.LastSeenAt, &emb,
 		&c.EmbeddingModel, &c.ExtractionVersion, &c.CreatedAt, &c.UpdatedAt,
-	)
+	); err != nil {
+		return err
+	}
+	// pgvector's pgx codec only decodes into *pgvector.Vector (and the codec
+	// rejects NULL); a **pgvector.Vector target is NULL-aware, so convert after.
+	if emb != nil {
+		c.Embedding = emb.Slice()
+	}
+	return nil
 }
 
 // GetJobDetail returns normalized metrics and source links, never raw JD/payload.
 func (s *Store) GetJobDetail(ctx context.Context, id int64) (CanonicalJob, []SourceLink, error) {
 	var c CanonicalJob
+	var emb *pgvector.Vector
 	err := s.pool.QueryRow(ctx, `
 SELECT id, title, company_raw, company_norm, role, level, skills,
        salary_min, salary_max, salary_currency, salary_negotiable,
@@ -245,11 +255,14 @@ FROM canonical_jobs WHERE id = $1
 		&c.SalaryMin, &c.SalaryMax, &c.SalaryCurrency, &c.SalaryNegotiable,
 		&c.SalaryMinVND, &c.SalaryMaxVND, &c.City, &c.District, &c.WorkMode,
 		&c.ExpYearsMin, &c.ExpYearsMax, &c.LanguageReq, &c.Domain, &c.Summary,
-		&c.Sources, &c.PostedAt, &c.FirstSeenAt, &c.LastSeenAt, &c.Embedding,
+		&c.Sources, &c.PostedAt, &c.FirstSeenAt, &c.LastSeenAt, &emb,
 		&c.EmbeddingModel, &c.ExtractionVersion, &c.CreatedAt, &c.UpdatedAt,
 	)
 	if err != nil {
 		return CanonicalJob{}, nil, fmt.Errorf("get job detail: %w", err)
+	}
+	if emb != nil {
+		c.Embedding = emb.Slice()
 	}
 	rows, err := s.pool.Query(ctx, `
 SELECT source, url FROM job_postings WHERE canonical_job_id = $1 ORDER BY id

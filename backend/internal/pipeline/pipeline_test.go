@@ -22,6 +22,8 @@ type mockLLM struct {
 	failChat     bool
 	failEmbed    bool
 	budgetReject bool
+	promptTok    int64
+	compTok      int64
 }
 
 func (m *mockLLM) Chat(ctx context.Context, model, system, user string, jsonMode bool) (string, dedup.Usage, error) {
@@ -32,11 +34,11 @@ func (m *mockLLM) Chat(ctx context.Context, model, system, user string, jsonMode
 		return "", dedup.Usage{}, errors.New("chat boom")
 	}
 	if len(m.responses) == 0 {
-		return `{"role":"dev","level":"Mid-level","skills":["Go"],"salary_min":15,"salary_max":25,"salary_currency":"VND","salary_period":"month","salary_negotiable":false,"city":"Ho Chi Minh","work_mode":"hybrid","exp_years_min":2,"exp_years_max":5,"language_req":["English"],"domain":"SaaS","summary":"Go backend role"}`, dedup.Usage{TotalTokens: 10, Requests: 1}, nil
+		return `{"role":"dev","level":"Mid-level","skills":["Go"],"salary_min":15,"salary_max":25,"salary_currency":"VND","salary_period":"month","salary_negotiable":false,"city":"Ho Chi Minh","work_mode":"hybrid","exp_years_min":2,"exp_years_max":5,"language_req":["English"],"domain":"SaaS","summary":"Go backend role"}`, dedup.Usage{TotalTokens: 10, PromptTokens: m.promptTok, CompletionTokens: m.compTok, Requests: 1}, nil
 	}
 	r := m.responses[0]
 	m.responses = m.responses[1:]
-	return r, dedup.Usage{TotalTokens: 10, Requests: 1}, nil
+	return r, dedup.Usage{TotalTokens: 10, PromptTokens: m.promptTok, CompletionTokens: m.compTok, Requests: 1}, nil
 }
 
 func (m *mockLLM) Embed(ctx context.Context, model string, texts []string) ([][]float32, dedup.Usage, error) {
@@ -70,6 +72,7 @@ type mockStore struct {
 	tokensUsed   int64
 	usageCalls   int
 	mergeCalls   int
+	candidates   []store.DedupCandidate
 }
 
 func newMockStore() *mockStore {
@@ -141,7 +144,7 @@ func (m *mockStore) MarkExtractFailed(ctx context.Context, id int64, errMsg stri
 func (m *mockStore) FindDedupCandidates(ctx context.Context, title string, embedding []float32, companyNorm string, city *string, postedAt *time.Time, excludeSource string) ([]store.DedupCandidate, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return nil, nil
+	return m.candidates, nil
 }
 
 func (m *mockStore) CreateCanonical(ctx context.Context, c store.CanonicalJob, embedding []float32) (int64, error) {

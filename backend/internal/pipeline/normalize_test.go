@@ -1,0 +1,153 @@
+package pipeline
+
+import "testing"
+
+func TestParseNumber(t *testing.T) {
+	tests := []struct {
+		in      string
+		want    float64
+		wantErr bool
+	}{
+		{"", 0, true},
+		{"abc", 0, true},
+		{"15", 15, false},
+		{"15,5", 15.5, false},
+		{"1,000", 1000, false},
+		{"1.500", 1500, false},
+		{"1.234,56", 1234.56, false},
+		{"1,234.56", 1234.56, false},
+	}
+	for _, tc := range tests {
+		got, err := parseNumber(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("parseNumber(%q) expected error", tc.in)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("parseNumber(%q) err=%v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("parseNumber(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestParseSalary(t *testing.T) {
+	tests := []struct {
+		name     string
+		in       string
+		min, max float64
+		unit     string
+		wantErr  bool
+	}{
+		{"empty", "", 0, 0, "", false},
+		{"negotiable", "Thỏa thuận", 0, 0, "", false},
+		{"vnd range", "15 - 25 triệu", 15, 25, "VND", false},
+		{"usd symbols", "$1,500 - $2,000", 1500, 2000, "USD", false},
+		{"million vnd", "up to 30 million VND", 30, 30, "VND", false},
+		{"billion", "1.5 tỷ", 1.5, 1.5, "VND", false},
+		{"swap min max", "25 - 15 triệu", 15, 25, "VND", false},
+		{"grouped vnd", "15.000 VND", 15000, 15000, "VND", false},
+		{"ambiguous currency", "1000 usd vnd", 0, 0, "", true},
+		{"no number", "không có số", 0, 0, "", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			min, max, unit, err := ParseSalary(tc.in)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ParseSalary(%q) expected error", tc.in)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseSalary(%q) err=%v", tc.in, err)
+			}
+			if min != tc.min || max != tc.max || unit != tc.unit {
+				t.Fatalf("ParseSalary(%q) = (%v,%v,%q), want (%v,%v,%q)", tc.in, min, max, unit, tc.min, tc.max, tc.unit)
+			}
+		})
+	}
+}
+
+func TestToMonthlyVND(t *testing.T) {
+	tests := []struct {
+		name             string
+		min, max         float64
+		currency, period string
+		rate             int64
+		wantMin, wantMax *int64
+		wantErr          bool
+	}{
+		{"zero negotiable", 0, 0, "VND", "month", 25500, nil, nil, false},
+		{"vnd month", 15, 25, "VND", "month", 25500, ipr(382500), ipr(637500), false},
+		{"usd year", 1200, 2400, "USD", "year", 25000, ipr(2500000), ipr(5000000), false},
+		{"vietnamese year", 120, 240, "VND", "năm", 1000, ipr(10000), ipr(20000), false},
+		{"min only", 10, 0, "VND", "month", 25500, ipr(255000), nil, false},
+		{"bad currency", 10, 20, "EUR", "month", 25500, nil, nil, true},
+		{"bad rate", 10, 20, "VND", "month", 0, nil, nil, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mn, mx, err := ToMonthlyVND(tc.min, tc.max, tc.currency, tc.period, tc.rate)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("err=%v", err)
+			}
+			if !eqI64(mn, tc.wantMin) || !eqI64(mx, tc.wantMax) {
+				t.Fatalf("got (%v,%v), want (%v,%v)", derefI64(mn), derefI64(mx), derefI64(tc.wantMin), derefI64(tc.wantMax))
+			}
+		})
+	}
+}
+
+func TestValidateMetrics(t *testing.T) {
+	tests := []struct {
+		name    string
+		in      map[string]any
+		wantErr bool
+	}{
+		{"empty", map[string]any{}, false},
+		{"valid work mode", map[string]any{"work_mode": "remote"}, false},
+		{"bad work mode", map[string]any{"work_mode": "bogus"}, true},
+		{"valid currency", map[string]any{"salary_currency": "USD"}, false},
+		{"bad currency", map[string]any{"salary_currency": "EUR"}, true},
+		{"range ok", map[string]any{"salary_min": 5.0, "salary_max": 10.0}, false},
+		{"range inverted", map[string]any{"salary_min": 10.0, "salary_max": 5.0}, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateMetrics(tc.in)
+			if tc.wantErr && err == nil {
+				t.Fatal("expected error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func ipr(v int64) *int64 { return &v }
+
+func eqI64(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func derefI64(p *int64) int64 {
+	if p == nil {
+		return -1
+	}
+	return *p
+}
