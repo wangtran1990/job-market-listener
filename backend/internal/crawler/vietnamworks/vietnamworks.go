@@ -1,24 +1,28 @@
 // Package vietnamworks implements the crawler.Source adapter for VietnamWorks.
 //
-// Endpoint (best effort, to be confirmed against the live site):
+// Endpoint (confirmed against the live site):
 //
 //	GET https://www.vietnamworks.com/job-search?keyword=it&page=N   (list)
-//	GET https://www.vietnamworks.com{card href}                     (detail)
 //
-// Selectors (fixture-based, best effort):
-//   - job card anchor:       a.job-link[data-job-id]
-//   - job title:             h3.job-title
-//   - company:               div.company
-//   - city:                  div.city
-//   - posted at:             time[datetime]
-//   - next page:             a.pagination-next[href]
+// The list page is a Next.js SSR app: it carries no semantic job markup, so
+// the listing is read from the embedded <script id="__NEXT_DATA__"> JSON payload
+// at props.pageProps.jobsData.bestJobs[]. Per-job fields used:
+//   - source id:  jobId                 (numeric)
+//   - title:      title
+//   - company:    company
+//   - city:       workingLocations[0].cityName
+//   - url:        url                   (absolute …-jd link)
+//   - body:       jobDescription
 package vietnamworks
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,11 +31,28 @@ import (
 
 const name = "vietnamworks"
 
-// cardRe matches a single VietnamWorks job card in the list fixture.
-var cardRe = regexp.MustCompile(`(?s)<a class="job-link" href="([^"]+)" data-job-id="([^"]+)">\s*<h3 class="job-title">([^<]+)</h3>\s*<div class="company">([^<]+)</div>\s*<div class="city">([^<]+)</div>\s*<time datetime="([^"]+)">[^<]*</time>`)
+// nextDataRe captures the Next.js SSR payload (JSON) embedded in the list page.
+var nextDataRe = regexp.MustCompile(`(?s)<script id="__NEXT_DATA__"[^>]*>(.*?)</script>`)
 
-// nextRe detects a "next page" link in the list fixture.
-var nextRe = regexp.MustCompile(`<a class="pagination-next" href="([^"]+)"`)
+// nextData mirrors the subset of the VietnamWorks __NEXT_DATA__ payload we need.
+type nextData struct {
+	Props struct {
+		PageProps struct {
+			JobsData struct {
+				BestJobs []struct {
+					Title            string `json:"title"`
+					Company          string `json:"company"`
+					URL              string `json:"url"`
+					JobID            int64  `json:"jobId"`
+					WorkingLocations []struct {
+						CityName string `json:"cityName"`
+					} `json:"workingLocations"`
+					JobDescription string `json:"jobDescription"`
+				} `json:"bestJobs"`
+			} `json:"jobsData"`
+		} `json:"pageProps"`
+	} `json:"props"`
+}
 
 // detailRe extracts fields from a VietnamWorks detail fixture.
 var detailRe = regexp.MustCompile(`(?s)<h1 class="detail-title">([^<]+)</h1>\s*<div class="detail-company">([^<]+)</div>\s*<div class="detail-city">([^<]+)</div>\s*<time datetime="([^"]+)">[^<]*</time>\s*<div class="detail-body">([^<]+)</div>`)
@@ -107,29 +128,52 @@ func parseDetail(body string) (*crawler.RawJob, error) {
 	}, nil
 }
 
+// jobRef reduces an absolute job URL to a host-relative reference so the URL
+// is rebuilt against the adapter's configured base host (preserving the SSRF
+// host check). VietnamWorks emits absolute same-host …-jd links.
+func jobRef(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Path == "" {
+		return raw
+	}
+	if u.RawQuery != "" {
+		return u.Path + "?" + u.RawQuery
+	}
+	return u.Path
+}
+
 func parseList(body, baseURL string) ([]crawler.RawJob, bool, error) {
+	m := nextDataRe.FindStringSubmatch(body)
+	if m == nil {
+		return nil, false, nil
+	}
+	var data nextData
+	if err := json.Unmarshal([]byte(m[1]), &data); err != nil {
+		return nil, false, nil
+	}
 	var out []crawler.RawJob
-	for _, m := range cardRe.FindAllStringSubmatch(body, -1) {
-		if len(m) < 7 {
-			continue
-		}
-		href := m[1]
-		u, err := crawler.ResolveURL(baseURL, href)
+	for _, j := range data.Props.PageProps.JobsData.BestJobs {
+		u, err := crawler.ResolveURL(baseURL, jobRef(j.URL))
 		if err != nil {
 			continue
 		}
-		postedAt, _ := time.Parse("2006-01-02", strings.TrimSpace(m[6]))
+		city := ""
+		if len(j.WorkingLocations) > 0 {
+			city = strings.TrimSpace(j.WorkingLocations[0].CityName)
+		}
+		title := strings.TrimSpace(j.Title)
+		company := strings.TrimSpace(j.Company)
 		out = append(out, crawler.RawJob{
 			Source:      name,
-			SourceJobID: strings.TrimSpace(m[2]),
+			SourceJobID: strconv.FormatInt(j.JobID, 10),
 			URL:         u,
-			Title:       strings.TrimSpace(m[3]),
-			CompanyRaw:  strings.TrimSpace(m[4]),
-			City:        strings.TrimSpace(m[5]),
-			PostedAt:    &postedAt,
-			Body:        strings.TrimSpace(m[3]) + " at " + strings.TrimSpace(m[4]),
+			Title:       title,
+			CompanyRaw:  company,
+			City:        city,
+			Body:        title + " at " + company,
 		})
 	}
-	hasNext := nextRe.MatchString(body)
-	return out, hasNext, nil
+	// VietnamWorks rotates the landing-page job set per page; keep paging until
+	// a page yields no jobs.
+	return out, len(out) > 0, nil
 }

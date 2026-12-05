@@ -35,8 +35,8 @@ func TestAdapterParseList(t *testing.T) {
 	}
 
 	j := jobs[0]
-	if j.SourceJobID != "vw-123" {
-		t.Errorf("source_job_id = %q, want %q", j.SourceJobID, "vw-123")
+	if j.SourceJobID != "1234567" {
+		t.Errorf("source_job_id = %q, want %q", j.SourceJobID, "1234567")
 	}
 	if j.Title != "Senior Go Developer" {
 		t.Errorf("title = %q", j.Title)
@@ -47,16 +47,19 @@ func TestAdapterParseList(t *testing.T) {
 	if j.City != "Ho Chi Minh" {
 		t.Errorf("city = %q", j.City)
 	}
-	if j.URL != "https://www.vietnamworks.com/vieclam-lam-viec/go-developer-123" {
+	if j.URL != "https://www.vietnamworks.com/senior-go-developer-1790000000000000001-1234567-jd" {
 		t.Errorf("url = %q", j.URL)
-	}
-	if j.PostedAt == nil || j.PostedAt.Format("2006-01-02") != "2026-12-01" {
-		t.Errorf("posted_at = %v", j.PostedAt)
 	}
 
 	j2 := jobs[1]
-	if j2.SourceJobID != "vw-456" {
-		t.Errorf("source_job_id = %q, want %q", j2.SourceJobID, "vw-456")
+	if j2.SourceJobID != "7654321" {
+		t.Errorf("source_job_id = %q, want %q", j2.SourceJobID, "7654321")
+	}
+	if j2.CompanyRaw != "FPT Software" {
+		t.Errorf("company_raw = %q", j2.CompanyRaw)
+	}
+	if j2.City != "Hanoi" {
+		t.Errorf("city = %q", j2.City)
 	}
 }
 
