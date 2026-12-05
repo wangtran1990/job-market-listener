@@ -1,23 +1,22 @@
 // Package topdev implements the crawler.Source adapter for TopDev.
 //
-// Endpoint (best effort, to be confirmed against the live site):
+// Endpoint (confirmed against the live site):
 //
-//	GET https://topdev.vn/vieclam-lam-viec?keyword=go&page=N   (list)
-//	GET https://topdev.vn{titlLink}                              (detail)
+//	GET https://topdev.vn/viec-lam/tim-kiem?keyword=go&page=N   (list)
 //
-// Selectors (fixture-based, best effort):
-//   - job item:        div.job-item[data-id]
-//   - title link:      a.job-title-link[href]
-//   - company:         div.company-name
-//   - city:            div.city
-//   - posted at:       time.posted-date[datetime]
-//   - next page:       a.next-page[href]
+// Selectors (live markup, Next.js SSR):
+//   - job card:  <a class="... text-brand-600 ..." href="/viec-lam/<slug>-<id>?src=...">Title</a>
+//   - company:   the following <span class="... text-text-500 ...">Company</span>
+//   - city:      the following <span class="line-clamp-1">City</span>
+//
+// The job id is the trailing number of the detail URL.
 package topdev
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"regexp"
 	"strings"
 	"time"
@@ -27,8 +26,7 @@ import (
 
 const name = "topdev"
 
-var itemRe = regexp.MustCompile(`(?s)<div class="job-item" data-id="([^"]+)">\s*<a class="job-title-link" href="([^"]+)">([^<]+)</a>\s*<div class="company-name">([^<]+)</div>\s*<div class="city">([^<]+)</div>\s*<time class="posted-date" datetime="([^"]+)">[^<]*</time>`)
-var nextRe = regexp.MustCompile(`<a class="next-page" href="([^"]+)"`)
+var itemRe = regexp.MustCompile(`(?s)<a class="[^"]*text-brand-600[^"]*" href="/viec-lam/([^"?]+)-(\d+)(?:\?[^"]*)?">([^<]+)</a>\s*<span class="[^"]*text-text-500[^"]*">([^<]*)</span>.*?<span class="line-clamp-1">\s*([^<]*?)\s*</span>`)
 var detailRe = regexp.MustCompile(`(?s)<h1 class="job-detail-title">([^<]+)</h1>\s*<div class="job-detail-company">([^<]+)</div>\s*<div class="job-detail-city">([^<]+)</div>\s*<time datetime="([^"]+)">[^<]*</time>\s*<div class="job-detail-body">([^<]+)</div>`)
 
 type Adapter struct {
@@ -45,7 +43,7 @@ func (a *Adapter) Name() string { return name }
 func (a *Adapter) Crawl(ctx context.Context, emit func(crawler.RawJob) (known bool, err error)) error {
 	page := 1
 	for page <= crawler.MaxListPages {
-		u := fmt.Sprintf("%s/vieclam-lam-viec?keyword=go&page=%d", a.baseURL, page)
+		u := fmt.Sprintf("%s/viec-lam/tim-kiem?keyword=go&page=%d", a.baseURL, page)
 		body, _, err := a.fetcher.Fetch(ctx, u)
 		if err != nil {
 			return err
@@ -98,24 +96,26 @@ func parseDetail(body string) (*crawler.RawJob, error) {
 func parseList(body, baseURL string) ([]crawler.RawJob, bool, error) {
 	var out []crawler.RawJob
 	for _, m := range itemRe.FindAllStringSubmatch(body, -1) {
-		if len(m) < 7 {
+		if len(m) < 6 {
 			continue
 		}
-		u, err := crawler.ResolveURL(baseURL, m[2])
+		slug := strings.TrimSpace(m[1])
+		id := strings.TrimSpace(m[2])
+		u, err := crawler.ResolveURL(baseURL, "/viec-lam/"+slug+"-"+id)
 		if err != nil {
 			continue
 		}
-		postedAt, _ := time.Parse("2006-01-02", strings.TrimSpace(m[6]))
 		out = append(out, crawler.RawJob{
 			Source:      name,
-			SourceJobID: strings.TrimSpace(m[1]),
+			SourceJobID: id,
 			URL:         u,
-			Title:       strings.TrimSpace(m[3]),
-			CompanyRaw:  strings.TrimSpace(m[4]),
-			City:        strings.TrimSpace(m[5]),
-			PostedAt:    &postedAt,
-			Body:        strings.TrimSpace(m[3]) + " at " + strings.TrimSpace(m[4]),
+			Title:       html.UnescapeString(strings.TrimSpace(m[3])),
+			CompanyRaw:  html.UnescapeString(strings.TrimSpace(m[4])),
+			City:        html.UnescapeString(strings.TrimSpace(m[5])),
+			Body:        html.UnescapeString(strings.TrimSpace(m[3])) + " at " + html.UnescapeString(strings.TrimSpace(m[4])),
 		})
 	}
-	return out, nextRe.MatchString(body), nil
+	// TopDev paginates client-side without stable next-link hrefs; treat a page
+	// that returned jobs as "has more" and let the empty next page stop the loop.
+	return out, len(out) > 0, nil
 }

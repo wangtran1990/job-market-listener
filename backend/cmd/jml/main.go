@@ -154,8 +154,12 @@ func runCrawl(ctx context.Context, args []string) error {
 
 	fs := flag.NewFlagSet("crawl", flag.ContinueOnError)
 	sourcesFlag := fs.String("source", "", "comma-separated sources to crawl (default: all enabled)")
+	maxPagesFlag := fs.Int("max-pages", crawler.MaxListPages, "max list pages per source")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *maxPagesFlag > 0 {
+		crawler.MaxListPages = *maxPagesFlag
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, crawlTimeout)
@@ -165,7 +169,7 @@ func runCrawl(ctx context.Context, args []string) error {
 	pip := pipeline.New(st, &api.LLMClientAdapter{Client: llmClient}, cfg.LLMModelExtract, cfg.LLMModelMatch, cfg.LLMDailyTokenBudget, cfg.USDToVNDRate)
 	pip = pip.WithLogger(log)
 
-	runner := &crawlRunner{store: st, fetcher: crawler.NewFetcher(), pip: pip}
+	runner := &crawlRunner{store: st, fetcher: crawler.NewFetcher(crawler.WithRealBrowser()), pip: pip}
 	var sources []string
 	if *sourcesFlag != "" {
 		for _, s := range strings.Split(*sourcesFlag, ",") {

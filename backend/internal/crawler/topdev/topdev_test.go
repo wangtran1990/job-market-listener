@@ -35,31 +35,34 @@ func TestAdapterParseList(t *testing.T) {
 	}
 
 	j := jobs[0]
-	if j.SourceJobID != "td-100" {
-		t.Errorf("source_job_id = %q, want %q", j.SourceJobID, "td-100")
+	if j.SourceJobID != "2148851" {
+		t.Errorf("source_job_id = %q, want %q", j.SourceJobID, "2148851")
 	}
-	if j.Title != "Backend Developer" {
+	if j.Title != "Agentic Engineer (Python/Go/C/C++ Backend & AI Agents) - Khối Công nghệ thông tin (2026TD450887)" {
 		t.Errorf("title = %q", j.Title)
 	}
-	if j.CompanyRaw != "TechCorp JSC" {
+	if j.CompanyRaw != "MBBANK" {
 		t.Errorf("company_raw = %q", j.CompanyRaw)
 	}
-	if j.City != "Ho Chi Minh" {
+	if j.City != "Hà Nội" {
 		t.Errorf("city = %q", j.City)
 	}
-	if j.URL != "https://topdev.vn/vieclam-lam-viec/backend-dev-100" {
+	if j.URL != "https://topdev.vn/viec-lam/agentic-engineer-python-go-c-c-backend-ai-agents-khoi-cong-nghe-thong-tin-2026td450887-mbbank-2148851" {
 		t.Errorf("url = %q", j.URL)
-	}
-	if j.PostedAt == nil || j.PostedAt.Format("2006-01-02") != "2026-12-03" {
-		t.Errorf("posted_at = %v", j.PostedAt)
 	}
 
 	j2 := jobs[1]
-	if j2.SourceJobID != "td-101" {
-		t.Errorf("source_job_id = %q, want %q", j2.SourceJobID, "td-101")
+	if j2.SourceJobID != "2149001" {
+		t.Errorf("source_job_id = %q, want %q", j2.SourceJobID, "2149001")
 	}
-	if j2.CompanyRaw != "Công ty Cổ Phần Abc" {
+	if j2.Title != "Senior Go Backend & Cloud" {
+		t.Errorf("title = %q", j2.Title)
+	}
+	if j2.CompanyRaw != "FPT Software" {
 		t.Errorf("company_raw = %q", j2.CompanyRaw)
+	}
+	if j2.City != "Hồ Chí Minh" {
+		t.Errorf("city = %q", j2.City)
 	}
 }
 

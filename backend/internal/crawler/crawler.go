@@ -18,6 +18,7 @@ import (
 	"unicode"
 
 	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/stealth"
 	"golang.org/x/time/rate"
 
@@ -60,9 +61,12 @@ const (
 	defaultMinDelay  = 3 * time.Second
 	defaultMaxDelay  = 6 * time.Second
 	crawlTimeout     = 45 * time.Minute
-	MaxListPages     = 50
 	maxRedirects     = 3
 )
+
+// MaxListPages bounds pagination per source. Exposed as a var so the CLI can
+// override it (default keeps prior behavior).
+var MaxListPages = 50
 
 var challengeMarkers = []string{
 	"cf-chl",
@@ -257,6 +261,12 @@ func WithDelays(min, max time.Duration) FetcherOption {
 	}
 }
 
+// WithRealBrowser enables the lazy go-rod + stealth browser fallback using the
+// system Chromium (headless, no-sandbox) for anti-bot challenge responses.
+func WithRealBrowser() FetcherOption {
+	return func(f *Fetcher) { f.newBrowser = newRealBrowser }
+}
+
 // NewFetcher returns a Fetcher with a real browser User-Agent and a rate limiter
 // that paces requests to minDelay..maxDelay per source.
 func NewFetcher(opts ...FetcherOption) *Fetcher {
@@ -396,9 +406,16 @@ func isChallenge(resp *http.Response, body []byte) bool {
 }
 
 // newRealBrowser creates a real go-rod browser with stealth evasions.
-// It is only invoked lazily on the first challenge response.
+// It is only invoked lazily on the first challenge response. It uses the
+// system Chromium (found via launcher.LookPath) with --no-sandbox so it can run
+// as a non-root user inside the container image.
 func newRealBrowser() (browser, error) {
-	b := rod.New()
+	l := launcher.New().NoSandbox(true)
+	if bin, ok := launcher.LookPath(); ok {
+		l = l.Bin(bin)
+	}
+	u := l.MustLaunch()
+	b := rod.New().ControlURL(u)
 	if err := b.Connect(); err != nil {
 		return nil, err
 	}
