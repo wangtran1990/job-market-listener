@@ -1,24 +1,26 @@
 // Package itviec implements the crawler.Source adapter for ITViec.
 //
-// Endpoint (best effort, to be confirmed against the live site):
+// Endpoint (confirmed against the live site):
 //
 //	GET https://itviec.com/it-jobs?page=N   (list)
-//	GET https://itviec.com{link}            (detail)
 //
-// Selectors (fixture-based, best effort):
-//   - job card:        div.job[data-id]
-//   - title link:      a.title[href]
-//   - company:         div.company
-//   - city:            div.city
-//   - posted at:       time.posted-on[datetime]
-//   - next page:       a.next[href]
+// Selectors (live markup):
+//   - job card:   <div class='job-card ...' data-search--job-selection-job-slug-value='<slug>-<id>'>…
+//   - posted:     <span class='small-text text-dark-grey'>Posted <n> hours ago</span>
+//   - title:      <h3 data-url='https://itviec.com/it-jobs/<slug>-<id>…'><a …>Title</a></h3>
+//   - company:    <a class="text-rich-grey" href="/companies/…">Company</a>
+//   - city:       <div class='…' title='Ha Noi'>Ha Noi</div>
+//
+// The job id is the trailing number of the slug.
 package itviec
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,8 +29,10 @@ import (
 
 const name = "itviec"
 
-var jobRe = regexp.MustCompile(`(?s)<div class="job" data-id="([^"]+)">\s*<a class="title" href="([^"]+)">([^<]+)</a>\s*<div class="company">([^<]+)</div>\s*<div class="city">([^<]+)</div>\s*<time class="posted-on" datetime="([^"]+)">[^<]*</time>`)
-var nextRe = regexp.MustCompile(`<a class="next" href="([^"]+)"`)
+var jobRe = regexp.MustCompile(`(?s)<div class='job-card[^']*'[^>]*data-search--job-selection-job-slug-value='([^']+)'[^>]*>.*?Posted\s*([^<]+?)\s*</span>.*?data-url='([^']+)'.*?<a [^>]*href="([^"]+)">([^<]+)</a>\s*</h3>.*?class="text-rich-grey"[^>]*>([^<]+)</a>.*?title='([^']+)'`)
+var nextRe = regexp.MustCompile(`rel="next"`)
+var idRe = regexp.MustCompile(`-(\d+)$`)
+var relTimeRe = regexp.MustCompile(`(?i)(\d+)\s*(minute|hour|day|week|month)`)
 var detailRe = regexp.MustCompile(`(?s)<h1 class="job-title">([^<]+)</h1>\s*<div class="job-company">([^<]+)</div>\s*<div class="job-city">([^<]+)</div>\s*<time datetime="([^"]+)">[^<]*</time>\s*<div class="job-description">([^<]+)</div>`)
 
 type Adapter struct {
@@ -98,24 +102,60 @@ func parseDetail(body string) (*crawler.RawJob, error) {
 func parseList(body, baseURL string) ([]crawler.RawJob, bool, error) {
 	var out []crawler.RawJob
 	for _, m := range jobRe.FindAllStringSubmatch(body, -1) {
-		if len(m) < 7 {
+		if len(m) < 8 {
 			continue
 		}
-		u, err := crawler.ResolveURL(baseURL, m[2])
+		slug := strings.TrimSpace(m[1])
+		u, err := crawler.ResolveURL(baseURL, "/it-jobs/"+slug)
 		if err != nil {
 			continue
 		}
-		postedAt, _ := time.Parse("2006-01-02", strings.TrimSpace(m[6]))
+		id := slug
+		if sm := idRe.FindStringSubmatch(slug); sm != nil {
+			id = sm[1]
+		}
+		title := html.UnescapeString(strings.TrimSpace(m[5]))
+		company := html.UnescapeString(strings.TrimSpace(m[6]))
 		out = append(out, crawler.RawJob{
 			Source:      name,
-			SourceJobID: strings.TrimSpace(m[1]),
+			SourceJobID: id,
 			URL:         u,
-			Title:       strings.TrimSpace(m[3]),
-			CompanyRaw:  strings.TrimSpace(m[4]),
-			City:        strings.TrimSpace(m[5]),
-			PostedAt:    &postedAt,
-			Body:        strings.TrimSpace(m[3]) + " at " + strings.TrimSpace(m[4]),
+			Title:       title,
+			CompanyRaw:  company,
+			City:        html.UnescapeString(strings.TrimSpace(m[7])),
+			PostedAt:    parsePostedAt(m[2]),
+			Body:        title + " at " + company,
 		})
 	}
 	return out, nextRe.MatchString(body), nil
+}
+
+// parsePostedAt converts ITViec's relative "Posted X hours ago" text into an
+// absolute timestamp (UTC-relative to now).
+func parsePostedAt(txt string) *time.Time {
+	m := relTimeRe.FindStringSubmatch(txt)
+	if m == nil {
+		return nil
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		return nil
+	}
+	var unit time.Duration
+	switch strings.ToLower(m[2]) {
+	case "minute":
+		unit = time.Minute
+	case "hour":
+		unit = time.Hour
+	case "day":
+		unit = 24 * time.Hour
+	case "week":
+		unit = 7 * 24 * time.Hour
+	case "month":
+		unit = 30 * 24 * time.Hour
+	default:
+		return nil
+	}
+	t := time.Now().Add(-time.Duration(n) * unit)
+	return &t
 }

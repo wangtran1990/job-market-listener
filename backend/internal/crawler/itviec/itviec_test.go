@@ -35,31 +35,34 @@ func TestAdapterParseList(t *testing.T) {
 	}
 
 	j := jobs[0]
-	if j.SourceJobID != "itv-50" {
-		t.Errorf("source_job_id = %q, want %q", j.SourceJobID, "itv-50")
+	if j.SourceJobID != "1528" {
+		t.Errorf("source_job_id = %q, want %q", j.SourceJobID, "1528")
 	}
-	if j.Title != "Ruby Developer" {
+	if j.Title != "[Middle, Senior] BackEnd Engineer (Java, Spring Boot)" {
 		t.Errorf("title = %q", j.Title)
 	}
-	if j.CompanyRaw != "VNG Corporation" {
+	if j.CompanyRaw != "MB Bank" {
 		t.Errorf("company_raw = %q", j.CompanyRaw)
 	}
-	if j.City != "Ho Chi Minh City" {
+	if j.City != "Ha Noi" {
 		t.Errorf("city = %q", j.City)
 	}
-	if j.URL != "https://itviec.com/it-jobs/ruby-dev-50" {
+	if j.URL != "https://itviec.com/it-jobs/middle-senior-backend-engineer-java-spring-boot-mb-bank-1528" {
 		t.Errorf("url = %q", j.URL)
 	}
-	if j.PostedAt == nil || j.PostedAt.Format("2006-01-02") != "2026-12-07" {
-		t.Errorf("posted_at = %v", j.PostedAt)
+	if j.PostedAt == nil {
+		t.Error("posted_at = nil, want a timestamp")
 	}
 
 	j2 := jobs[1]
-	if j2.SourceJobID != "itv-51" {
-		t.Errorf("source_job_id = %q, want %q", j2.SourceJobID, "itv-51")
+	if j2.SourceJobID != "5050" {
+		t.Errorf("source_job_id = %q, want %q", j2.SourceJobID, "5050")
 	}
-	if j2.CompanyRaw != "Công ty Cổ Phần MoMo" {
+	if j2.CompanyRaw != "VNG Corporation" {
 		t.Errorf("company_raw = %q", j2.CompanyRaw)
+	}
+	if j2.City != "Ho Chi Minh" {
+		t.Errorf("city = %q", j2.City)
 	}
 }
 
