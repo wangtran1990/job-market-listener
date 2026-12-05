@@ -61,6 +61,7 @@ const (
 	defaultMaxDelay  = 6 * time.Second
 	crawlTimeout     = 45 * time.Minute
 	MaxListPages     = 50
+	maxRedirects     = 3
 )
 
 var challengeMarkers = []string{
@@ -105,6 +106,28 @@ func NormalizeURL(raw string) string {
 	u.RawQuery = q.Encode()
 
 	return u.String()
+}
+
+// ResolveURL resolves ref against base and rejects the result unless it uses
+// the http/https scheme and stays on base's host, preventing adapters from
+// emitting off-site URLs (SSRF).
+func ResolveURL(base, ref string) (string, error) {
+	b, err := url.Parse(base)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(strings.TrimSpace(ref))
+	if err != nil {
+		return "", err
+	}
+	r := b.ResolveReference(u)
+	if r.Scheme != "http" && r.Scheme != "https" {
+		return "", fmt.Errorf("disallowed scheme %q", r.Scheme)
+	}
+	if !strings.EqualFold(r.Host, b.Host) {
+		return "", fmt.Errorf("host %q outside base %q", r.Host, b.Host)
+	}
+	return r.String(), nil
 }
 
 var companyLegalStopWords = map[string]struct{}{
@@ -234,16 +257,22 @@ func WithDelays(min, max time.Duration) FetcherOption {
 	}
 }
 
-// WithBrowser injects a browser constructor. When nil, no browser fallback is available.
-func WithBrowser(newBrowser func() (browser, error)) FetcherOption {
-	return func(f *Fetcher) { f.newBrowser = newBrowser }
-}
-
 // NewFetcher returns a Fetcher with a real browser User-Agent and a rate limiter
 // that paces requests to minDelay..maxDelay per source.
 func NewFetcher(opts ...FetcherOption) *Fetcher {
 	f := &Fetcher{
-		client:   &http.Client{Timeout: 30 * time.Second},
+		client: &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= maxRedirects {
+					return fmt.Errorf("stopped after %d redirects", maxRedirects)
+				}
+				if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+					return fmt.Errorf("redirect to different host %q not allowed", req.URL.Host)
+				}
+				return nil
+			},
+		},
 		ua:       defaultUserAgent,
 		minDelay: defaultMinDelay,
 		maxDelay: defaultMaxDelay,

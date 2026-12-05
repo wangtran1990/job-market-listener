@@ -122,27 +122,6 @@ WHERE id = $1
 	return nil
 }
 
-func (s *Store) ClaimPendingDedup(ctx context.Context, limit int) ([]JobPosting, error) {
-	const q = `
-UPDATE job_postings
-SET dedup_status = 'processing'
-WHERE id IN (
-    SELECT id FROM job_postings
-    WHERE extraction_status = 'done' AND dedup_status = 'pending'
-    ORDER BY id
-    FOR UPDATE SKIP LOCKED
-    LIMIT $1
-)
-RETURNING id, source, source_job_id, canonical_job_id, last_crawl_run_id,
-          url, url_norm, content_hash, raw_payload, raw_title, company_raw,
-          company_norm, city, extraction_version, extraction_status,
-          extraction_attempts, extraction_error, extracted_at, dedup_status,
-          posted_at, first_seen_at, last_seen_at
-`
-	rows, err := s.pool.Query(ctx, q, limit)
-	return s.scanPostings(ctx, rows, err)
-}
-
 func (s *Store) MarkDedupResult(ctx context.Context, postingID int64, canonicalID *int64, status string) error {
 	const q = `
 UPDATE job_postings

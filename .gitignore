@@ -11,7 +11,7 @@ backend/internal/api/dist/*
 !backend/internal/api/dist/index.html
 
 # Binaries & test artifacts
-jml
+/jml
 backend/jml
 *.exe
 *.out

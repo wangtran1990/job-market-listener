@@ -385,8 +385,6 @@ func trimJSONFence(s string) string {
 	return strings.TrimSpace(s)
 }
 
-var _ = time.Second
-
 func readPrompt(name string) (string, error) {
 	b, err := prompts.FS.ReadFile(name)
 	if err != nil {

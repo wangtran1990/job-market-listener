@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -115,7 +114,7 @@ func parseList(body, baseURL string) ([]crawler.RawJob, bool, error) {
 			continue
 		}
 		href := m[1]
-		u, err := resolveURL(baseURL, href)
+		u, err := crawler.ResolveURL(baseURL, href)
 		if err != nil {
 			continue
 		}
@@ -133,19 +132,4 @@ func parseList(body, baseURL string) ([]crawler.RawJob, bool, error) {
 	}
 	hasNext := nextRe.MatchString(body)
 	return out, hasNext, nil
-}
-
-func resolveURL(base, ref string) (string, error) {
-	u, err := url.Parse(ref)
-	if err != nil {
-		return "", err
-	}
-	if u.IsAbs() {
-		return u.String(), nil
-	}
-	b, err := url.Parse(base)
-	if err != nil {
-		return "", err
-	}
-	return b.ResolveReference(u).String(), nil
 }
