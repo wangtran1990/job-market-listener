@@ -8,11 +8,11 @@
 
 ## 2. Ràng buộc Kỹ thuật & Kiến trúc (trích từ `document/technical-design.md`)
 - **Stack công nghệ**:
-  - Backend: Go 1.27 (`net/http` ServeMux, `pgx/v5`, `pgvector-go`, `goose` embed migrations, `go-rod` + `go-rod/stealth` lazy fallback, `golang.org/x/time/rate`, `log/slog`, custom OpenAI-compatible HTTP client).
+  - Backend & TUI: Go 1.27 (`net/http` ServeMux, `pgx/v5`, `pgvector-go`, `goose` embed migrations, `go-rod` + `go-rod/stealth` lazy fallback, `golang.org/x/time/rate`, `log/slog`, custom OpenAI-compatible HTTP client, và Bubble Tea `charmbracelet/bubbletea`, `bubbles`, `lipgloss` cho Terminal UI `jml tui`).
   - Frontend: React 19 + Vite 8 + TypeScript 7 + TanStack Query 5 + React Router 8 (`react-router`) + Recharts 3 (build static và phục vụ từ Go).
   - Database: PostgreSQL 18 (`pgvector 0.8.7`, `pg_trgm`).
 - **Mô hình triển khai**:
-  - 1 binary Go duy nhất `jml` (`serve | crawl | reprocess | migrate`).
+  - 1 binary Go duy nhất `jml` (`serve | tui | crawl | reprocess | migrate`).
   - 2 Docker containers: `db` (`pgvector/pgvector:pg18-trixie`) và `app` (builder `node:26-trixie-slim` + `golang:1.27-trixie`, runtime `debian:trixie-slim` kèm `chromium`, `poppler-utils`).
 - **Dependency Rules**:
   - `internal/store` và `internal/llm` là **leaf packages** (không import ngược các package nghiệp vụ khác).
@@ -24,7 +24,7 @@
   - Hệ thống chỉ phục vụ mục đích cá nhân; **không trả nguyên văn JD** qua API.
   - **Không lưu file hoặc nội dung CV** vào DB (upload giới hạn ≤ 5MB qua `http.MaxBytesReader`, kiểm tra magic bytes `%PDF`/`PK`, xóa file tạm ngay trong `defer`).
   - Không để lộ credentials, token, API key trong source code, log hoặc tài liệu.
-  - Bind cổng cục bộ `127.0.0.1:8080`, bảo vệ các endpoint quản trị (`/api/crawl/*`, `/api/pipeline/*`, `/api/sources`) bằng `ADMIN_TOKEN`.
+  - Cấu hình `BIND_ADDR` mặc định `127.0.0.1` cục bộ (đặt `0.0.0.0` trong container Docker kết hợp ánh xạ cổng host `127.0.0.1:8080:8080`), bảo vệ các endpoint quản trị (`/api/crawl/*`, `/api/pipeline/*`, `/api/sources`) bằng `ADMIN_TOKEN` (fail-closed `503` khi chưa cấu hình).
 - **Nguyên tắc YAGNI**:
   - Không thêm message broker/queue riêng, OCR cho CV ảnh, lưu lịch sử nhiều phiên bản CV, multi-user auth/RBAC, OpenAPI codegen, materialized view hay transitive canonical merge khi chưa thực sự cần thiết.
 

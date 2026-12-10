@@ -129,7 +129,71 @@ M1 ───────┼──▶ Lane B (@go-specialist): M3 (4 crawlers + f
 
 ---
 
-## 3. Rủi ro chính & Cách xử lý
+## 3. Kế hoạch Phase 7: Refactor Cấu trúc, Concurrency, Hiệu năng & DB
+
+- **Mục tiêu**: Tái cấu trúc codebase Backend & Frontend gọn sạch, xử lý triệt để race condition & stale processing recovery, tối ưu truy vấn vector/thời gian trên PostgreSQL 18 mà vẫn giữ đúng 6 bảng cốt lõi, leaf packages (`store`, `llm`) và duy nhất 1 custom interface `crawler.Source`.
+- **Các bước triển khai (Steps 28–30)**:
+  - **Step 28 — Đồng bộ tài liệu dự án (`@fixer`)**: Cập nhật `document/business-requirements.md`, `document/technical-design.md`, `document/implementation-plan.md`, `AGENTS.md`, `document/tracking.md` theo quyết định kiến trúc, bảo mật và Bubble Tea TUI.
+  - **Step 29 — Refactor Backend, Concurrency & Tối ưu DB (`@go-specialist`)**:
+    - Tách `CrawlRunner` khỏi `backend/cmd/jml/main.go` sang `backend/internal/runner/`; loại bỏ toàn bộ interface/adapter dư thừa để giữ đúng 1 custom interface `crawler.Source` và bảo toàn `store`/`llm` là leaf packages.
+    - Thêm 2 migration mở rộng an toàn (giữ nguyên đúng 6 bảng):
+      - `backend/migrations/00002_perf_and_recovery.sql` (`SET lock_timeout = '3s';`): thêm cột nullable `claimed_at TIMESTAMPTZ` trên `job_postings` + partial index hỗ trợ worker pool thu hồi các bản ghi bị treo ở trạng thái `'processing'`.
+      - `backend/migrations/00003_effective_posted_idx.sql` (`-- +goose NO TRANSACTION`, `SET lock_timeout = '3s';`): `CREATE INDEX CONCURRENTLY` trên `COALESCE(posted_at, first_seen_at)` của `canonical_jobs`.
+    - Tối ưu `MatchCandidates` bằng CTE `WITH top_jobs AS (...)` trước khi `LEFT JOIN job_postings` để kích hoạt HNSW index scan kết hợp `SET LOCAL hnsw.iterative_scan = relaxed_order;`.
+    - Chuyển `POST /api/crawl/trigger` sang chạy bất đồng bộ trả `202 Accepted` (`409 Conflict` khi đang có lần crawl giữ lock); đồng bộ filter lương `min_salary` (giữ fallback `salary_min`); tính `remote_ratio`/`hybrid_ratio`/`onsite_ratio` thực tế từ `canonical_jobs.work_mode`.
+  - **Step 30 — Refactor Frontend Feature-based (`@ts-specialist`)**:
+    - Tái tổ chức `frontend/src/` theo cấu trúc feature-based: `app/`, `api/`, `components/{layout,ui}/`, `features/{dashboard,jobs,cv-match,ops}/`.
+    - Đồng bộ DTO/query params (`min_salary`, phản hồi `202 Accepted` / `409 Conflict` của trigger crawl, hiển thị tỷ lệ `remote_ratio`/`hybrid_ratio`/`onsite_ratio` thực).
+- **Verification Gates Phase 7**:
+  - `gofmt`, `go vet ./...`, `go test -race ./...` và `go build ./...` pass sạch không race, không cảnh báo.
+  - Kiểm tra tĩnh xác nhận `internal/store` và `internal/llm` là leaf packages; chỉ có duy nhất 1 custom interface `crawler.Source`.
+  - Migration `00001`→`00002`→`00003` chạy idempotent (`up`/`down`/`up`) trên PostgreSQL 18 + pgvector, tổng số bảng vẫn đúng 6; `EXPLAIN (ANALYZE, BUFFERS)` xác nhận `MatchCandidates` sử dụng HNSW scan và lọc thời gian dùng `idx_canonical_effective_posted`.
+  - Frontend `npx tsc --noEmit` và `npm run build` pass hoàn toàn.
+
+---
+
+## 4. Kế hoạch Phase 8: Vá Lỗi An Ninh Bảo Mật Toàn Diện
+
+- **Mục tiêu**: Hardening toàn bộ bề mặt tấn công trên HTTP API, Crawler, CV Parser, Frontend SPA và Docker runtime trước khi đưa dịch vụ vào vận hành thực tế.
+- **Các bước triển khai (Steps 31–32)**:
+  - **Step 31 — Triển khai Security Hardening (`@go-specialist`, `@ts-specialist`, `@fixer`)**:
+    - **HTTP Security Headers**: gắn `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy` và `Content-Security-Policy` chặt chẽ.
+    - **CSRF Protection**: kiểm tra `Sec-Fetch-Site` và `Origin` cho các request thay đổi trạng thái (`POST`/`PATCH`/`PUT`/`DELETE`).
+    - **SSRF & DNS-Rebinding Protection**: tích hợp custom `DialContext` trong crawler HTTP transport để phân giải DNS và chặn loopback/private/link-local/metadata IP trước khi dial TCP; duy trì allowlist host, giới hạn redirect `≤ 3` hop cùng host và `io.LimitReader`.
+    - **CV Parser Hardening**: giữ giới hạn upload `≤ 5MB` (`http.MaxBytesReader`), kiểm tra magic bytes `%PDF`/`PK`, giới hạn giải nén DOCX (`≤ 10MB` XML, `≤ 200,000` ký tự, chặn XML entity expansion), timeout `pdftotext` 20s, xóa file tạm trong `defer`, không lưu DB.
+    - **Frontend URL Allowlist**: lọc chặt scheme `http:`/`https:` trước khi render `href` cho toàn bộ `source_links`.
+    - **Docker & Network Hardening**: hỗ trợ `BIND_ADDR` (mặc định `127.0.0.1` cục bộ, đặt `0.0.0.0` trong container kết hợp `127.0.0.1:8080:8080` trên host), chạy container `app` với non-root user, `cap_drop: [ALL]`, `no-new-privileges:true`, fail-closed `ADMIN_TOKEN` (`503`).
+  - **Step 32 — Security Audit & Regression Sweep (`@reviewer`, `@db-reviewer`)**:
+    - Rà soát toàn bộ mã nguồn Go, TypeScript, SQL, `Dockerfile`, `docker-compose.yml` và `.env.example`; chạy bộ test bảo mật cho từng vector tấn công.
+- **Verification Gates Phase 8**:
+  - Test bảo mật pass với `-race`: SSRF `DialContext` chặn loopback/RFC1918/link-local; CSRF chặn cross-site `POST`/`PATCH` với `403`; response có đủ security headers; CV parser chặn oversize/magic bytes sai/zip-bomb; Frontend chặn `javascript:`/`data:` URL.
+  - Quét tĩnh xác nhận không rò rỉ secret/token/raw JD; `docker compose config` hợp lệ với non-root, `cap_drop: [ALL]`, `no-new-privileges:true` và chỉ publish `127.0.0.1:8080`.
+
+---
+
+## 5. Kế hoạch Phase 9: Bubble Tea TUI, Verification, Service Startup & Hướng dẫn Sử dụng
+
+- **Mục tiêu**: Xây dựng giao diện dòng lệnh tương tác `jml tui` bằng Go Bubble Tea song song với Web Dashboard, kiểm định toàn bộ hệ thống trên Docker thực tế, khởi chạy dịch vụ ổn định và hoàn thiện tài liệu hướng dẫn sử dụng.
+- **Các bước triển khai (Steps 33–36)**:
+  - **Step 33 — Xây dựng Bubble Tea TUI (`@go-specialist`)**:
+    - Bổ sung `backend/internal/tui/` (`github.com/charmbracelet/bubbletea`, `bubbles`, `lipgloss`) dưới dạng thin REST client gọi `JML_API_URL` (mặc định `http://127.0.0.1:8080`, hỗ trợ `ADMIN_TOKEN`).
+    - Nối subcommand `jml tui` trong `backend/cmd/jml/main.go` (đủ 5 subcommands: `serve | tui | crawl | reprocess | migrate`).
+    - Triển khai đầy đủ 4 màn hình: Dashboard/Trends (WoW/MoM/YoY + work mode ratios + top skills), Job Explorer + Detail (filter/search/pagination/detail), CV Matching tức thời (nhập đường dẫn PDF/DOCX + bộ lọc -> Top 10 match/skill gaps/cv suggestions), Ops Control Center (`crawl_runs`, pipeline status, `llm_usage`, bật/tắt sources, trigger crawl `202`/`409`, retry dead).
+  - **Step 34 — Kiểm thử TUI & Regression Suite (`@go-specialist`, `@reviewer`)**:
+    - Viết unit/integration tests cho `internal/tui` dùng `httptest.Server` kiểm tra cả 4 tab, luồng điều hướng phím tắt, xử lý lỗi API (`401`, `409`, `503`, timeout).
+    - Chạy toàn bộ test suite Backend (`go test -race ./...`) & Frontend (`npx tsc --noEmit`, `npm run build`).
+  - **Step 35 — Build Production, Khởi chạy Service & E2E Verification (`@fixer`)**:
+    - Build & khởi chạy `docker compose up -d --build` (`db` + `app`), verify healthcheck, migrations `00001`–`00003`, các endpoint REST (`/api/healthz`, `/api/trends/*`, `/api/jobs`, `/api/facets`, `/api/crawl/trigger` `401`/`202`), Web Dashboard và kết nối thực tế của `jml tui` tới service đang chạy.
+  - **Step 36 — Hoàn thiện `README.md` & Nghiệm thu (`@fixer`)**:
+    - Cập nhật `README.md` với hướng dẫn cài đặt, cấu hình `.env` (`BIND_ADDR`, `JML_API_URL`, `ADMIN_TOKEN`, ...), vận hành Docker, Web Dashboard, đầy đủ 5 CLI subcommands và bảng phím tắt `jml tui`.
+- **Verification Gates Phase 9**:
+  - `gofmt`, `go vet ./...`, `go test -race ./...` (bao gồm `internal/tui`), Frontend `tsc --noEmit` & `npm run build` đều pass 100%.
+  - `docker compose ps` cho thấy cả `db` và `app` đều `Up (healthy)`, cổng chỉ bind `127.0.0.1:8080`, `GET /api/healthz` trả `200`, Web Dashboard tải SPA bình thường, `jml tui` chạy và tương tác được với API cục bộ.
+  - `README.md` khớp thực tế triển khai, không chứa giá trị bí mật từ `.env`.
+
+---
+
+## 6. Rủi ro chính & Cách xử lý
 
 | Rủi ro | Tác động | Cách xử lý trong quá trình triển khai |
 | :--- | :--- | :--- |

@@ -8,7 +8,17 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
+)
+
+const (
+	defaultTimeout      = 60 * time.Second
+	defaultBaseBackoff  = 1 * time.Second
+	maxRetryAfter       = 30 * time.Second
+	maxRetryAttempts    = 4
+	maxResponseBodySize = 8 << 20
 )
 
 // Usage tracks token consumption for a single call.
@@ -21,19 +31,33 @@ type Usage struct {
 
 // Client is a minimal OpenAI-compatible HTTP client.
 type Client struct {
-	baseURL    string
-	apiKey     string
-	httpClient *http.Client
+	baseURL     string
+	apiKey      string
+	httpClient  *http.Client
+	baseBackoff time.Duration
 }
 
+// New constructs an OpenAI-compatible LLM client with pooled HTTP transport.
 func New(baseURL, apiKey string, timeout time.Duration) *Client {
 	if timeout <= 0 {
-		timeout = 60 * time.Second
+		timeout = defaultTimeout
+	}
+	var transport http.RoundTripper
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr := dt.Clone()
+		tr.MaxIdleConns = 32
+		tr.MaxIdleConnsPerHost = 16
+		tr.IdleConnTimeout = 90 * time.Second
+		transport = tr
 	}
 	return &Client{
-		baseURL:    baseURL,
-		apiKey:     apiKey,
-		httpClient: &http.Client{Timeout: timeout},
+		baseURL: strings.TrimRight(baseURL, "/"),
+		apiKey:  apiKey,
+		httpClient: &http.Client{
+			Timeout:   timeout,
+			Transport: transport,
+		},
+		baseBackoff: defaultBaseBackoff,
 	}
 }
 
@@ -93,20 +117,13 @@ func (c *Client) Embed(ctx context.Context, model string, texts []string) ([][]f
 }
 
 func (c *Client) postJSON(ctx context.Context, path string, data []byte, v any) (Usage, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(data))
-	if err != nil {
-		return Usage{}, fmt.Errorf("create request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
-
-	resp, err := c.doWithRetry(req)
+	resp, err := c.doWithRetry(ctx, path, data)
 	if err != nil {
 		return Usage{}, err
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize))
 	if err != nil {
 		return Usage{}, fmt.Errorf("read response: %w", err)
 	}
@@ -121,28 +138,32 @@ func (c *Client) postJSON(ctx context.Context, path string, data []byte, v any) 
 	return usageFrom(v), nil
 }
 
-func (c *Client) doWithRetry(req *http.Request) (*http.Response, error) {
-	const maxAttempts = 4
-	backoff := 1 * time.Second
+func (c *Client) doWithRetry(ctx context.Context, path string, bodyBytes []byte) (*http.Response, error) {
+	backoff := c.baseBackoff
+	if backoff <= 0 {
+		backoff = defaultBaseBackoff
+	}
 
 	var lastErr error
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		if attempt > 1 {
-			// Rewind body for retry.
-			req.Body = io.NopCloser(bytes.NewReader(mustCopyBytes(req.Body)))
-			select {
-			case <-req.Context().Done():
-				return nil, req.Context().Err()
-			case <-time.After(backoff):
-			}
-			backoff *= 2
+	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, fmt.Errorf("create request: %w", err)
 		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			lastErr = err
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 				return nil, err
+			}
+			if attempt < maxRetryAttempts {
+				if err := sleepCtx(ctx, backoff); err != nil {
+					return nil, err
+				}
+				backoff *= 2
 			}
 			continue
 		}
@@ -151,33 +172,28 @@ func (c *Client) doWithRetry(req *http.Request) (*http.Response, error) {
 		case http.StatusTooManyRequests:
 			drainBody(resp.Body)
 			resp.Body.Close()
-			retryAfter := retryAfter(resp.Header)
-			if retryAfter > 0 {
-				select {
-				case <-req.Context().Done():
-					return nil, req.Context().Err()
-				case <-time.After(retryAfter):
+			lastErr = fmt.Errorf("llm: rate limited (429), attempt %d/%d", attempt, maxRetryAttempts)
+			if attempt < maxRetryAttempts {
+				delay := retryAfter(resp.Header)
+				if delay <= 0 {
+					delay = backoff
+					backoff *= 2
 				}
-			} else {
-				select {
-				case <-req.Context().Done():
-					return nil, req.Context().Err()
-				case <-time.After(backoff):
+				if err := sleepCtx(ctx, delay); err != nil {
+					return nil, err
 				}
-				backoff *= 2
 			}
-			lastErr = fmt.Errorf("llm: rate limited (429), attempt %d/%d", attempt, maxAttempts)
 			continue
 		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 			drainBody(resp.Body)
 			resp.Body.Close()
-			lastErr = fmt.Errorf("llm: server error %d, attempt %d/%d", resp.StatusCode, attempt, maxAttempts)
-			select {
-			case <-req.Context().Done():
-				return nil, req.Context().Err()
-			case <-time.After(backoff):
+			lastErr = fmt.Errorf("llm: server error %d, attempt %d/%d", resp.StatusCode, attempt, maxRetryAttempts)
+			if attempt < maxRetryAttempts {
+				if err := sleepCtx(ctx, backoff); err != nil {
+					return nil, err
+				}
+				backoff *= 2
 			}
-			backoff *= 2
 			continue
 		case http.StatusUnauthorized, http.StatusBadRequest:
 			// Never retry 401/400.
@@ -187,6 +203,20 @@ func (c *Client) doWithRetry(req *http.Request) (*http.Response, error) {
 		}
 	}
 	return nil, lastErr
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 func (c *Client) handleError(status int, raw []byte) error {
@@ -207,34 +237,84 @@ func (c *Client) handleError(status int, raw []byte) error {
 func usageFrom(v any) Usage {
 	switch m := v.(type) {
 	case *chatResponse:
-		return Usage{PromptTokens: m.Usage.PromptTokens, CompletionTokens: m.Usage.CompletionTokens, TotalTokens: m.Usage.TotalTokens, Requests: 1}
+		return Usage{
+			PromptTokens:     m.Usage.PromptTokens,
+			CompletionTokens: m.Usage.CompletionTokens,
+			TotalTokens:      m.Usage.TotalTokens,
+			Requests:         1,
+		}
 	case chatResponse:
-		return Usage{PromptTokens: m.Usage.PromptTokens, CompletionTokens: m.Usage.CompletionTokens, TotalTokens: m.Usage.TotalTokens, Requests: 1}
+		return Usage{
+			PromptTokens:     m.Usage.PromptTokens,
+			CompletionTokens: m.Usage.CompletionTokens,
+			TotalTokens:      m.Usage.TotalTokens,
+			Requests:         1,
+		}
 	case *embedResponse:
-		return Usage{TotalTokens: m.Usage.TotalTokens, Requests: 1}
+		pt := m.Usage.PromptTokens
+		if pt == 0 {
+			pt = m.Usage.TotalTokens
+		}
+		return Usage{PromptTokens: pt, TotalTokens: m.Usage.TotalTokens, Requests: 1}
 	case embedResponse:
-		return Usage{TotalTokens: m.Usage.TotalTokens, Requests: 1}
+		pt := m.Usage.PromptTokens
+		if pt == 0 {
+			pt = m.Usage.TotalTokens
+		}
+		return Usage{PromptTokens: pt, TotalTokens: m.Usage.TotalTokens, Requests: 1}
 	}
 	return Usage{}
 }
 
-func mustCopyBytes(r io.Reader) []byte {
-	b, _ := io.ReadAll(r)
-	return b
-}
+func drainBody(r io.Reader) { _, _ = io.Copy(io.Discard, r) }
 
-func drainBody(r io.Reader) { io.Copy(io.Discard, r) }
-
+// retryAfter parses RFC 9110 Retry-After (integer seconds or HTTP-date), clamped to maxRetryAfter.
 func retryAfter(h http.Header) time.Duration {
-	if v := h.Get("Retry-After"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			return d
+	v := strings.TrimSpace(h.Get("Retry-After"))
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs <= 0 {
+			return 0
 		}
-		if s, err := time.Parse("Mon, 2 Jan 2006 15:04:05 GMT", v); err == nil {
-			return time.Until(s)
+		d := time.Duration(secs) * time.Second
+		if d > maxRetryAfter {
+			return maxRetryAfter
 		}
+		return d
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		d := time.Until(t)
+		if d <= 0 {
+			return 0
+		}
+		if d > maxRetryAfter {
+			return maxRetryAfter
+		}
+		return d
 	}
 	return 0
+}
+
+// TrimJSONFence strips leading ```json / ``` fences and trailing ``` from an
+// LLM JSON response so it can be unmarshalled safely.
+func TrimJSONFence(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "```") {
+		if nl := strings.IndexByte(s, '\n'); nl != -1 {
+			header := strings.TrimSpace(s[3:nl])
+			if header == "" || strings.EqualFold(header, "json") {
+				s = s[nl+1:]
+			}
+		} else {
+			s = strings.TrimPrefix(s, "```json")
+			s = strings.TrimPrefix(s, "```JSON")
+			s = strings.TrimPrefix(s, "```")
+		}
+	}
+	s = strings.TrimSuffix(strings.TrimSpace(s), "```")
+	return strings.TrimSpace(s)
 }
 
 // ----- wire types -----

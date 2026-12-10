@@ -1,0 +1,315 @@
+// Package runner orchestrates concurrent job-board crawling and post-crawl
+// pipeline draining under a PostgreSQL advisory lock.
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"job-market-listener/backend/internal/crawler"
+	"job-market-listener/backend/internal/crawler/itviec"
+	"job-market-listener/backend/internal/crawler/topcv"
+	"job-market-listener/backend/internal/crawler/topdev"
+	"job-market-listener/backend/internal/crawler/vietnamworks"
+	"job-market-listener/backend/internal/pipeline"
+	"job-market-listener/backend/internal/scheduler"
+	"job-market-listener/backend/internal/store"
+)
+
+const finishRunTimeout = 5 * time.Second
+
+// CrawlRunner coordinates multi-source crawling and pipeline draining.
+// Concurrency is protected by PostgreSQL advisory locks, a local mutex for
+// lifecycle transitions, and a WaitGroup tracking background runs.
+type CrawlRunner struct {
+	store   *store.Store
+	fetcher *crawler.Fetcher
+	pip     *pipeline.Pipeline
+	lockKey int64
+	log     *slog.Logger
+
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
+
+	// unexported test seams for offline unit testing without live Postgres
+	tryLockFn   func(ctx context.Context, key int64) (unlock func(context.Context) error, acquired bool, err error)
+	listSrcFn   func(ctx context.Context) ([]store.SourceConfig, error)
+	startRunFn  func(ctx context.Context, source string) (int64, error)
+	finishRunFn func(ctx context.Context, runID int64, status string, fetched, new_, updated, skipped, failed int, errorSummary *string) error
+	upsertFn    crawler.UpsertFunc
+	buildSrcFn  func(name string, f *crawler.Fetcher) crawler.Source
+	drainFn     func(ctx context.Context) error
+}
+
+// New constructs a CrawlRunner wired to concrete store, fetcher, and pipeline.
+func New(st *store.Store, fetcher *crawler.Fetcher, pip *pipeline.Pipeline, lockKey int64, log *slog.Logger) *CrawlRunner {
+	if lockKey == 0 {
+		lockKey = scheduler.DefaultLockKey
+	}
+	if fetcher == nil {
+		fetcher = crawler.NewFetcher()
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	return &CrawlRunner{
+		store:   st,
+		fetcher: fetcher,
+		pip:     pip,
+		lockKey: lockKey,
+		log:     log,
+	}
+}
+
+func (r *CrawlRunner) acquireLock(ctx context.Context) (func(context.Context) error, bool, error) {
+	if r.tryLockFn != nil {
+		return r.tryLockFn(ctx, r.lockKey)
+	}
+	if r.store == nil {
+		return nil, false, errors.New("runner: store is required")
+	}
+	lock, err := r.store.TryAdvisoryLock(ctx, r.lockKey)
+	if err != nil {
+		return nil, false, err
+	}
+	if lock == nil {
+		return nil, false, nil
+	}
+	return lock.Unlock, true, nil
+}
+
+func (r *CrawlRunner) listSources(ctx context.Context) ([]store.SourceConfig, error) {
+	if r.listSrcFn != nil {
+		return r.listSrcFn(ctx)
+	}
+	return r.store.ListSources(ctx)
+}
+
+func (r *CrawlRunner) startRun(ctx context.Context, source string) (int64, error) {
+	if r.startRunFn != nil {
+		return r.startRunFn(ctx, source)
+	}
+	return r.store.StartCrawlRun(ctx, source)
+}
+
+func (r *CrawlRunner) finishRun(ctx context.Context, runID int64, status string, fetched, new_, updated, skipped, failed int, errSummary *string) error {
+	if r.finishRunFn != nil {
+		return r.finishRunFn(ctx, runID, status, fetched, new_, updated, skipped, failed, errSummary)
+	}
+	return r.store.FinishCrawlRun(ctx, runID, status, fetched, new_, updated, skipped, failed, errSummary)
+}
+
+func (r *CrawlRunner) upsertPosting() crawler.UpsertFunc {
+	if r.upsertFn != nil {
+		return r.upsertFn
+	}
+	return r.store.UpsertPosting
+}
+
+func (r *CrawlRunner) buildAdapter(name string, f *crawler.Fetcher) crawler.Source {
+	if r.buildSrcFn != nil {
+		return r.buildSrcFn(name, f)
+	}
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "vietnamworks":
+		return vietnamworks.New(f)
+	case "topdev":
+		return topdev.New(f)
+	case "topcv":
+		return topcv.New(f)
+	case "itviec":
+		return itviec.New(f)
+	default:
+		return nil
+	}
+}
+
+func (r *CrawlRunner) drainPipeline(ctx context.Context) error {
+	if r.drainFn != nil {
+		return r.drainFn(ctx)
+	}
+	if r.pip == nil {
+		return nil
+	}
+	r.pip.Wake()
+	return r.pip.Run(ctx)
+}
+
+// Run synchronously acquires the advisory lock, crawls the requested (or all enabled)
+// sources, records crawl_runs lifecycle rows, and drains the extraction pipeline.
+func (r *CrawlRunner) Run(ctx context.Context, sources []string) error {
+	unlock, ok, err := r.acquireLock(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire crawl lock: %w", err)
+	}
+	if !ok {
+		return scheduler.ErrLocked
+	}
+	defer func() {
+		if uerr := unlock(context.WithoutCancel(ctx)); uerr != nil {
+			r.log.Error("release crawl lock failed", "error", uerr)
+		}
+	}()
+	return r.RunLocked(ctx, sources)
+}
+
+// TriggerAsync synchronously acquires the advisory lock and starts crawling in a
+// tracked background goroutine bound to appCtx. Returns scheduler.ErrLocked immediately
+// if another crawl is already running.
+func (r *CrawlRunner) TriggerAsync(appCtx context.Context, sources []string) ([]string, error) {
+	if appCtx == nil {
+		appCtx = context.Background()
+	}
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, errors.New("crawl runner is shutting down")
+	}
+
+	unlock, ok, err := r.acquireLock(appCtx)
+	if err != nil {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("acquire crawl lock: %w", err)
+	}
+	if !ok {
+		r.mu.Unlock()
+		return nil, scheduler.ErrLocked
+	}
+
+	targetSources := append([]string(nil), sources...)
+	r.wg.Add(1)
+	r.mu.Unlock()
+
+	go func() {
+		defer r.wg.Done()
+		defer func() {
+			if uerr := unlock(context.WithoutCancel(appCtx)); uerr != nil {
+				r.log.Error("release async crawl lock failed", "error", uerr)
+			}
+		}()
+		if err := r.RunLocked(appCtx, targetSources); err != nil && !errors.Is(err, context.Canceled) {
+			r.log.Error("async crawl failed", "error", err)
+		}
+	}()
+
+	return targetSources, nil
+}
+
+// RunLocked crawls sources and drains the pipeline assuming the caller already holds
+// the crawl advisory lock (used by Scheduler and Run/TriggerAsync).
+func (r *CrawlRunner) RunLocked(ctx context.Context, sources []string) error {
+	targetSources := sources
+	if len(targetSources) == 0 {
+		sc, err := r.listSources(ctx)
+		if err != nil {
+			return fmt.Errorf("list sources: %w", err)
+		}
+		for _, s := range sc {
+			if s.Enabled {
+				targetSources = append(targetSources, s.Source)
+			}
+		}
+	}
+
+	adapters := make([]crawler.Source, 0, len(targetSources))
+	for _, s := range targetSources {
+		srcFetcher := r.fetcher.CloneForSource()
+		if a := r.buildAdapter(s, srcFetcher); a != nil {
+			adapters = append(adapters, a)
+		}
+	}
+
+	upsert := r.upsertPosting()
+	var swg sync.WaitGroup
+	for _, adapter := range adapters {
+		swg.Add(1)
+		go func(src crawler.Source) {
+			defer swg.Done()
+			r.runOneSource(ctx, src, upsert)
+		}(adapter)
+	}
+	swg.Wait()
+
+	// Drain pipeline after crawl.
+	if err := r.drainPipeline(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("pipeline drain: %w", err)
+	}
+	return ctx.Err()
+}
+
+func (r *CrawlRunner) runOneSource(ctx context.Context, src crawler.Source, upsert crawler.UpsertFunc) {
+	runID, startErr := r.startRun(ctx, src.Name())
+	if startErr != nil {
+		r.log.Error("start crawl run failed", "source", src.Name(), "error", startErr)
+		return
+	}
+
+	var (
+		res    = crawler.RunResult{Source: src.Name()}
+		status = "failed"
+	)
+
+	defer func() {
+		var errSummary *string
+		if res.Error != "" {
+			s := res.Error
+			errSummary = &s
+		}
+		finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishRunTimeout)
+		defer cancel()
+		if err := r.finishRun(finCtx, runID, status, res.Fetched, res.New, res.Updated, res.Skipped, res.Failed, errSummary); err != nil {
+			r.log.Error("finish crawl run failed", "source", src.Name(), "run_id", runID, "error", err)
+		}
+	}()
+
+	res = crawler.RunSource(ctx, src, runID, nil, upsert)
+	status = classifyRunStatus(res)
+	r.log.Info("source crawl complete",
+		"source", src.Name(),
+		"run_id", runID,
+		"status", status,
+		"fetched", res.Fetched,
+		"new", res.New,
+		"updated", res.Updated,
+		"skipped", res.Skipped,
+		"failed", res.Failed,
+		"dur", res.Duration,
+	)
+}
+
+func classifyRunStatus(res crawler.RunResult) string {
+	hasErr := res.Failed > 0 || res.Error != ""
+	if !hasErr {
+		return "success"
+	}
+	if res.New+res.Updated == 0 {
+		return "failed"
+	}
+	return "partial"
+}
+
+// Wait blocks until all background crawls launched via TriggerAsync have finished.
+func (r *CrawlRunner) Wait() {
+	r.wg.Wait()
+}
+
+// Close prevents new async triggers, waits for active crawls to complete, and
+// closes the shared lazy browser if it was initialized.
+func (r *CrawlRunner) Close() error {
+	r.mu.Lock()
+	r.closed = true
+	r.mu.Unlock()
+
+	r.wg.Wait()
+	if r.fetcher != nil {
+		return r.fetcher.Close()
+	}
+	return nil
+}

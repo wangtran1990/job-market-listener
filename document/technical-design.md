@@ -1,16 +1,17 @@
 # Technical Design — Vietnam IT Job Market Listener
 
 ## 1. Nguyên tắc & Stack công nghệ
-- **Kiến trúc tổng thể**: 1 binary Go duy nhất (`jml`) với các subcommand `serve | crawl | reprocess | migrate`. Không sử dụng message broker riêng, không tách microservice.
+- **Kiến trúc tổng thể**: 1 binary Go duy nhất (`jml`) với 5 subcommands `serve | tui | crawl | reprocess | migrate`. Không sử dụng message broker riêng, không tách microservice.
 - **Triển khai Docker (2 containers)**:
   - `db`: `pgvector/pgvector:pg18-trixie` (PostgreSQL 18 + `pgvector 0.8.7` + `pg_trgm`).
   - `app`: Multi-stage build (`node:26-trixie-slim` build React/Vite TS -> `golang:1.27-trixie` build Go binary -> runtime `debian:trixie-slim` cài sẵn `chromium` và `poppler-utils`).
-  - Bảo mật & tài nguyên: Bind `127.0.0.1:8080:8080`, cấu hình `shm_size: 1gb` cho Chromium, bảo vệ các endpoint quản trị bằng `ADMIN_TOKEN` (tùy chọn tắt ở môi trường dev).
-- **Backend (Go 1.27)**:
+  - Bảo mật & tài nguyên: Biến `BIND_ADDR` mặc định `127.0.0.1` khi chạy cục bộ trên host và đặt `0.0.0.0` trong container kết hợp port mapping `127.0.0.1:8080:8080` trên host; cấu hình `shm_size: 1gb` cho Chromium; chạy container `app` với non-root user, `cap_drop: [ALL]`, `no-new-privileges:true`; bảo vệ các endpoint quản trị bằng `ADMIN_TOKEN` (fail-closed `503` khi chưa cấu hình).
+- **Backend & TUI (Go 1.27)**:
   - HTTP router: `net/http` (`ServeMux` chuẩn Go).
   - Database: `pgx/v5`, `pgvector-go`, `goose` (nhúng SQL migrations qua `embed`).
   - Crawling & Rate limit: `go-rod` + `go-rod/stealth` (khởi tạo lazy khi gặp Cloudflare/anti-bot), `golang.org/x/time/rate`, `log/slog`.
   - AI/LLM: Custom OpenAI-compatible HTTP client (~150 LOC) dùng `net/http` chuẩn, hỗ trợ OpenRouter hoặc các provider tương thích OpenAI.
+  - Terminal UI (`jml tui`): Bubble Tea (`github.com/charmbracelet/bubbletea`, `github.com/charmbracelet/bubbles`, `github.com/charmbracelet/lipgloss`) hoạt động như thin REST client kết nối tới `JML_API_URL` (mặc định `http://127.0.0.1:8080`).
 - **Frontend**:
   - React 19 + Vite 8 + TypeScript 7 + TanStack Query 5 + React Router 8 (`react-router` unified package) + Recharts 3.
   - Build thành static assets và phục vụ trực tiếp từ Go binary (`embed.FS`).
@@ -26,6 +27,7 @@
 | `pgvector-go` | `v0.4.1` | `github.com/pgvector/pgvector-go` |
 | `goose` | `v3.30.2` | `github.com/pressly/goose/v3` |
 | `go-rod` / `stealth` | `v0.116.2` / `v0.4.9` | `github.com/go-rod/rod`, `stealth` |
+| Bubble Tea Stack | `bubbletea`, `bubbles`, `lipgloss` | `github.com/charmbracelet/*` (Terminal UI `jml tui`, pin trong `go.mod`) |
 | `react` | `19.2.8` | Kèm `react-is` nếu Recharts yêu cầu |
 | `vite` / `@vitejs/plugin-react` | `8.4.1` / `6.2.1` | Bundler |
 | `typescript` | `7.0.2` | Type-checking |
@@ -39,42 +41,56 @@
 
 ```text
 job-market-listener/
+├── Dockerfile
 ├── docker-compose.yml
 ├── .env.example
+├── AGENTS.md
+├── README.md
 ├── document/
 │   ├── business-requirements.md
 │   ├── technical-design.md
+│   ├── implementation-plan.md
 │   └── tracking.md
 ├── backend/
-│   ├── cmd/jml/                 # Entrypoint CLI (serve, crawl, reprocess, migrate)
-│   ├── migrations/              # SQL migrations (goose)
+│   ├── cmd/jml/                 # Entrypoint CLI (serve, tui, crawl, reprocess, migrate)
+│   ├── migrations/              # SQL migrations (goose: 00001_init, 00002_perf_and_recovery, 00003_effective_posted_idx)
 │   ├── prompts/                 # System/user prompt templates cho Extract, Dedup, CV Match
 │   └── internal/
-│       ├── config/              # Đọc & validate env
+│       ├── config/              # Đọc & validate env (BIND_ADDR, PORT, JML_API_URL, ADMIN_TOKEN, ...)
 │       ├── store/               # Leaf package: PostgreSQL queries, tx, pgvector
 │       ├── llm/                 # Leaf package: OpenAI-compatible client & token tracking
 │       ├── crawler/
-│       │   ├── crawler.go       # Interface Source & shared HTTP/Rod helpers
+│       │   ├── crawler.go       # Duy nhất 1 custom interface Source & shared HTTP/Rod/SSRF-safe helpers
 │       │   ├── vietnamworks/
 │       │   ├── topdev/
 │       │   ├── topcv/
 │       │   └── itviec/
-│       ├── pipeline/            # Worker pool (extract -> embed -> dedup)
+│       ├── runner/              # CrawlRunner tách khỏi cmd/jml (điều phối crawl, advisory lock, cô lập lỗi nguồn)
+│       ├── pipeline/            # Worker pool (extract -> embed -> dedup + stale 'processing' recovery)
 │       ├── dedup/               # Tier 1, Tier 2 blocking, Tier 3 LLM adjudication
-│       ├── analytics/           # WoW / MoM / YoY aggregation & facets
-│       ├── cv/                  # Parse PDF/DOCX, filter, pre-score, LLM match
-│       ├── api/                 # REST handlers, middleware ADMIN_TOKEN, static SPA
-│       └── scheduler/           # Cron 2 lần/ngày + advisory lock
+│       ├── analytics/           # WoW / MoM / YoY aggregation, work_mode ratios & facets
+│       ├── cv/                  # Parse PDF/DOCX hardened, filter, pre-score, LLM match
+│       ├── api/                 # REST handlers, security/CSRF/ADMIN_TOKEN middleware, static SPA
+│       ├── scheduler/           # Cron 2 lần/ngày + advisory lock
+│       └── tui/                 # Bubble Tea thin REST client (4 màn hình: Dashboard, Jobs, CV Match, Ops)
 └── frontend/
     └── src/
-        ├── api/                 # Typed fetch client & TanStack Query hooks
-        ├── components/          # Shared UI components, charts, drawers
-        └── pages/               # Dashboard, JobExplorer, CVMatch, Ops
+        ├── app/                 # Router, QueryClient provider, App shell bootstrap
+        ├── api/                 # Typed fetch client, DTO types & TanStack Query hooks
+        ├── components/
+        │   ├── layout/          # AppShell, Sidebar/Header navigation
+        │   └── ui/              # Shared primitives (cards, badges, drawers, charts, safe links)
+        └── features/
+            ├── dashboard/       # Màn hình Dashboard / Trends (WoW, MoM, YoY)
+            ├── jobs/            # Màn hình Job Explorer & Detail Drawer
+            ├── cv-match/        # Màn hình CV Matching tức thời
+            └── ops/             # Màn hình Ops Control Center
 ```
 
 - **Quy tắc phụ thuộc (Dependency Rules)**:
   - `store` và `llm` là các **leaf packages** (không import ngược các package nghiệp vụ khác).
-  - Chỉ định nghĩa duy nhất 1 interface là `crawler.Source` cho 4 adapter nguồn tuyển dụng; các module còn lại dùng struct/function cụ thể.
+  - Loại bỏ toàn bộ interface/adapter dư thừa: chỉ định nghĩa duy nhất **1 custom interface là `crawler.Source`** cho 4 adapter nguồn tuyển dụng; các module còn lại (`runner`, `pipeline`, `dedup`, `analytics`, `cv`, `api`, `scheduler`, `tui`) dùng struct/function cụ thể.
+  - `internal/tui` là **thin REST client**: chỉ gọi HTTP API của `jml serve` qua `JML_API_URL`, không kết nối trực tiếp DB hay import `store`/`pipeline`/`crawler`.
 
 ---
 
@@ -232,6 +248,9 @@ CREATE TABLE llm_usage (
 ```
 
 - **Ghi chú Embedding Dimension**: Mặc định dùng `vector(1536)` (tương thích `text-embedding-3-small` và đa số model phổ biến). Nếu cấu hình `EMBEDDING_MODEL` có số chiều > 2000 (ví dụ `3072`), dùng kiểu `halfvec(3072)` với `halfvec_cosine_ops` cho HNSW index (pgvector giới hạn `vector` HNSW tối đa 2000 chiều).
+- **Migrations mở rộng an toàn (giữ nguyên đúng 6 bảng cốt lõi)**:
+  - `00002_perf_and_recovery.sql` (`SET lock_timeout = '3s';`): bổ sung cột nullable `claimed_at TIMESTAMPTZ` trên `job_postings` (cùng partial index cho trạng thái `'processing'`) để worker pool phát hiện và tự thu hồi các bản ghi bị treo (`stale 'processing'`) khi tiến trình bị dừng đột ngột.
+  - `00003_effective_posted_idx.sql` (`-- +goose NO TRANSACTION`, `SET lock_timeout = '3s';`): tạo `CREATE INDEX CONCURRENTLY idx_canonical_effective_posted ON canonical_jobs (COALESCE(posted_at, first_seen_at) DESC)` nhằm tối ưu hóa các truy vấn lọc theo cửa sổ thời gian (WoW/MoM/YoY trending & `posted_within` của CV matching) mà không chặn ghi.
 
 ### 3.2. 4 Key Query Patterns
 
@@ -294,31 +313,41 @@ CREATE TABLE llm_usage (
    ORDER BY period DESC;
    ```
 
-4. **CV Matching Hybrid Filter + Iterative HNSW Scan**:
-   Bật `SET LOCAL hnsw.iterative_scan = relaxed_order;` trong transaction đọc để đảm bảo vẫn đủ Top 30 ứng viên sau khi áp dụng bộ lọc cứng (`posted_within`, `city`, `work_mode`, `level`, `role`, `source`, `salary_min_vnd`), đồng thời join `job_postings` trả về `source_links` gốc.
+4. **CV Matching Hybrid Filter + Iterative HNSW Scan (`MatchCandidates`)**:
+   Bật `SET LOCAL hnsw.iterative_scan = relaxed_order;` trong transaction đọc và tách CTE `WITH top_jobs AS (...)` lọc + xếp hạng `ORDER BY c.embedding <=> $1 LIMIT 30` trực tiếp trên `canonical_jobs` để PostgreSQL planner kích hoạt HNSW index scan (tránh `LEFT JOIN` + `GROUP BY` ở cùng block làm mất HNSW scan), sau đó mới join `job_postings` ở outer query để tổng hợp `source_links` gốc.
    ```sql
    SET LOCAL hnsw.iterative_scan = relaxed_order;
 
-   SELECT c.id, c.title, c.company_raw, c.city, c.work_mode, c.level, c.role,
-          c.skills, c.salary_min_vnd, c.salary_max_vnd, c.posted_at,
-          1 - (c.embedding <=> $1) AS vector_sim,
+   WITH top_jobs AS (
+       SELECT c.id, c.title, c.company_raw, c.city, c.work_mode, c.level, c.role,
+              c.skills, c.salary_min_vnd, c.salary_max_vnd, c.posted_at,
+              1 - (c.embedding <=> $1) AS vector_sim,
+              (c.embedding <=> $1) AS vector_dist
+       FROM canonical_jobs c
+       WHERE c.embedding IS NOT NULL
+         AND COALESCE(c.posted_at, c.first_seen_at) >= now() - make_interval(days => $2)
+         AND ($3::TEXT IS NULL OR c.city = $3)
+         AND ($4::TEXT IS NULL OR c.work_mode = $4)
+         AND ($5::TEXT IS NULL OR c.level = $5)
+         AND ($6::TEXT IS NULL OR c.role = $6)
+         AND ($7::TEXT IS NULL OR $7 = ANY(c.sources))
+         AND ($8::BIGINT IS NULL OR COALESCE(c.salary_max_vnd, c.salary_min_vnd) >= $8)
+       ORDER BY c.embedding <=> $1
+       LIMIT 30
+   )
+   SELECT t.id, t.title, t.company_raw, t.city, t.work_mode, t.level, t.role,
+          t.skills, t.salary_min_vnd, t.salary_max_vnd, t.posted_at,
+          t.vector_sim,
           COALESCE(
               jsonb_agg(jsonb_build_object('source', jp.source, 'url', jp.url))
               FILTER (WHERE jp.id IS NOT NULL), '[]'::jsonb
           ) AS source_links
-   FROM canonical_jobs c
-   LEFT JOIN job_postings jp ON jp.canonical_job_id = c.id
-   WHERE c.embedding IS NOT NULL
-     AND COALESCE(c.posted_at, c.first_seen_at) >= now() - make_interval(days => $2)
-     AND ($3::TEXT IS NULL OR c.city = $3)
-     AND ($4::TEXT IS NULL OR c.work_mode = $4)
-     AND ($5::TEXT IS NULL OR c.level = $5)
-     AND ($6::TEXT IS NULL OR c.role = $6)
-     AND ($7::TEXT IS NULL OR $7 = ANY(c.sources))
-     AND ($8::BIGINT IS NULL OR COALESCE(c.salary_max_vnd, c.salary_min_vnd) >= $8)
-   GROUP BY c.id
-   ORDER BY c.embedding <=> $1
-   LIMIT 30;
+   FROM top_jobs t
+   LEFT JOIN job_postings jp ON jp.canonical_job_id = t.id
+   GROUP BY t.id, t.title, t.company_raw, t.city, t.work_mode, t.level, t.role,
+            t.skills, t.salary_min_vnd, t.salary_max_vnd, t.posted_at,
+            t.vector_sim, t.vector_dist
+   ORDER BY t.vector_dist;
    ```
 
 ### 3.3. Migration Safety
@@ -375,7 +404,7 @@ CREATE TABLE llm_usage (
 
 ---
 
-## 6. API Contract & Web Dashboard
+## 6. API Contract, Web Dashboard & Terminal UI (`jml tui`)
 
 ### 6.1. REST Endpoints
 *(Lưu ý: API không trả nguyên văn nội dung JD gốc để tuân thủ mục đích sử dụng cá nhân).*
@@ -383,36 +412,57 @@ CREATE TABLE llm_usage (
 | Method | Endpoint | Mô tả | Auth |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/healthz` | Kiểm tra sức khỏe app & kết nối DB | Public |
-| `GET` | `/api/trends/summary` | Tổng hợp KPI theo cửa sổ WoW / MoM / YoY | Public |
+| `GET` | `/api/trends/summary` | Tổng hợp KPI theo cửa sổ WoW / MoM / YoY, bao gồm tỷ lệ `remote_ratio` / `hybrid_ratio` / `onsite_ratio` tính thực tế từ `canonical_jobs.work_mode` | Public |
 | `GET` | `/api/trends/skills` | Top skills tăng/giảm theo kỳ | Public |
 | `GET` | `/api/trends/series` | Chuỗi thời gian số lượng job & mức lương trung bình | Public |
-| `GET` | `/api/jobs` | Danh sách `canonical_jobs` có phân trang & bộ lọc | Public |
+| `GET` | `/api/jobs` | Danh sách `canonical_jobs` có phân trang & bộ lọc (tham số lương chuẩn `min_salary`, có fallback `salary_min`) | Public |
 | `GET` | `/api/jobs/{id}` | Chi tiết metrics `canonical_job` + danh sách `source_links` | Public |
 | `GET` | `/api/facets` | Giá trị filter sẵn có (`cities`, `roles`, `levels`, `sources`) | Public |
-| `POST` | `/api/cv/match` | Upload CV (multipart) + bộ lọc -> trả Top 10 match | Public |
+| `POST` | `/api/cv/match` | Upload CV (`multipart/form-data`, trường `cv`) + bộ lọc (`min_salary` với fallback `salary_min`) -> trả Top 10 match | Public |
 | `GET` | `/api/crawl/runs` | Lịch sử các lần chạy crawl theo nguồn | `ADMIN_TOKEN` |
-| `POST` | `/api/crawl/trigger` | Kích hoạt chạy crawl thủ công | `ADMIN_TOKEN` |
+| `POST` | `/api/crawl/trigger` | Kích hoạt chạy crawl bất đồng bộ qua `runner`: trả `202 Accepted` ngay khi khởi chạy, hoặc `409 Conflict` nếu đang bị lock bởi lần chạy khác | `ADMIN_TOKEN` |
 | `GET` | `/api/pipeline/status` | Số lượng `pending/processing/done/failed/dead` & `llm_usage` | `ADMIN_TOKEN` |
 | `POST` | `/api/pipeline/retry-dead` | Đưa các bản ghi `dead` về `pending` để chạy lại | `ADMIN_TOKEN` |
 | `GET` / `PATCH` | `/api/sources` | Xem và bật/tắt từng nguồn crawl | `ADMIN_TOKEN` |
 
 ### 6.2. 4 Màn hình Web Dashboard
-1. **Dashboard (`/`)**: KPI tổng quan với chỉ số tăng trưởng WoW / MoM / YoY, biểu đồ chuỗi thời gian nhu cầu tuyển dụng, top skills và phân bố mức lương/hình thức làm việc (Recharts).
-2. **Job Explorer (`/jobs`)**: Bảng tìm kiếm & lọc `canonical_jobs` đồng bộ trạng thái lên URL query params; click mở detail drawer xem đầy đủ metrics chuẩn hóa và link tới các sàn gốc.
-3. **CV Match (`/cv-match`)**: Khu vực upload PDF/DOCX, bộ lọc (`posted_within` 7/14/30d, city, work_mode, level, role, min_salary, source), hiển thị Top 10 card kết quả với `match_score`, lý do khớp, `skill_gaps`, `cv_suggestions` và link job gốc.
-4. **Ops (`/ops`)**: Theo dõi lịch sử `crawl_runs`, trạng thái hàng đợi pipeline, mức tiêu thụ token `llm_usage` theo ngày, bật/tắt nguồn, nút trigger crawl và retry các job `dead`.
+1. **Dashboard (`/`)**: KPI tổng quan với chỉ số tăng trưởng WoW / MoM / YoY, tỷ lệ `remote_ratio` / `hybrid_ratio` / `onsite_ratio` thực, biểu đồ chuỗi thời gian nhu cầu tuyển dụng và top skills (Recharts).
+2. **Job Explorer (`/jobs`)**: Bảng tìm kiếm & lọc `canonical_jobs` đồng bộ trạng thái lên URL query params (`min_salary`, `city`, `work_mode`, `role`, `level`, `source`, `q`); click mở detail drawer xem đầy đủ metrics chuẩn hóa và link tới các sàn gốc (lọc scheme `http:`/`https:`).
+3. **CV Match (`/cv-match`)**: Khu vực upload PDF/DOCX, bộ lọc (`posted_within` 7/14/30d, city, work_mode, level, role, `min_salary`, source), hiển thị Top 10 card kết quả với `match_score`, lý do khớp, `skill_gaps`, `cv_suggestions` và link job gốc.
+4. **Ops (`/ops`)**: Theo dõi lịch sử `crawl_runs`, trạng thái hàng đợi pipeline, mức tiêu thụ token `llm_usage` theo ngày, bật/tắt nguồn, nút trigger crawl bất đồng bộ (`202 Accepted` / `409 Conflict`) và retry các job `dead`.
+
+### 6.3. Terminal UI (`jml tui`)
+- **Kiến trúc**: Ứng dụng Bubble Tea (`internal/tui`) chạy như **thin REST client** kết nối tới `JML_API_URL` (mặc định `http://127.0.0.1:8080`, đọc `ADMIN_TOKEN` từ env/flag cho tab Ops). Không truy cập DB trực tiếp.
+- **Đầy đủ 4 màn hình chức năng tương đương Web Dashboard**:
+  1. **Dashboard / Trends**: Hiển thị KPI WoW / MoM / YoY, tỷ lệ Remote/Hybrid/Onsite, top skills và chuỗi xu hướng dạng bảng/bar trong terminal; hỗ trợ đổi cửa sổ (`wow`/`mom`/`yoy`) và làm mới dữ liệu.
+  2. **Job Explorer + Detail**: Tìm kiếm, lọc (`q`, `city`, `work_mode`, `role`, `level`, `min_salary`, `source`), phân trang danh sách `canonical_jobs` và mở pane/modal chi tiết xem metrics + `source_links`.
+  3. **CV Matching tức thời**: Nhập đường dẫn file PDF/DOCX cục bộ + cấu hình bộ lọc (`posted_within`, `city`, `work_mode`, `level`, `role`, `min_salary`, `source`), gửi `multipart/form-data` lên `POST /api/cv/match` và hiển thị Top 10 kết quả gồm `match_score`, `match_reasons`, `skill_gaps`, `cv_suggestions`, `source_links`.
+  4. **Ops Control Center**: Xem `crawl_runs`, trạng thái pipeline (`pending`/`processing`/`done`/`failed`/`dead`), `llm_usage`, bật/tắt `sources`, kích hoạt `POST /api/crawl/trigger` (`202`/`409`) và `POST /api/pipeline/retry-dead`.
+- **Trải nghiệm điều hướng**: Phím tắt nhất quán (`1`–`4` hoặc `Tab`/`Shift+Tab` chuyển tab, `j`/`k`/mũi tên di chuyển, `Enter` xem chi tiết/xác nhận, `/` tìm kiếm, `r` refresh, `?` trợ giúp, `q`/`Ctrl+C` thoát).
 
 ---
 
-## 7. Biến môi trường (`.env`), Rủi ro vận hành & Phạm vi lược bỏ
+## 7. Biến môi trường (`.env`), Bảo mật Hardening, Rủi ro vận hành & Phạm vi lược bỏ
 
 ### 7.1. Biến môi trường chính
 - **Database**: `DATABASE_URL`
 - **LLM & Embedding**: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL_EXTRACT`, `LLM_MODEL_MATCH`, `EMBEDDING_MODEL`, `EMBEDDING_DIMS` (mặc định `1536`), `LLM_DAILY_TOKEN_BUDGET`
 - **Nghiệp vụ & Lịch**: `USD_TO_VND_RATE`, `CRAWL_SCHEDULE` (mặc định `0 7,19 * * *`), `CRAWL_JITTER_MINUTES` (mặc định `20`)
-- **Bảo mật & Server**: `PORT` (mặc định `8080`), `ADMIN_TOKEN` (rỗng = tắt auth ở dev)
+- **Bảo mật, Server & TUI**:
+  - `BIND_ADDR`: mặc định `127.0.0.1` khi chạy cục bộ; đặt `0.0.0.0` trong container Docker kết hợp bind `127.0.0.1:8080:8080` trên host.
+  - `PORT`: mặc định `8080`.
+  - `ADMIN_TOKEN`: bắt buộc để truy cập các endpoint quản trị `/api/crawl/*`, `/api/pipeline/*`, `/api/sources` (fail-closed trả `503 Service Unavailable` nếu chưa cấu hình).
+  - `JML_API_URL`: địa chỉ REST API mà `jml tui` kết nối tới (mặc định `http://127.0.0.1:8080`).
 
-### 7.2. Rủi ro vận hành & Biện pháp giảm thiểu
+### 7.2. Security Hardening
+- **HTTP Security Headers**: Middleware gắn mặc định `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy` và `Content-Security-Policy` chặt chẽ cho SPA/API.
+- **CSRF Protection**: Chặn cross-site state-changing requests (`POST`/`PATCH`/`PUT`/`DELETE`) bằng kiểm tra `Sec-Fetch-Site` và `Origin` khớp same-origin (trừ các non-browser client không gửi header trình duyệt như CLI/TUI dùng `Authorization: Bearer`).
+- **SSRF & DNS-Rebinding Protection**: Crawler HTTP client dùng custom `DialContext` phân giải DNS và chặn kết nối tới các dải IP loopback (`127.0.0.0/8`, `::1`), private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`), link-local/metadata (`169.254.0.0/16`, `fe80::/10`) trước khi mở socket TCP; kết hợp allowlist host theo từng sàn, giới hạn redirect `≤ 3` hop cùng host và giới hạn response body (`io.LimitReader`).
+- **CV Parser Hardening**: Giới hạn upload `≤ 5MB` (`http.MaxBytesReader`), xác thực magic bytes (`%PDF` / `PK`), giới hạn giải nén DOCX (`≤ 10MB` XML, `≤ 200,000` ký tự) chống zip-bomb/XML-bomb, chạy `pdftotext` với timeout 20s, xóa file tạm trong `defer`, và không bao giờ ghi CV vào DB.
+- **Frontend URL Allowlist**: Mọi liên kết ngoài (`source_links`) trước khi render `href` đều phải qua kiểm tra scheme allowlist chỉ chấp nhận `http:` hoặc `https:` (loại bỏ `javascript:`, `data:`, `vbscript:`).
+- **Docker Hardening**: Container `app` chạy dưới non-root user, cấu hình `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, chỉ ánh xạ cổng host `127.0.0.1:8080:8080`, `shm_size: 1gb`, tuyệt đối không copy `.env` vào image.
+
+### 7.3. Rủi ro vận hành & Biện pháp giảm thiểu
 | Rủi ro | Biện pháp giảm thiểu |
 | :--- | :--- |
 | Cloudflare / Anti-bot chặn HTTP client | Dùng `go-rod` + `go-rod/stealth` fallback lazy khi gặp challenge |
@@ -421,9 +471,10 @@ CREATE TABLE llm_usage (
 | Vượt chi phí LLM | Bỏ qua khi `content_hash` không đổi, tách model Extract/Match, giới hạn `LLM_DAILY_TOKEN_BUDGET` |
 | Sai lệch tiền tệ / kỳ lương (tháng/năm/USD) | Chuẩn hóa về VND/tháng theo `USD_TO_VND_RATE` và kiểm tra bằng `CHECK` constraint |
 | Chromium ngốn RAM trên server cá nhân | Khởi tạo lazy, đóng page ngay sau khi lấy HTML, giới hạn `shm_size: 1gb` và concurrency |
+| Bản ghi bị treo ở trạng thái `'processing'` khi app crash | Cột `claimed_at` (`00002_perf_and_recovery.sql`) cho phép worker tự thu hồi stale jobs quá hạn về `'pending'` |
 | Mất dữ liệu raw data lake | Lưu `raw_payload JSONB` lâu dài trong volume PostgreSQL và backup `pg_dump` định kỳ |
 
-### 7.3. Các hạng mục cố tình lược bỏ (YAGNI)
+### 7.4. Các hạng mục cố tình lược bỏ (YAGNI)
 - Không dùng message broker / queue riêng (Redis, RabbitMQ, Kafka).
 - Không tích hợp OCR cho CV dạng ảnh/scan (chỉ hỗ trợ text-based PDF/DOCX).
 - Không lưu lịch sử nhiều phiên bản CV trong DB.

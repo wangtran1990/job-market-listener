@@ -2,10 +2,15 @@ package dedup
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"job-market-listener/backend/internal/llm"
 	"job-market-listener/backend/internal/store"
 )
 
@@ -106,18 +111,30 @@ func TestShouldMerge(t *testing.T) {
 	}
 }
 
-// mockLLM returns canned chat responses.
-type mockLLM struct {
-	responses []string // in order
-	calls     int
-}
-
-func (m *mockLLM) Chat(ctx context.Context, model, system, user string, jsonMode bool) (string, Usage, error) {
-	m.calls++
-	if m.calls > len(m.responses) {
-		return "", Usage{}, errors.New("no more mock responses")
-	}
-	return m.responses[m.calls-1], Usage{TotalTokens: 10, Requests: 1}, nil
+func newFakeLLMServer(t *testing.T, reply string, gotModel *string, calls *int) *httptest.Server {
+	t.Helper()
+	var mu sync.Mutex
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		*gotModel = req.Model
+		*calls++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]string{"role": "assistant", "content": reply}},
+			},
+			"usage": map[string]int64{
+				"prompt_tokens":     12,
+				"completion_tokens": 8,
+				"total_tokens":      20,
+			},
+		})
+	}))
 }
 
 func TestRunTier3(t *testing.T) {
@@ -148,6 +165,12 @@ func TestRunTier3(t *testing.T) {
 			wantConf:    0.5,
 		},
 		{
+			name:        "bogus verdict -> whitelisted to uncertain",
+			response:    `{"verdict": "maybe_same", "confidence": 0.9, "reason": "huh"}`,
+			wantVerdict: "uncertain",
+			wantConf:    0.9,
+		},
+		{
 			name:        "unparseable -> uncertain",
 			response:    `not json at all`,
 			wantVerdict: "uncertain",
@@ -156,35 +179,42 @@ func TestRunTier3(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			m := &mockLLM{responses: []string{tc.response}}
-			v, c, r := RunTier3(context.Background(), Posting{ID: 1, Title: "Go Dev", Company: "C", City: "HCM", Body: "x"},
-				CanonicalJob{ID: 2, Title: "Go Dev", Company: "C", City: "HCM", Summary: "y"}, 0.42, 0.81, m)
-			if v != tc.wantVerdict {
-				t.Errorf("verdict = %q, want %q", v, tc.wantVerdict)
+			var gotModel string
+			var calls int
+			srv := newFakeLLMServer(t, tc.response, &gotModel, &calls)
+			defer srv.Close()
+
+			client := llm.New(srv.URL, "sk-test", 5*time.Second)
+			dec, usage, err := RunTier3(
+				context.Background(),
+				"gpt-4.1-mini",
+				Posting{ID: 1, Title: "Go Dev", Company: "C", City: "HCM", Body: "x"},
+				CanonicalJob{ID: 2, Title: "Go Dev", Company: "C", City: "HCM", Summary: "y"},
+				0.42, 0.81,
+				client,
+			)
+			if err != nil {
+				t.Fatalf("RunTier3 err: %v", err)
 			}
-			if c != tc.wantConf {
-				t.Errorf("conf = %f, want %f", c, tc.wantConf)
+			if gotModel != "gpt-4.1-mini" {
+				t.Errorf("model sent = %q, want gpt-4.1-mini", gotModel)
 			}
-			if !strings.Contains(r, tc.wantReason) {
-				t.Errorf("reason = %q, want substring %q", r, tc.wantReason)
+			if dec.Verdict != tc.wantVerdict {
+				t.Errorf("verdict = %q, want %q", dec.Verdict, tc.wantVerdict)
 			}
-			if m.calls != 1 {
-				t.Errorf("llm calls = %d, want 1", m.calls)
+			if dec.Confidence != tc.wantConf {
+				t.Errorf("conf = %f, want %f", dec.Confidence, tc.wantConf)
+			}
+			if tc.wantReason != "" && !strings.Contains(dec.Reason, tc.wantReason) {
+				t.Errorf("reason = %q, want substring %q", dec.Reason, tc.wantReason)
+			}
+			if usage.PromptTokens != 12 || usage.CompletionTokens != 8 || usage.Requests != 1 {
+				t.Errorf("usage = %+v", usage)
+			}
+			if calls != 1 {
+				t.Errorf("llm calls = %d, want 1", calls)
 			}
 		})
-	}
-}
-
-func TestRunTier3CacheHitNoLLMCall(t *testing.T) {
-	// This test documents that the pipeline (not dedup) handles caching.
-	// dedup.RunTier3 always calls the LLM; cache logic lives in pipeline.
-	m := &mockLLM{responses: []string{`{"verdict": "distinct", "confidence": 1.0, "reason": "clear"}`}}
-	v, _, _ := RunTier3(context.Background(), Posting{ID: 1}, CanonicalJob{ID: 2}, 0.0, 0.0, m)
-	if v != "distinct" {
-		t.Errorf("verdict = %q", v)
-	}
-	if m.calls != 1 {
-		t.Errorf("expected exactly 1 LLM call, got %d", m.calls)
 	}
 }
 

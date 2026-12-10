@@ -53,5 +53,8 @@
   - **Gợi ý cải thiện CV**: Điểm cần bổ sung/chỉnh sửa trong CV cho từng job cụ thể.
 
 ## 7. Giao diện & Vận hành
-- **Giao diện**: Web Dashboard tích hợp toàn bộ tính năng (báo cáo xu hướng, khám phá dữ liệu/metrics, tải CV tìm job). Chưa triển khai thông báo chủ động (Telegram/Email) ở giai đoạn này.
+- **Giao diện**:
+  - **Web Dashboard**: Giao diện trình duyệt tích hợp toàn bộ 4 màn hình chức năng (báo cáo xu hướng, khám phá dữ liệu/metrics, tải CV tìm job tức thời, trung tâm vận hành Ops).
+  - **Terminal UI (TUI)**: Giao diện dòng lệnh tương tác viết bằng Go Bubble Tea (`jml tui`) chạy song song bên cạnh Web Dashboard, cung cấp đầy đủ 4 màn hình chức năng tương đương (Dashboard/Trends, Job Explorer + Detail, CV Matching tức thời, Ops Control Center) kết nối qua REST API cục bộ.
+  - Chưa triển khai thông báo chủ động (Telegram/Email) ở giai đoạn này.
 - **Môi trường triển khai**: Docker trên máy cá nhân / Ubuntu server.

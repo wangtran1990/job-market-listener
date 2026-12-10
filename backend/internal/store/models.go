@@ -71,6 +71,7 @@ type ExtractedMetrics struct {
 	SalaryMin        *float64 `json:"salary_min,omitempty"`
 	SalaryMax        *float64 `json:"salary_max,omitempty"`
 	SalaryCurrency   *string  `json:"salary_currency,omitempty"`
+	SalaryPeriod     *string  `json:"salary_period,omitempty"`
 	SalaryNegotiable bool     `json:"salary_negotiable"`
 	SalaryMinVND     *int64   `json:"salary_min_vnd,omitempty"`
 	SalaryMaxVND     *int64   `json:"salary_max_vnd,omitempty"`
@@ -103,6 +104,7 @@ type JobPosting struct {
 	ExtractionStatus   string
 	ExtractionAttempts int16
 	ExtractionError    *string
+	ClaimedAt          *time.Time
 	ExtractedAt        *time.Time
 	DedupStatus        string
 	PostedAt           *time.Time
@@ -153,6 +155,9 @@ type TrendBucket struct {
 	PrevJobCount     *int64
 	AvgSalaryVND     *int64
 	PrevAvgSalaryVND *int64
+	RemoteRatio      float64
+	HybridRatio      float64
+	OnsiteRatio      float64
 }
 
 type SkillTrend struct {

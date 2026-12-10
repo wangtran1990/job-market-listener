@@ -1,4 +1,4 @@
-import { Component, ErrorInfo, ReactNode } from "react";
+import { Component, type ErrorInfo, type ReactNode } from "react";
 
 interface Props {
   children: ReactNode;
@@ -22,13 +22,12 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo): void {
-    // eslint-disable-next-line no-console
     console.error("ErrorBoundary caught an unhandled error:", error, errorInfo.componentStack);
   }
 
   render(): ReactNode {
     if (this.state.hasError) {
-      return this.props.fallback ?? <div>Something went wrong.</div>;
+      return this.props.fallback ?? <div>Đã xảy ra lỗi ứng dụng. Vui lòng tải lại trang.</div>;
     }
     return this.props.children;
   }

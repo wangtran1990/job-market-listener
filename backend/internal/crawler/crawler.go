@@ -57,16 +57,15 @@ var trackingParams = map[string]struct{}{
 }
 
 const (
+	// DefaultMaxListPages bounds pagination per source unless overridden via WithMaxListPages.
+	DefaultMaxListPages = 50
+
 	defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 	defaultMinDelay  = 3 * time.Second
 	defaultMaxDelay  = 6 * time.Second
 	crawlTimeout     = 45 * time.Minute
 	maxRedirects     = 3
 )
-
-// MaxListPages bounds pagination per source. Exposed as a var so the CLI can
-// override it (default keeps prior behavior).
-var MaxListPages = 50
 
 var challengeMarkers = []string{
 	"cf-chl",
@@ -215,34 +214,66 @@ func collapseWhitespace(s string) string {
 
 func strPtr(s string) *string { return &s }
 
-// Fetcher is a shared HTTP fetcher with per-source rate limiting (3-6s jitter)
-// and an optional lazy go-rod browser fallback for anti-bot challenges.
+// browserHandle holds concrete function hooks for a headless browser instance.
+type browserHandle struct {
+	fetchHTML func(rawURL string) (string, error)
+	close     func() error
+}
+
+// sharedBrowser coordinates lazy browser startup and concurrency-safe shutdown across
+// per-source Fetcher clones.
+type sharedBrowser struct {
+	mu          sync.Mutex
+	newBrowser  func() (*browserHandle, error)
+	inst        *browserHandle
+	initErr     error
+	initialized bool
+	closed      bool
+}
+
+func (sb *sharedBrowser) get() (*browserHandle, error) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	if sb.closed {
+		return nil, errors.New("browser already closed")
+	}
+	if !sb.initialized {
+		sb.initialized = true
+		if sb.newBrowser == nil {
+			sb.initErr = errors.New("no browser constructor provided")
+		} else {
+			sb.inst, sb.initErr = sb.newBrowser()
+		}
+	}
+	return sb.inst, sb.initErr
+}
+
+func (sb *sharedBrowser) close() error {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	sb.closed = true
+	if sb.inst == nil {
+		return nil
+	}
+	inst := sb.inst
+	sb.inst = nil
+	if inst.close != nil {
+		return inst.close()
+	}
+	return nil
+}
+
+// Fetcher is an HTTP fetcher with per-source rate limiting (3-6s jitter),
+// configurable max list pages, and an optional lazy go-rod browser fallback
+// for anti-bot challenges.
 type Fetcher struct {
-	client   *http.Client
-	limiter  *rate.Limiter
-	minDelay time.Duration
-	maxDelay time.Duration
-	ua       string
-
-	browserOnce sync.Once
-	newBrowser  func() (browser, error)
-	browser     browser
-	browserErr  error
-}
-
-// browser abstracts *rod.Browser so tests can stub Chromium without launching it.
-type browser interface {
-	Connect() error
-	Close() error
-	NewPage() (page, error)
-}
-
-// page abstracts *rod.Page.
-type page interface {
-	Navigate(string) error
-	WaitLoad() error
-	HTML() (string, error)
-	Close() error
+	client       *http.Client
+	limiter      *rate.Limiter
+	minDelay     time.Duration
+	maxDelay     time.Duration
+	maxListPages int
+	ua           string
+	browser      *sharedBrowser
 }
 
 // FetcherOption configures a Fetcher.
@@ -253,26 +284,62 @@ func WithClient(c *http.Client) FetcherOption {
 	return func(f *Fetcher) { f.client = c }
 }
 
-// WithDelays sets the min/max inter-request delay per source.
+// WithDelays sets the min/max inter-request delay per source and updates the limiter.
 func WithDelays(min, max time.Duration) FetcherOption {
 	return func(f *Fetcher) {
+		if min < 0 {
+			min = 0
+		}
+		if max < min {
+			max = min
+		}
 		f.minDelay = min
 		f.maxDelay = max
+		f.limiter = newDelayLimiter(min)
+	}
+}
+
+// WithMaxListPages sets the per-source list pagination bound.
+func WithMaxListPages(n int) FetcherOption {
+	return func(f *Fetcher) {
+		if n > 0 {
+			f.maxListPages = n
+		}
 	}
 }
 
 // WithRealBrowser enables the lazy go-rod + stealth browser fallback using the
 // system Chromium (headless, no-sandbox) for anti-bot challenge responses.
 func WithRealBrowser() FetcherOption {
-	return func(f *Fetcher) { f.newBrowser = newRealBrowser }
+	return func(f *Fetcher) {
+		f.browser.mu.Lock()
+		f.browser.newBrowser = newRealBrowser
+		f.browser.mu.Unlock()
+	}
+}
+
+func newDelayLimiter(min time.Duration) *rate.Limiter {
+	if min <= 0 {
+		return rate.NewLimiter(rate.Inf, 1)
+	}
+	return rate.NewLimiter(rate.Every(min), 1)
 }
 
 // NewFetcher returns a Fetcher with a real browser User-Agent and a rate limiter
 // that paces requests to minDelay..maxDelay per source.
 func NewFetcher(opts ...FetcherOption) *Fetcher {
+	var transport http.RoundTripper
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr := dt.Clone()
+		tr.MaxIdleConns = 32
+		tr.MaxIdleConnsPerHost = 8
+		tr.IdleConnTimeout = 90 * time.Second
+		transport = tr
+	}
 	f := &Fetcher{
 		client: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:   30 * time.Second,
+			Transport: transport,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= maxRedirects {
 					return fmt.Errorf("stopped after %d redirects", maxRedirects)
@@ -283,10 +350,12 @@ func NewFetcher(opts ...FetcherOption) *Fetcher {
 				return nil
 			},
 		},
-		ua:       defaultUserAgent,
-		minDelay: defaultMinDelay,
-		maxDelay: defaultMaxDelay,
-		limiter:  rate.NewLimiter(rate.Every(defaultMinDelay), 1),
+		ua:           defaultUserAgent,
+		minDelay:     defaultMinDelay,
+		maxDelay:     defaultMaxDelay,
+		maxListPages: DefaultMaxListPages,
+		limiter:      newDelayLimiter(defaultMinDelay),
+		browser:      &sharedBrowser{},
 	}
 	for _, o := range opts {
 		o(f)
@@ -294,8 +363,30 @@ func NewFetcher(opts ...FetcherOption) *Fetcher {
 	return f
 }
 
-// Wait paces the next request: rate-limit to minDelay, then sleep a random
-// jitter up to maxDelay-minDelay, yielding 3-6s spacing by default.
+// CloneForSource returns a per-source Fetcher with its own independent rate limiter
+// while sharing the underlying HTTP client (transport pool) and lazy browser instance.
+func (f *Fetcher) CloneForSource() *Fetcher {
+	return &Fetcher{
+		client:       f.client,
+		limiter:      newDelayLimiter(f.minDelay),
+		minDelay:     f.minDelay,
+		maxDelay:     f.maxDelay,
+		maxListPages: f.maxListPages,
+		ua:           f.ua,
+		browser:      f.browser,
+	}
+}
+
+// MaxListPages returns the configured per-source pagination limit.
+func (f *Fetcher) MaxListPages() int {
+	if f == nil || f.maxListPages <= 0 {
+		return DefaultMaxListPages
+	}
+	return f.maxListPages
+}
+
+// Wait paces the next request: rate-limit to minDelay via limiter, then sleep only
+// a random jitter in [0, maxDelay-minDelay), avoiding double-sleeping.
 func (f *Fetcher) Wait(ctx context.Context) error {
 	if err := f.limiter.Wait(ctx); err != nil {
 		return err
@@ -308,7 +399,11 @@ func (f *Fetcher) Wait(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	t := time.NewTimer(f.minDelay + time.Duration(n.Int64()))
+	jitter := time.Duration(n.Int64())
+	if jitter <= 0 {
+		return nil
+	}
+	t := time.NewTimer(jitter)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
@@ -320,7 +415,7 @@ func (f *Fetcher) Wait(ctx context.Context) error {
 
 // Fetch performs a GET with a browser User-Agent. When the response looks like
 // an anti-bot challenge (403/503 + challenge markers), it transparently retries
-// through the lazy go-rod+stealth browser.
+// through the lazy go-rod+stealth browser. Non-challenge HTTP >= 400 returns an error.
 func (f *Fetcher) Fetch(ctx context.Context, rawURL string) ([]byte, string, error) {
 	if err := f.Wait(ctx); err != nil {
 		return nil, "", err
@@ -347,49 +442,33 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) ([]byte, string, err
 	if isChallenge(resp, body) {
 		return f.fetchViaBrowser(ctx, rawURL)
 	}
+	if resp.StatusCode >= 400 {
+		return nil, "", fmt.Errorf("fetch %s: HTTP %d", rawURL, resp.StatusCode)
+	}
 	return body, resp.Header.Get("Content-Type"), nil
 }
 
 func (f *Fetcher) fetchViaBrowser(ctx context.Context, rawURL string) ([]byte, string, error) {
-	b, err := f.browserInst()
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	b, err := f.browser.get()
 	if err != nil {
 		return nil, "", fmt.Errorf("browser init: %w", err)
 	}
-	p, err := b.NewPage()
-	if err != nil {
-		return nil, "", err
-	}
-	defer p.Close()
-	if err := p.Navigate(rawURL); err != nil {
-		return nil, "", err
-	}
-	if err := p.WaitLoad(); err != nil {
-		return nil, "", err
-	}
-	html, err := p.HTML()
+	html, err := b.fetchHTML(rawURL)
 	if err != nil {
 		return nil, "", err
 	}
 	return []byte(html), "text/html", nil
 }
 
-func (f *Fetcher) browserInst() (browser, error) {
-	f.browserOnce.Do(func() {
-		if f.newBrowser == nil {
-			f.browserErr = errors.New("no browser constructor provided")
-			return
-		}
-		f.browser, f.browserErr = f.newBrowser()
-	})
-	return f.browser, f.browserErr
-}
-
-// Close releases the lazy browser if it was initialized.
+// Close releases the lazy browser if it was initialized. Safe for concurrent calls.
 func (f *Fetcher) Close() error {
-	if f.browser != nil {
-		return f.browser.Close()
+	if f == nil || f.browser == nil {
+		return nil
 	}
-	return nil
+	return f.browser.close()
 }
 
 func isChallenge(resp *http.Response, body []byte) bool {
@@ -409,44 +488,38 @@ func isChallenge(resp *http.Response, body []byte) bool {
 // It is only invoked lazily on the first challenge response. It uses the
 // system Chromium (found via launcher.LookPath) with --no-sandbox so it can run
 // as a non-root user inside the container image.
-func newRealBrowser() (browser, error) {
+func newRealBrowser() (*browserHandle, error) {
 	l := launcher.New().NoSandbox(true)
 	if bin, ok := launcher.LookPath(); ok {
 		l = l.Bin(bin)
 	}
-	u := l.MustLaunch()
+	u, err := l.Launch()
+	if err != nil {
+		return nil, fmt.Errorf("launch browser: %w", err)
+	}
 	b := rod.New().ControlURL(u)
 	if err := b.Connect(); err != nil {
-		return nil, err
+		l.Kill()
+		return nil, fmt.Errorf("connect browser: %w", err)
 	}
-	return &rodBrowser{b: b}, nil
+	return &browserHandle{
+		fetchHTML: func(rawURL string) (string, error) {
+			p, err := stealth.Page(b)
+			if err != nil {
+				return "", err
+			}
+			defer func() { _ = p.Close() }()
+			if err := p.Navigate(rawURL); err != nil {
+				return "", err
+			}
+			if err := p.WaitLoad(); err != nil {
+				return "", err
+			}
+			return p.HTML()
+		},
+		close: b.Close,
+	}, nil
 }
-
-// rodBrowser wraps *rod.Browser, applying stealth on each new page.
-type rodBrowser struct {
-	b *rod.Browser
-}
-
-func (r *rodBrowser) Connect() error { return r.b.Connect() }
-func (r *rodBrowser) Close() error   { return r.b.Close() }
-
-func (r *rodBrowser) NewPage() (page, error) {
-	p, err := stealth.Page(r.b)
-	if err != nil {
-		return nil, err
-	}
-	return &rodPage{p: p}, nil
-}
-
-// rodPage wraps *rod.Page.
-type rodPage struct {
-	p *rod.Page
-}
-
-func (r *rodPage) Navigate(u string) error { return r.p.Navigate(u) }
-func (r *rodPage) WaitLoad() error         { return r.p.WaitLoad() }
-func (r *rodPage) HTML() (string, error)   { return r.p.HTML() }
-func (r *rodPage) Close() error            { return r.p.Close() }
 
 // RunResult summarizes a single source crawl.
 type RunResult struct {
@@ -466,24 +539,25 @@ type UpsertFunc func(ctx context.Context, p store.JobPosting) (id int64, isNew b
 
 // RunAll runs every source in its own goroutine, isolated by a per-source
 // 45-minute timeout and panic recovery. One failing source never stops the
-// others. Returns per-source RunResult in the same order as sources. The
-// emit callback returns known=true when a job already existed; adapters use
-// consecutive known results to stop pagination early.
-func RunAll(ctx context.Context, sources []Source, emit func(RawJob) (known bool, err error), store UpsertFunc) []RunResult {
+// others. Returns per-source RunResult in the same order as sources.
+func RunAll(ctx context.Context, sources []Source, emit func(RawJob) (known bool, err error), upsert UpsertFunc) []RunResult {
 	results := make([]RunResult, len(sources))
 	var wg sync.WaitGroup
 	for i, s := range sources {
 		wg.Add(1)
 		go func(idx int, src Source) {
 			defer wg.Done()
-			results[idx] = runSource(ctx, src, emit, store)
+			results[idx] = RunSource(ctx, src, 0, emit, upsert)
 		}(i, s)
 	}
 	wg.Wait()
 	return results
 }
 
-func runSource(ctx context.Context, s Source, emit func(RawJob) (known bool, err error), store UpsertFunc) (res RunResult) {
+// RunSource runs a single source adapter with a 45-minute timeout and panic recovery.
+// When runID > 0, LastCrawlRunID is stamped on every upserted posting.
+// When upsert != nil, emit returns known = (!isNew && !changed) so adapter early-stop works.
+func RunSource(ctx context.Context, s Source, runID int64, emit func(RawJob) (known bool, err error), upsert UpsertFunc) (res RunResult) {
 	res = RunResult{Source: s.Name()}
 	start := time.Now()
 	defer func() {
@@ -498,9 +572,9 @@ func runSource(ctx context.Context, s Source, emit func(RawJob) (known bool, err
 	defer cancel()
 
 	emitWrap := func(rj RawJob) (known bool, err error) {
-		if store != nil {
-			p := rawJobToPosting(s.Name(), rj)
-			_, isNew, changed, err := store(sourceCtx, p)
+		if upsert != nil {
+			p := rawJobToPosting(s.Name(), runID, rj)
+			_, isNew, changed, err := upsert(sourceCtx, p)
 			if err != nil {
 				res.Failed++
 				return false, err
@@ -511,13 +585,20 @@ func runSource(ctx context.Context, s Source, emit func(RawJob) (known bool, err
 				res.Updated++
 			} else {
 				res.Skipped++
+				known = true
 			}
 		}
 		res.Fetched++
 		if emit != nil {
-			return emit(rj)
+			emitKnown, err := emit(rj)
+			if err != nil {
+				return false, err
+			}
+			if upsert == nil {
+				known = emitKnown
+			}
 		}
-		return false, nil
+		return known, nil
 	}
 
 	if err := s.Crawl(sourceCtx, emitWrap); err != nil {
@@ -529,7 +610,7 @@ func runSource(ctx context.Context, s Source, emit func(RawJob) (known bool, err
 	return res
 }
 
-func rawJobToPosting(source string, rj RawJob) store.JobPosting {
+func rawJobToPosting(source string, runID int64, rj RawJob) store.JobPosting {
 	var companyNorm *string
 	if rj.CompanyRaw != "" {
 		cn := NormalizeCompany(rj.CompanyRaw)
@@ -539,17 +620,38 @@ func rawJobToPosting(source string, rj RawJob) store.JobPosting {
 	if rj.City != "" {
 		city = &rj.City
 	}
+	var lastRunID *int64
+	if runID > 0 {
+		id := runID
+		lastRunID = &id
+	}
+	payload := rj.RawPayload
+	if len(payload) == 0 {
+		b, _ := json.Marshal(struct {
+			Title   string `json:"title"`
+			Company string `json:"company,omitempty"`
+			City    string `json:"city,omitempty"`
+			Body    string `json:"body,omitempty"`
+		}{
+			Title:   rj.Title,
+			Company: rj.CompanyRaw,
+			City:    rj.City,
+			Body:    rj.Body,
+		})
+		payload = b
+	}
 	return store.JobPosting{
-		Source:      source,
-		SourceJobID: rj.SourceJobID,
-		URL:         rj.URL,
-		URLNorm:     NormalizeURL(rj.URL),
-		ContentHash: ContentHash(rj.Title, rj.CompanyRaw, rj.Body),
-		RawPayload:  rj.RawPayload,
-		RawTitle:    rj.Title,
-		CompanyRaw:  strPtr(rj.CompanyRaw),
-		CompanyNorm: companyNorm,
-		City:        city,
-		PostedAt:    rj.PostedAt,
+		Source:         source,
+		SourceJobID:    rj.SourceJobID,
+		LastCrawlRunID: lastRunID,
+		URL:            rj.URL,
+		URLNorm:        NormalizeURL(rj.URL),
+		ContentHash:    ContentHash(rj.Title, rj.CompanyRaw, rj.Body),
+		RawPayload:     payload,
+		RawTitle:       rj.Title,
+		CompanyRaw:     strPtr(rj.CompanyRaw),
+		CompanyNorm:    companyNorm,
+		City:           city,
+		PostedAt:       rj.PostedAt,
 	}
 }

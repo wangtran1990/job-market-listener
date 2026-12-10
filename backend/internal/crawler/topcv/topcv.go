@@ -43,8 +43,8 @@ func New(f *crawler.Fetcher) *Adapter {
 func (a *Adapter) Name() string { return name }
 
 func (a *Adapter) Crawl(ctx context.Context, emit func(crawler.RawJob) (known bool, err error)) error {
-	page := 1
-	for page <= crawler.MaxListPages {
+	maxPages := a.fetcher.MaxListPages()
+	for page := 1; page <= maxPages; page++ {
 		u := fmt.Sprintf("%s/tim-viec-lam?keyword=golang&page=%d", a.baseURL, page)
 		body, _, err := a.fetcher.Fetch(ctx, u)
 		if err != nil {
@@ -70,7 +70,6 @@ func (a *Adapter) Crawl(ctx context.Context, emit func(crawler.RawJob) (known bo
 		if !hasNext {
 			break
 		}
-		page++
 	}
 	return nil
 }
@@ -105,7 +104,10 @@ func parseList(body, baseURL string) ([]crawler.RawJob, bool, error) {
 		if err != nil {
 			continue
 		}
-		postedAt, _ := time.Parse("2006-01-02", strings.TrimSpace(m[6]))
+		var postedAt *time.Time
+		if t, err := time.Parse("2006-01-02", strings.TrimSpace(m[6])); err == nil {
+			postedAt = &t
+		}
 		out = append(out, crawler.RawJob{
 			Source:      name,
 			SourceJobID: strings.TrimSpace(m[1]),
@@ -113,7 +115,7 @@ func parseList(body, baseURL string) ([]crawler.RawJob, bool, error) {
 			Title:       strings.TrimSpace(m[3]),
 			CompanyRaw:  strings.TrimSpace(m[4]),
 			City:        strings.TrimSpace(m[5]),
-			PostedAt:    &postedAt,
+			PostedAt:    postedAt,
 			Body:        strings.TrimSpace(m[3]) + " at " + strings.TrimSpace(m[4]),
 		})
 	}

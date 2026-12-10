@@ -2,9 +2,12 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
+
+	"job-market-listener/backend/internal/store"
 )
 
 // handleTrendsSummary GET /api/trends/summary
@@ -13,27 +16,44 @@ func (a *App) handleTrendsSummary(w http.ResponseWriter, r *http.Request) {
 	if period == "" {
 		period = "week"
 	}
-	b, err := a.Store.GetTrendsSummary(r.Context(), period)
+
+	var (
+		b   store.TrendBucket
+		err error
+	)
+	if a.ops != nil && a.ops.getTrendsSummary != nil {
+		b, err = a.ops.getTrendsSummary(r.Context(), period)
+	} else {
+		b, err = a.analytics().GetTrendsSummary(r.Context(), period)
+	}
 	if err != nil {
-		respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: "invalid_period"})
+		if errors.Is(err, store.ErrInvalidPeriod) {
+			respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: "invalid_period"})
+			return
+		}
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "trends_failed"})
 		return
 	}
+
 	var pct *float64
 	if b.PrevJobCount != nil && *b.PrevJobCount > 0 {
 		v := float64(b.JobCount-*b.PrevJobCount) / float64(*b.PrevJobCount) * 100
 		pct = &v
 	}
+	periodStr := ""
+	if !b.Period.IsZero() {
+		periodStr = b.Period.Format("2006-01-02")
+	}
 	respondJSON(w, http.StatusOK, TrendsSummaryResponse{
-		Period:           b.Period.Format("2006-01-02"),
+		Period:           periodStr,
 		CurrentJobs:      b.JobCount,
 		PrevJobs:         orInt64(b.PrevJobCount),
 		PctChange:        pct,
 		AvgSalaryVND:     b.AvgSalaryVND,
 		PrevAvgSalaryVND: b.PrevAvgSalaryVND,
-		// work_mode ratios computed from facet data; placeholder until dedicated query added.
-		RemoteRatio: 0,
-		HybridRatio: 0,
-		OnsiteRatio: 0,
+		RemoteRatio:      b.RemoteRatio,
+		HybridRatio:      b.HybridRatio,
+		OnsiteRatio:      b.OnsiteRatio,
 	})
 }
 
@@ -51,11 +71,25 @@ func (a *App) handleTrendsSkills(w http.ResponseWriter, r *http.Request) {
 	}
 	role := r.URL.Query().Get("role")
 	level := r.URL.Query().Get("level")
-	items, err := a.Store.GetTopSkills(r.Context(), period, limit, role, level)
+
+	var (
+		items []store.SkillTrend
+		err   error
+	)
+	if a.ops != nil && a.ops.getTopSkills != nil {
+		items, err = a.ops.getTopSkills(r.Context(), period, limit, role, level)
+	} else {
+		items, err = a.analytics().GetTopSkills(r.Context(), period, limit, role, level)
+	}
 	if err != nil {
-		respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: "invalid_period"})
+		if errors.Is(err, store.ErrInvalidPeriod) {
+			respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: "invalid_period"})
+			return
+		}
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "trends_failed"})
 		return
 	}
+
 	out := make([]SkillTrendItem, len(items))
 	for i, it := range items {
 		out[i] = SkillTrendItem{
@@ -80,11 +114,25 @@ func (a *App) handleTrendsSeries(w http.ResponseWriter, r *http.Request) {
 			from = t
 		}
 	}
-	points, err := a.Store.GetTrendsSeries(r.Context(), period, from)
+
+	var (
+		points []store.TrendBucket
+		err    error
+	)
+	if a.ops != nil && a.ops.getTrendsSeries != nil {
+		points, err = a.ops.getTrendsSeries(r.Context(), period, from)
+	} else {
+		points, err = a.analytics().GetTrendsSeries(r.Context(), period, from)
+	}
 	if err != nil {
-		respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: "invalid_period"})
+		if errors.Is(err, store.ErrInvalidPeriod) {
+			respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: "invalid_period"})
+			return
+		}
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "trends_failed"})
 		return
 	}
+
 	out := make([]TrendSeriesPoint, len(points))
 	for i, p := range points {
 		out[i] = TrendSeriesPoint{

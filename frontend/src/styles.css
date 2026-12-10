@@ -176,20 +176,16 @@ select {
 
 /* ---------- Sidebar ---------- */
 .sidebar {
-  position: fixed;
-  inset: 0 0 0 auto;
+  position: sticky;
+  top: 0;
+  height: 100vh;
   width: 260px;
   background: var(--surface);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   z-index: 40;
-  transform: translatex(100%);
   transition: transform var(--duration) var(--ease);
-}
-
-.sidebar--open {
-  transform: translatex(0);
 }
 
 .sidebar__brand {
@@ -215,7 +211,7 @@ select {
   height: 30px;
   border-radius: var(--radius-sm);
   color: var(--text-muted);
-  display: flex;
+  display: none;
   align-items: center;
   justify-content: center;
   font-size: var(--fs-md);
@@ -257,9 +253,10 @@ select {
 }
 
 .sidebar__overlay {
+  display: none;
   position: fixed;
   inset: 0;
-  background: rgba(2, 6, 23, 0.45);
+  background: rgba(2, 6, 23, 0.55);
   z-index: 35;
   opacity: 0;
   pointer-events: none;
@@ -278,7 +275,7 @@ select {
   border: 1px solid var(--border);
   color: var(--text);
   font-size: var(--fs-md);
-  display: flex;
+  display: none;
   align-items: center;
   justify-content: center;
   box-shadow: var(--shadow-sm);
@@ -451,6 +448,41 @@ select {
   color: var(--text-muted);
   padding: var(--space-6);
   text-align: center;
+}
+
+.chart-placeholder--error {
+  color: var(--danger);
+}
+
+.error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  margin-bottom: var(--space-4);
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+.error-banner__retry {
+  flex-shrink: 0;
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(248, 113, 113, 0.5);
+  color: var(--text);
+  background: var(--surface);
+  font-size: var(--fs-xs);
+  font-weight: 700;
+}
+
+.error-banner__retry:hover {
+  border-color: var(--danger);
+  color: var(--danger);
 }
 
 .distribution__legend {
@@ -1465,6 +1497,96 @@ select {
   cursor: not-allowed;
 }
 
+.ops__token-saved-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.ops__actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cv-match__form-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+/* ---------- Toast notifications ---------- */
+.toast-container {
+  position: fixed;
+  top: 1rem;
+  right: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  z-index: 9999;
+  pointer-events: none;
+  max-width: min(380px, calc(100vw - 2rem));
+}
+
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 0.75rem 1rem;
+  border-radius: var(--radius-sm);
+  color: #fff;
+  min-width: 260px;
+  box-shadow: var(--shadow);
+}
+
+.toast--info {
+  background: #2563eb;
+}
+
+.toast--success {
+  background: #15803d;
+}
+
+.toast--warning {
+  background: #a16207;
+}
+
+.toast--error {
+  background: #b91c1c;
+}
+
+.toast__content {
+  flex: 1;
+  min-width: 0;
+}
+
+.toast__title {
+  font-size: var(--fs-sm);
+  font-weight: 700;
+}
+
+.toast__message {
+  font-size: var(--fs-xs);
+  opacity: 0.95;
+  margin-top: 0.15rem;
+}
+
+.toast__close {
+  color: #fff;
+  opacity: 0.75;
+  font-size: var(--fs-lg);
+  line-height: 1;
+  padding: 0 0.25rem;
+}
+
+.toast__close:hover {
+  opacity: 1;
+}
+
 /* ---------- Responsive ---------- */
 @media (max-width: 900px) {
   .layout {
@@ -1472,11 +1594,19 @@ select {
   }
   .sidebar {
     position: fixed;
+    inset: 0 auto 0 0;
+    transform: translateX(-100%);
+  }
+  .sidebar--open {
+    transform: translateX(0);
+  }
+  .sidebar__close {
+    display: flex;
   }
   .sidebar__overlay {
     display: block;
   }
-  .sidebar--open .sidebar__overlay {
+  .sidebar__overlay--open {
     opacity: 1;
     pointer-events: auto;
   }
@@ -1487,7 +1617,7 @@ select {
     padding: var(--space-4) var(--space-3);
   }
   .navbar__inner {
-    padding: var(--space-3) var(--space-3);
+    padding: var(--space-3) var(--space-3) var(--space-3) calc(var(--space-3) + 48px);
   }
   .kpi-grid {
     grid-template-columns: repeat(2, 1fr);

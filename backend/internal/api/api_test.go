@@ -19,15 +19,15 @@ import (
 	"job-market-listener/backend/internal/store"
 )
 
-type mockStore struct {
+type testState struct {
 	pingErr              error
 	jobs                 []store.CanonicalJob
 	jobsTotal            int64
 	jobsErr              error
+	lastJobFilter        store.JobFilter
 	detail               store.CanonicalJob
 	detailLinks          []store.SourceLink
 	detailErr            error
-	findErr              bool
 	facets               store.Facets
 	facetsErr            error
 	summary              store.TrendBucket
@@ -36,126 +36,87 @@ type mockStore struct {
 	skillsErr            error
 	series               []store.TrendBucket
 	seriesErr            error
-	cands                []store.CVMatchCandidate
-	candsErr             error
+	matches              []cv.CVMatchResult
+	matchErr             error
 	pipeline             store.PipelineStatus
 	pipelineErr          error
 	retryDeadN           int64
 	retryDeadErr         error
+	wakeCalls            int
 	runs                 []store.CrawlRun
 	runsErr              error
+	triggerErr           error
+	lastTriggerSources   []string
 	sources              []store.SourceConfig
 	sourcesErr           error
 	setSourceErr         error
 	lastSetSource        string
 	lastSetSourceEnabled bool
-	startRunErr          error
-	finishRunErr         error
-	pingCalled           bool
 }
 
-func (m *mockStore) Ping(ctx context.Context) error { m.pingCalled = true; return m.pingErr }
-func (m *mockStore) ListJobs(ctx context.Context, f store.JobFilter) ([]store.CanonicalJob, int64, error) {
-	return m.jobs, m.jobsTotal, m.jobsErr
-}
-func (m *mockStore) GetJobDetail(ctx context.Context, id int64) (store.CanonicalJob, []store.SourceLink, error) {
-	return m.detail, m.detailLinks, m.detailErr
-}
-func (m *mockStore) GetFacets(ctx context.Context) (store.Facets, error) {
-	return m.facets, m.facetsErr
-}
-func (m *mockStore) GetTrendsSummary(ctx context.Context, period string) (store.TrendBucket, error) {
-	return m.summary, m.summaryErr
-}
-func (m *mockStore) GetTopSkills(ctx context.Context, period string, limit int, role, level string) ([]store.SkillTrend, error) {
-	return m.skills, m.skillsErr
-}
-func (m *mockStore) GetTrendsSeries(ctx context.Context, period string, from time.Time) ([]store.TrendBucket, error) {
-	return m.series, m.seriesErr
-}
-func (m *mockStore) MatchCandidates(ctx context.Context, embedding []float32, f store.CVMatchFilter, limit int) ([]store.CVMatchCandidate, error) {
-	return m.cands, m.candsErr
-}
-func (m *mockStore) GetPipelineStatus(ctx context.Context, dailyBudget int64) (store.PipelineStatus, error) {
-	return m.pipeline, m.pipelineErr
-}
-func (m *mockStore) RetryDead(ctx context.Context) (int64, error) {
-	return m.retryDeadN, m.retryDeadErr
-}
-func (m *mockStore) ListCrawlRuns(ctx context.Context, limit int) ([]store.CrawlRun, error) {
-	return m.runs, m.runsErr
-}
-func (m *mockStore) ListSources(ctx context.Context) ([]store.SourceConfig, error) {
-	return m.sources, m.sourcesErr
-}
-func (m *mockStore) SetSourceEnabled(ctx context.Context, source string, enabled bool) error {
-	m.lastSetSource = source
-	m.lastSetSourceEnabled = enabled
-	return m.setSourceErr
-}
-func (m *mockStore) StartCrawlRun(ctx context.Context, source string) (int64, error) {
-	return 1, m.startRunErr
-}
-func (m *mockStore) FinishCrawlRun(ctx context.Context, runID int64, status string, fetched, new_, updated, skipped, failed int, errorSummary *string) error {
-	return m.finishRunErr
-}
-
-type mockCVMatcher struct {
-	matches []cvMatchResultStub
-	err     error
-}
-type cvMatchResultStub struct {
-	job         store.CVMatchCandidate
-	score       int
-	reasons     []string
-	gaps        []string
-	suggestions []string
-}
-
-func (m *mockCVMatcher) MatchCV(ctx context.Context, text string, filter store.CVMatchFilter, matchModel, embedModel, extractModel string) ([]cv.CVMatchResult, error) {
-	if m.err != nil {
-		return nil, m.err
-	}
-	out := make([]cv.CVMatchResult, len(m.matches))
-	for i, s := range m.matches {
-		out[i] = cv.CVMatchResult{
-			Job:           s.job,
-			MatchScore:    s.score,
-			MatchReasons:  s.reasons,
-			SkillGaps:     s.gaps,
-			CVSuggestions: s.suggestions,
-		}
-	}
-	return out, nil
-}
-
-type mockPipeline struct {
-	err error
-}
-
-func (m *mockPipeline) Run(ctx context.Context) error { return m.err }
-
-type mockCrawlRunner struct {
-	err error
-}
-
-func (m *mockCrawlRunner) Run(ctx context.Context, sources []string) error { return m.err }
-
-func newTestApp(t *testing.T, adminToken string) (*App, *mockStore, *mockCVMatcher, *mockPipeline, *mockCrawlRunner) {
+func newTestApp(t *testing.T, adminToken string) (*App, *testState) {
 	t.Helper()
-	ms := &mockStore{}
-	mcv := &mockCVMatcher{}
-	mp := &mockPipeline{}
-	mc := &mockCrawlRunner{}
+	st := &testState{}
 	app := &App{
-		Store:       ms,
-		Pipeline:    mp,
-		CrawlRunner: mc,
-		CVMatcher:   mcv,
-		Cfg:         &config.Config{AdminToken: adminToken, Port: 8080, LLMDailyTokenBudget: 500000},
-		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Cfg: &config.Config{AdminToken: adminToken, Port: 8080, LLMDailyTokenBudget: 500000},
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ops: &appOps{
+			ping: func(ctx context.Context) error { return st.pingErr },
+			listJobs: func(ctx context.Context, f store.JobFilter) ([]store.CanonicalJob, int64, error) {
+				st.lastJobFilter = f
+				return st.jobs, st.jobsTotal, st.jobsErr
+			},
+			getJobDetail: func(ctx context.Context, id int64) (store.CanonicalJob, []store.SourceLink, error) {
+				return st.detail, st.detailLinks, st.detailErr
+			},
+			getFacets: func(ctx context.Context) (store.Facets, error) {
+				return st.facets, st.facetsErr
+			},
+			getTrendsSummary: func(ctx context.Context, period string) (store.TrendBucket, error) {
+				return st.summary, st.summaryErr
+			},
+			getTopSkills: func(ctx context.Context, period string, limit int, role, level string) ([]store.SkillTrend, error) {
+				return st.skills, st.skillsErr
+			},
+			getTrendsSeries: func(ctx context.Context, period string, from time.Time) ([]store.TrendBucket, error) {
+				return st.series, st.seriesErr
+			},
+			matchCV: func(ctx context.Context, text string, f store.CVMatchFilter, matchModel, embedModel, extractModel string) ([]cv.CVMatchResult, error) {
+				if st.matchErr != nil {
+					return nil, st.matchErr
+				}
+				return st.matches, nil
+			},
+			getPipelineStatus: func(ctx context.Context, dailyBudget int64) (store.PipelineStatus, error) {
+				return st.pipeline, st.pipelineErr
+			},
+			retryDead: func(ctx context.Context) (int64, error) {
+				return st.retryDeadN, st.retryDeadErr
+			},
+			wakePipeline: func() {
+				st.wakeCalls++
+			},
+			listCrawlRuns: func(ctx context.Context, limit int) ([]store.CrawlRun, error) {
+				return st.runs, st.runsErr
+			},
+			triggerCrawlAsync: func(appCtx context.Context, sources []string) ([]string, error) {
+				st.lastTriggerSources = sources
+				if st.triggerErr != nil {
+					return nil, st.triggerErr
+				}
+				return sources, nil
+			},
+			listSources: func(ctx context.Context) ([]store.SourceConfig, error) {
+				return st.sources, st.sourcesErr
+			},
+			setSourceEnabled: func(ctx context.Context, source string, enabled bool) error {
+				st.lastSetSource = source
+				st.lastSetSourceEnabled = enabled
+				return st.setSourceErr
+			},
+		},
 	}
-	return app, ms, mcv, mp, mc
+	return app, st
 }
 
 func (a *App) testServer() *httptest.Server {
@@ -174,7 +135,7 @@ func decodeBody(t *testing.T, body io.Reader, v any) {
 }
 
 func TestHealthzOK(t *testing.T) {
-	app, _, _, _, _ := newTestApp(t, "secret")
+	app, _ := newTestApp(t, "secret")
 	srv := app.testServer()
 	defer srv.Close()
 	res, err := srv.Client().Get(srv.URL + "/api/healthz")
@@ -192,23 +153,20 @@ func TestHealthzOK(t *testing.T) {
 }
 
 func TestAdminAuth(t *testing.T) {
-	app, _, _, _, _ := newTestApp(t, "secret")
+	app, _ := newTestApp(t, "secret")
 	srv := app.testServer()
 	defer srv.Close()
 
-	// No token → 401.
 	res, _ := srv.Client().Get(srv.URL + "/api/crawl/runs")
 	if res.StatusCode != http.StatusUnauthorized {
 		t.Errorf("no token status = %d, want 401", res.StatusCode)
 	}
-	// Wrong token → 401.
 	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/crawl/runs", nil)
 	req.Header.Set("Authorization", "Bearer wrong")
 	res, _ = srv.Client().Do(req)
 	if res.StatusCode != http.StatusUnauthorized {
 		t.Errorf("wrong token status = %d, want 401", res.StatusCode)
 	}
-	// Correct token → 200 (store mock returns empty).
 	req, _ = http.NewRequest(http.MethodGet, srv.URL+"/api/crawl/runs", nil)
 	req.Header.Set("Authorization", "Bearer secret")
 	res, _ = srv.Client().Do(req)
@@ -217,8 +175,8 @@ func TestAdminAuth(t *testing.T) {
 	}
 }
 
-func TestCrawlTriggerAuth(t *testing.T) {
-	app, _, _, _, _ := newTestApp(t, "secret")
+func TestCrawlTriggerAsyncAccepted(t *testing.T) {
+	app, st := newTestApp(t, "secret")
 	srv := app.testServer()
 	defer srv.Close()
 	body, _ := json.Marshal(CrawlTriggerRequest{Sources: []string{"vietnamworks"}})
@@ -226,13 +184,18 @@ func TestCrawlTriggerAuth(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer secret")
 	res, _ := srv.Client().Do(req)
-	if res.StatusCode != http.StatusOK {
-		t.Errorf("trigger status = %d, want 200", res.StatusCode)
+	if res.StatusCode != http.StatusAccepted {
+		t.Fatalf("trigger status = %d, want 202", res.StatusCode)
+	}
+	var resp CrawlTriggerResponse
+	decodeBody(t, res.Body, &resp)
+	if !resp.Started || len(st.lastTriggerSources) != 1 || st.lastTriggerSources[0] != "vietnamworks" {
+		t.Errorf("trigger resp=%+v sources=%v", resp, st.lastTriggerSources)
 	}
 }
 
 func TestAPIUnknown404JSON(t *testing.T) {
-	app, _, _, _, _ := newTestApp(t, "secret")
+	app, _ := newTestApp(t, "secret")
 	srv := app.testServer()
 	defer srv.Close()
 	res, _ := srv.Client().Get(srv.URL + "/api/unknown")
@@ -247,9 +210,9 @@ func TestAPIUnknown404JSON(t *testing.T) {
 }
 
 func TestJobsDetailNoRawPayload(t *testing.T) {
-	app, ms, _, _, _ := newTestApp(t, "secret")
-	ms.detail = store.CanonicalJob{ID: 7, Title: "Go Dev", CompanyRaw: "Acme", Skills: []string{"go"}}
-	ms.detailLinks = []store.SourceLink{{Source: "vietnamworks", URL: "https://example.com/job/7"}}
+	app, st := newTestApp(t, "secret")
+	st.detail = store.CanonicalJob{ID: 7, Title: "Go Dev", CompanyRaw: "Acme", Skills: []string{"go"}}
+	st.detailLinks = []store.SourceLink{{Source: "vietnamworks", URL: "https://example.com/job/7"}}
 	srv := app.testServer()
 	defer srv.Close()
 	res, _ := srv.Client().Get(srv.URL + "/api/jobs/7")
@@ -274,16 +237,15 @@ func TestJobsDetailNoRawPayload(t *testing.T) {
 }
 
 func TestCVMatchRejectsLargeFile(t *testing.T) {
-	app, _, mcv, _, _ := newTestApp(t, "")
-	mcv.matches = []cvMatchResultStub{{job: store.CVMatchCandidate{ID: 1, Title: "Go Dev"}}}
+	app, st := newTestApp(t, "")
+	st.matches = []cv.CVMatchResult{{Job: store.CVMatchCandidate{ID: 1, Title: "Go Dev"}}}
 	srv := app.testServer()
 	defer srv.Close()
 
-	// Build multipart body > 5 MB.
 	buf := &bytes.Buffer{}
 	w := multipart.NewWriter(buf)
 	fw, _ := w.CreateFormFile("cv", "cv.pdf")
-	io.Copy(fw, bytes.NewReader(make([]byte, 6<<20))) // 6 MB
+	_, _ = io.Copy(fw, bytes.NewReader(make([]byte, 6<<20)))
 	w.Close()
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/cv/match", buf)
 	req.Header.Set("Content-Type", w.FormDataContentType())
@@ -294,13 +256,13 @@ func TestCVMatchRejectsLargeFile(t *testing.T) {
 }
 
 func TestCVMatchRejectsBadMagic(t *testing.T) {
-	app, _, _, _, _ := newTestApp(t, "")
+	app, _ := newTestApp(t, "")
 	srv := app.testServer()
 	defer srv.Close()
 	buf := &bytes.Buffer{}
 	w := multipart.NewWriter(buf)
 	fw, _ := w.CreateFormFile("cv", "cv.txt")
-	fw.Write([]byte("not a cv"))
+	_, _ = fw.Write([]byte("not a cv"))
 	w.Close()
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/cv/match", buf)
 	req.Header.Set("Content-Type", w.FormDataContentType())
@@ -316,14 +278,14 @@ func TestCVMatchRejectsBadMagic(t *testing.T) {
 }
 
 func TestCVMatchRejectsInvalidPostedWithin(t *testing.T) {
-	app, _, _, _, _ := newTestApp(t, "")
+	app, _ := newTestApp(t, "")
 	srv := app.testServer()
 	defer srv.Close()
 	buf := &bytes.Buffer{}
 	w := multipart.NewWriter(buf)
 	fw, _ := w.CreateFormFile("cv", "cv.pdf")
-	fw.Write([]byte("%PDF-1.4 fake pdf"))
-	w.WriteField("filters", `{"posted_within": 5}`)
+	_, _ = fw.Write([]byte("%PDF-1.4 fake pdf"))
+	_ = w.WriteField("filters", `{"posted_within": 5}`)
 	w.Close()
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/cv/match", buf)
 	req.Header.Set("Content-Type", w.FormDataContentType())
@@ -339,17 +301,20 @@ func TestCVMatchRejectsInvalidPostedWithin(t *testing.T) {
 }
 
 func TestCVMatchOK(t *testing.T) {
-	app, _, mcv, _, _ := newTestApp(t, "")
-	mcv.matches = []cvMatchResultStub{{
-		job:   store.CVMatchCandidate{ID: 1, Title: "Go Dev", CompanyRaw: "Acme", Skills: []string{"go"}, VectorSim: 0.9},
-		score: 85, reasons: []string{"skills match"}, gaps: []string{"docker"}, suggestions: []string{"add docker"},
+	app, st := newTestApp(t, "")
+	st.matches = []cv.CVMatchResult{{
+		Job:           store.CVMatchCandidate{ID: 1, Title: "Go Dev", CompanyRaw: "Acme", Skills: []string{"go"}, VectorSim: 0.9},
+		MatchScore:    85,
+		MatchReasons:  []string{"skills match"},
+		SkillGaps:     []string{"docker"},
+		CVSuggestions: []string{"add docker"},
 	}}
 	srv := app.testServer()
 	defer srv.Close()
 	buf := &bytes.Buffer{}
 	w := multipart.NewWriter(buf)
-	fw, _ := w.CreateFormFile("cv", "cv.pdf")
-	fw.Write(minimalDocx())
+	fw, _ := w.CreateFormFile("cv", "cv.docx")
+	_, _ = fw.Write(minimalDocx())
 	w.Close()
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/cv/match", buf)
 	req.Header.Set("Content-Type", w.FormDataContentType())
@@ -359,19 +324,13 @@ func TestCVMatchOK(t *testing.T) {
 	}
 	var resp CVMatchResponse
 	decodeBody(t, res.Body, &resp)
-	if len(resp.Items) != 1 {
-		t.Fatalf("items = %d, want 1", len(resp.Items))
-	}
-	if resp.Items[0].MatchScore != 85 {
-		t.Errorf("score = %d, want 85", resp.Items[0].MatchScore)
-	}
-	if len(resp.Items[0].SkillGaps) == 0 {
-		t.Errorf("expected skill gaps")
+	if len(resp.Items) != 1 || resp.Items[0].MatchScore != 85 || len(resp.Items[0].SkillGaps) == 0 {
+		t.Errorf("unexpected response: %+v", resp)
 	}
 }
 
 func TestSPAFallback(t *testing.T) {
-	app, _, _, _, _ := newTestApp(t, "")
+	app, _ := newTestApp(t, "")
 	srv := app.testServer()
 	defer srv.Close()
 	res, _ := srv.Client().Get(srv.URL + "/jobs")
@@ -384,9 +343,16 @@ func TestSPAFallback(t *testing.T) {
 	}
 }
 
-func TestTrendsSummary(t *testing.T) {
-	app, ms, _, _, _ := newTestApp(t, "")
-	ms.summary = store.TrendBucket{JobCount: 100, PrevJobCount: ptrI64Local(80)}
+func TestTrendsSummaryWithWorkModeRatios(t *testing.T) {
+	app, st := newTestApp(t, "")
+	st.summary = store.TrendBucket{
+		Period:       time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		JobCount:     100,
+		PrevJobCount: ptrI64Local(80),
+		RemoteRatio:  25.5,
+		HybridRatio:  34.5,
+		OnsiteRatio:  40.0,
+	}
 	srv := app.testServer()
 	defer srv.Close()
 	res, _ := srv.Client().Get(srv.URL + "/api/trends/summary?period=week")
@@ -401,11 +367,14 @@ func TestTrendsSummary(t *testing.T) {
 	if resp.PctChange == nil || *resp.PctChange != 25 {
 		t.Errorf("pct_change = %v, want 25", resp.PctChange)
 	}
+	if resp.RemoteRatio != 25.5 || resp.HybridRatio != 34.5 || resp.OnsiteRatio != 40.0 {
+		t.Errorf("ratios = %v/%v/%v", resp.RemoteRatio, resp.HybridRatio, resp.OnsiteRatio)
+	}
 }
 
-func TestRetryDead(t *testing.T) {
-	app, ms, _, _, _ := newTestApp(t, "secret")
-	ms.retryDeadN = 3
+func TestRetryDeadWakesPipeline(t *testing.T) {
+	app, st := newTestApp(t, "secret")
+	st.retryDeadN = 3
 	srv := app.testServer()
 	defer srv.Close()
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/pipeline/retry-dead", nil)
@@ -419,12 +388,13 @@ func TestRetryDead(t *testing.T) {
 	if resp["retried"] != float64(3) {
 		t.Errorf("retried = %v", resp["retried"])
 	}
+	if st.wakeCalls != 1 {
+		t.Errorf("wakeCalls = %d, want 1", st.wakeCalls)
+	}
 }
 
 func ptrI64Local(v int64) *int64 { return &v }
 
-// minimalDocx builds a tiny in-memory DOCX (zip) whose magic bytes are "PK"
-// and which parseDOCX can extract text from without external tools.
 func minimalDocx() []byte {
 	buf := &bytes.Buffer{}
 	zw := zip.NewWriter(buf)

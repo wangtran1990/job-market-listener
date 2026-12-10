@@ -8,10 +8,12 @@ package dedup
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 
+	"job-market-listener/backend/internal/llm"
 	"job-market-listener/backend/internal/store"
 	"job-market-listener/backend/prompts"
 )
@@ -47,17 +49,11 @@ type CanonicalJob struct {
 	Summary string
 }
 
-// LLMClient is the subset of the LLM client used for Tier 3 adjudication.
-type LLMClient interface {
-	Chat(ctx context.Context, model, system, user string, jsonMode bool) (string, Usage, error)
-}
-
-// Usage mirrors llm.Usage so dedup stays decoupled from the llm package.
-type Usage struct {
-	PromptTokens     int64
-	CompletionTokens int64
-	TotalTokens      int64
-	Requests         int
+// Decision holds the parsed Tier 3 LLM adjudication result.
+type Decision struct {
+	Verdict    string
+	Confidence float64
+	Reason     string
 }
 
 // Decide applies Tier 2 deterministic rules over ranked candidates
@@ -83,13 +79,22 @@ func Decide(candidates []store.DedupCandidate) (action string, targetID *int64, 
 }
 
 // RunTier3 asks the LLM to adjudicate a (posting, canonical) pair and returns
-// the verdict, confidence, and reason. The caller (pipeline) is responsible for
-// checking the dedup_decisions cache before invoking this and for saving the
-// result afterwards.
-func RunTier3(ctx context.Context, posting Posting, candidate CanonicalJob, titleSim, vecSim float64, llm LLMClient) (verdict string, confidence float64, reason string) {
+// the Decision, token Usage, and any transport/prompt error.
+// The caller (pipeline) handles dedup_decisions caching, usage recording, and saving.
+func RunTier3(
+	ctx context.Context,
+	model string,
+	posting Posting,
+	candidate CanonicalJob,
+	titleSim, vecSim float64,
+	client *llm.Client,
+) (Decision, llm.Usage, error) {
+	if client == nil {
+		return Decision{Verdict: "uncertain", Reason: "nil llm client"}, llm.Usage{}, errors.New("dedup: llm client is required")
+	}
 	system, err := prompts.FS.ReadFile("dedup_adjudicate.txt")
 	if err != nil {
-		return "uncertain", 0, fmt.Sprintf("prompt load failed: %v", err)
+		return Decision{Verdict: "uncertain", Reason: fmt.Sprintf("prompt load failed: %v", err)}, llm.Usage{}, fmt.Errorf("load dedup prompt: %w", err)
 	}
 	user := fmt.Sprintf(
 		"Job A (posting id=%d): title=%q company=%q city=%q body=%q\n"+
@@ -99,32 +104,36 @@ func RunTier3(ctx context.Context, posting Posting, candidate CanonicalJob, titl
 		candidate.ID, candidate.Title, candidate.Company, candidate.City, candidate.Summary,
 		titleSim, vecSim,
 	)
-	content, _, err := llm.Chat(ctx, "extract", string(system), user, true)
+	content, usage, err := client.Chat(ctx, model, string(system), user, true)
 	if err != nil {
-		return "uncertain", 0, fmt.Sprintf("llm call failed: %v", err)
+		return Decision{Verdict: "uncertain", Reason: fmt.Sprintf("llm call failed: %v", err)}, usage, fmt.Errorf("dedup llm call: %w", err)
 	}
-	verdict, confidence, reason = parseAdjudicate(content)
-	return verdict, confidence, reason
+	return parseAdjudicate(content), usage, nil
 }
 
-// parseAdjudicate extracts {verdict, confidence, reason} from the LLM JSON.
-func parseAdjudicate(content string) (string, float64, string) {
+// parseAdjudicate extracts {verdict, confidence, reason} from the LLM JSON
+// and enforces the DB verdict CHECK whitelist ('duplicate', 'distinct', 'uncertain').
+func parseAdjudicate(content string) Decision {
 	var s struct {
 		Verdict    string  `json:"verdict"`
 		Confidence float64 `json:"confidence"`
 		Reason     string  `json:"reason"`
 	}
-	content = trimJSONFence(content)
-	if err := json.Unmarshal([]byte(content), &s); err != nil {
-		return "uncertain", 0, "unparseable adjudication: " + content
+	cleaned := llm.TrimJSONFence(content)
+	if err := json.Unmarshal([]byte(cleaned), &s); err != nil {
+		return Decision{Verdict: "uncertain", Confidence: 0, Reason: "unparseable adjudication"}
 	}
-	if s.Verdict == "" {
-		s.Verdict = "uncertain"
+	verdict := strings.ToLower(strings.TrimSpace(s.Verdict))
+	switch verdict {
+	case "duplicate", "distinct", "uncertain":
+	default:
+		verdict = "uncertain"
 	}
-	if s.Confidence < 0 || s.Confidence > 1 {
-		s.Confidence = 0
+	conf := s.Confidence
+	if conf < 0 || conf > 1 {
+		conf = 0
 	}
-	return s.Verdict, s.Confidence, s.Reason
+	return Decision{Verdict: verdict, Confidence: conf, Reason: s.Reason}
 }
 
 // ShouldMerge reports whether a Tier 3 verdict warrants merging.
@@ -146,12 +155,4 @@ func SortCandidates(cands []store.DedupCandidate) {
 		}
 		return si > sj
 	})
-}
-
-func trimJSONFence(s string) string {
-	s = strings.TrimSpace(s)
-	s = strings.TrimPrefix(s, "```json")
-	s = strings.TrimPrefix(s, "```")
-	s = strings.TrimSuffix(s, "```")
-	return strings.TrimSpace(s)
 }

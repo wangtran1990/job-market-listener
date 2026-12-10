@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -13,10 +14,12 @@ import (
 	"syscall"
 	"time"
 
+	"job-market-listener/backend/internal/analytics"
 	"job-market-listener/backend/internal/config"
 	"job-market-listener/backend/internal/cv"
-	"job-market-listener/backend/internal/dedup"
 	"job-market-listener/backend/internal/llm"
+	"job-market-listener/backend/internal/pipeline"
+	"job-market-listener/backend/internal/runner"
 	"job-market-listener/backend/internal/store"
 )
 
@@ -33,80 +36,56 @@ func readJSON(r *http.Request, v any) error {
 	return json.NewDecoder(r.Body).Decode(v)
 }
 
-// StoreAPI is the subset of store used by the HTTP handlers.
-// *store.Store satisfies it; tests may inject a mock.
-type StoreAPI interface {
-	ListJobs(ctx context.Context, f store.JobFilter) ([]store.CanonicalJob, int64, error)
-	GetJobDetail(ctx context.Context, id int64) (store.CanonicalJob, []store.SourceLink, error)
-	GetFacets(ctx context.Context) (store.Facets, error)
-	GetTrendsSummary(ctx context.Context, period string) (store.TrendBucket, error)
-	GetTopSkills(ctx context.Context, period string, limit int, role, level string) ([]store.SkillTrend, error)
-	GetTrendsSeries(ctx context.Context, period string, from time.Time) ([]store.TrendBucket, error)
-	MatchCandidates(ctx context.Context, embedding []float32, f store.CVMatchFilter, limit int) ([]store.CVMatchCandidate, error)
-	GetPipelineStatus(ctx context.Context, dailyBudget int64) (store.PipelineStatus, error)
-	RetryDead(ctx context.Context) (int64, error)
-	ListCrawlRuns(ctx context.Context, limit int) ([]store.CrawlRun, error)
-	ListSources(ctx context.Context) ([]store.SourceConfig, error)
-	SetSourceEnabled(ctx context.Context, source string, enabled bool) error
-	StartCrawlRun(ctx context.Context, source string) (int64, error)
-	FinishCrawlRun(ctx context.Context, runID int64, status string, fetched, new_, updated, skipped, failed int, errorSummary *string) error
-	Ping(ctx context.Context) error
+// appOps holds unexported function seams for offline handler unit tests without live Postgres.
+// In production, every handler delegates directly to the concrete structs on App.
+type appOps struct {
+	ping              func(ctx context.Context) error
+	listJobs          func(ctx context.Context, f store.JobFilter) ([]store.CanonicalJob, int64, error)
+	getJobDetail      func(ctx context.Context, id int64) (store.CanonicalJob, []store.SourceLink, error)
+	getFacets         func(ctx context.Context) (store.Facets, error)
+	getTrendsSummary  func(ctx context.Context, period string) (store.TrendBucket, error)
+	getTopSkills      func(ctx context.Context, period string, limit int, role, level string) ([]store.SkillTrend, error)
+	getTrendsSeries   func(ctx context.Context, period string, from time.Time) ([]store.TrendBucket, error)
+	matchCV           func(ctx context.Context, text string, f store.CVMatchFilter, matchModel, embedModel, extractModel string) ([]cv.CVMatchResult, error)
+	getPipelineStatus func(ctx context.Context, dailyBudget int64) (store.PipelineStatus, error)
+	retryDead         func(ctx context.Context) (int64, error)
+	wakePipeline      func()
+	listCrawlRuns     func(ctx context.Context, limit int) ([]store.CrawlRun, error)
+	triggerCrawlAsync func(appCtx context.Context, sources []string) ([]string, error)
+	listSources       func(ctx context.Context) ([]store.SourceConfig, error)
+	setSourceEnabled  func(ctx context.Context, source string, enabled bool) error
 }
 
-// PipelineAPI is the subset of pipeline used by the HTTP handlers.
-type PipelineAPI interface {
-	Run(ctx context.Context) error
-}
-
-// CrawlRunner runs a crawl for the given sources.
-type CrawlRunner interface {
-	Run(ctx context.Context, sources []string) error
-}
-
-// CVMatcher matches a CV against jobs.
-type CVMatcher interface {
-	MatchCV(ctx context.Context, text string, filter store.CVMatchFilter, matchModel, embedModel, extractModel string) ([]cv.CVMatchResult, error)
-}
-
-// App holds all dependencies for the HTTP API.
+// App holds concrete dependencies for the HTTP API.
 type App struct {
-	Store       StoreAPI
+	Store       *store.Store
+	Analytics   *analytics.Analytics
 	LLM         *llm.Client
-	Pipeline    PipelineAPI
-	CrawlRunner CrawlRunner
-	CVMatcher   CVMatcher
+	Pipeline    *pipeline.Pipeline
+	CrawlRunner *runner.CrawlRunner
+	CVMatcher   *cv.Matcher
 	Cfg         *config.Config
 	Log         *slog.Logger
+
+	appCtx context.Context
+	ops    *appOps
 }
 
-// LLMClientAdapter adapts *llm.Client to pipeline.LLMClient (dedup.Usage).
-type LLMClientAdapter struct {
-	Client *llm.Client
+func (a *App) context() context.Context {
+	if a.appCtx != nil {
+		return a.appCtx
+	}
+	return context.Background()
 }
 
-func (a *LLMClientAdapter) Chat(ctx context.Context, model, system, user string, jsonMode bool) (string, dedup.Usage, error) {
-	c, u, err := a.Client.Chat(ctx, model, system, user, jsonMode)
-	return c, dedup.Usage(u), err
-}
-
-func (a *LLMClientAdapter) Embed(ctx context.Context, model string, texts []string) ([][]float32, dedup.Usage, error) {
-	v, u, err := a.Client.Embed(ctx, model, texts)
-	return v, dedup.Usage(u), err
-}
-
-// CVAdapter adapts *llm.Client to cv.LLMClient (cv.Usage).
-type CVAdapter struct {
-	Client *llm.Client
-}
-
-func (a *CVAdapter) Chat(ctx context.Context, model, system, user string, jsonMode bool) (string, cv.Usage, error) {
-	c, u, err := a.Client.Chat(ctx, model, system, user, jsonMode)
-	return c, cv.Usage(u), err
-}
-
-func (a *CVAdapter) Embed(ctx context.Context, model string, texts []string) ([][]float32, cv.Usage, error) {
-	v, u, err := a.Client.Embed(ctx, model, texts)
-	return v, cv.Usage(u), err
+func (a *App) analytics() *analytics.Analytics {
+	if a.Analytics != nil {
+		return a.Analytics
+	}
+	if a.Store != nil {
+		return analytics.New(a.Store)
+	}
+	return nil
 }
 
 // Server builds the http.Handler with routes and middleware.
@@ -169,8 +148,11 @@ func (a *App) accessLog(next http.Handler) http.Handler {
 	})
 }
 
-// run serves HTTP with graceful shutdown.
+// Run serves HTTP with graceful shutdown and propagates startup/listen errors
+// without calling os.Exit so caller defers always execute cleanly.
 func (a *App) Run(ctx context.Context) error {
+	a.appCtx = ctx
+
 	handler, err := a.Server()
 	if err != nil {
 		return err
@@ -186,18 +168,22 @@ func (a *App) Run(ctx context.Context) error {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	errCh := make(chan error, 1)
 	go func() {
 		a.Log.Info("http server listening", "addr", srv.Addr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			a.Log.Error("http server failed", "error", err)
-			os.Exit(1)
+			errCh <- err
 		}
 	}()
 
-	<-ctx.Done()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	select {
+	case err := <-errCh:
+		return fmt.Errorf("http server: %w", err)
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutdownCtx)
+	}
 }
 
 // NotifyContext returns a context cancelled on SIGINT/SIGTERM.

@@ -29,7 +29,7 @@ var (
 	vndRe      = regexp.MustCompile(`(?i)(vnd|đ|dong)`)
 	yearRe     = regexp.MustCompile(`(?i)(năm|year|annual|per year|/year|/năm)`)
 	monthRe    = regexp.MustCompile(`(?i)(tháng|month|per month|/month|/tháng)`)
-	negotiable = regexp.MustCompile(`(?i)(thỏa thuận|negotiable|deal|lƯƠNG THỎA THU�ẨN|luong thoa thuan)`)
+	negotiable = regexp.MustCompile(`(?i)(thỏa thuận|negotiable|deal|lương thỏa thuận|luong thoa thuan)`)
 )
 
 // parseNumber converts a localized number string ("15,5", "1.500", "1,500") to float64.
@@ -128,7 +128,7 @@ func ParseSalary(raw string) (min, max float64, unit string, err error) {
 
 // ToMonthlyVND converts a salary range to monthly VND.
 // period: "month"|"year"|"". currency: "VND"|"USD".
-// nil,nil,nil returned when input is nil/zero (negotiable).
+// nil,nil,nil returned when input is zero (negotiable).
 func ToMonthlyVND(min, max float64, currency, period string, usdToVND int64) (minVND, maxVND *int64, err error) {
 	if min == 0 && max == 0 {
 		return nil, nil, nil
@@ -140,10 +140,11 @@ func ToMonthlyVND(min, max float64, currency, period string, usdToVND int64) (mi
 		return nil, nil, errors.New("invalid usd_to_vnd rate")
 	}
 
-	mult := float64(usdToVND)
+	mult := 1.0
 	if currency == "USD" {
 		mult = float64(usdToVND)
 	}
+
 	// Convert period to monthly.
 	periodMult := 1.0
 	switch strings.ToLower(strings.TrimSpace(period)) {
@@ -172,7 +173,8 @@ func ToMonthlyVND(min, max float64, currency, period string, usdToVND int64) (mi
 	return mn, mx, nil
 }
 
-// ValidateMetrics checks business rules on extracted metrics (§4.2 Step 1).
+// ValidateMetrics checks business rules on extracted metrics (§4.2 Step 1)
+// and normalizes exp_years_min / exp_years_max so chk_canonical_exp_range is never violated.
 func ValidateMetrics(m map[string]any) error {
 	if wm, ok := m["work_mode"].(string); ok && wm != "" {
 		if _, ok := WorkModeWhitelist[wm]; !ok {
@@ -189,7 +191,38 @@ func ValidateMetrics(m map[string]any) error {
 	if smin > 0 && smax > 0 && smin > smax {
 		return errors.New("salary_min > salary_max")
 	}
+
+	emin, hasMin := asInt(m["exp_years_min"])
+	emax, hasMax := asInt(m["exp_years_max"])
+	if hasMin && emin < 0 {
+		delete(m, "exp_years_min")
+		hasMin = false
+	}
+	if hasMax && emax < 0 {
+		delete(m, "exp_years_max")
+		hasMax = false
+	}
+	if hasMin && hasMax && emin > emax {
+		m["exp_years_min"], m["exp_years_max"] = emax, emin
+	}
 	return nil
+}
+
+func asInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int16:
+		return int(n), true
+	case int32:
+		return int(n), true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	default:
+		return 0, false
+	}
 }
 
 func ptrI64(v int64) *int64 { return &v }

@@ -136,7 +136,6 @@ func TestNextRun(t *testing.T) {
 func TestNextRunNeverBeforeNow(t *testing.T) {
 	loc := time.FixedZone("Asia/Ho_Chi_Minh", 7*3600)
 	s := &Schedule{Minute: 0, Hours: []int{7}, Location: loc, Jitter: 120 * time.Minute}
-	// Big negative jitter should be clamped to now.
 	s.JitterFunc = func(d time.Duration) time.Duration { return -time.Hour }
 	now := time.Date(2026, 12, 4, 7, 0, 0, 0, loc)
 	got := s.NextRun(now)
@@ -145,35 +144,86 @@ func TestNextRunNeverBeforeNow(t *testing.T) {
 	}
 }
 
-type fakeLocker struct {
+func TestRunSchedulerNegativeJitterNoDoubleFire(t *testing.T) {
+	loc := time.FixedZone("Asia/Ho_Chi_Minh", 7*3600)
+	sched := &Schedule{
+		Minute:     0,
+		Hours:      []int{7, 19},
+		Location:   loc,
+		Jitter:     20 * time.Minute,
+		JitterFunc: func(d time.Duration) time.Duration { return -15 * time.Minute },
+	}
+
+	var mu sync.Mutex
+	// Start at 06:40; first slot is 07:00 -> jittered runAt = 06:45.
+	// Advance clock by 2 minutes per check across 06:44..07:04: must fire ONCE for 07:00 slot, not twice!
+	curTime := time.Date(2026, 12, 4, 6, 40, 0, 0, loc)
+	ticks := 0
+	var firedAt []time.Time
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sc := New(sched, nil, DefaultLockKey, func(ctx context.Context) error {
+		mu.Lock()
+		firedAt = append(firedAt, curTime)
+		mu.Unlock()
+		return nil
+	})
+	sc.tickInterval = 2 * time.Millisecond
+	sc.tryLockFn = func(ctx context.Context, key int64) (func(context.Context) error, bool, error) {
+		return func(context.Context) error { return nil }, true, nil
+	}
+	sc.nowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		ticks++
+		// First call is initial NextSlot(06:40). Subsequent calls advance through 06:45..07:10.
+		if ticks > 1 {
+			curTime = curTime.Add(3 * time.Minute)
+			if curTime.After(time.Date(2026, 12, 4, 7, 15, 0, 0, loc)) {
+				cancel()
+			}
+		}
+		return curTime
+	}
+
+	err := sc.RunScheduler(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunScheduler err = %v, want context.Canceled", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(firedAt) != 1 {
+		t.Fatalf("fired %d times (%v), want exactly 1 (no negative-jitter double fire)", len(firedAt), firedAt)
+	}
+}
+
+type fakeLockState struct {
 	mu   sync.Mutex
 	held bool
 	err  error
-	keys []int64
 }
 
-func (f *fakeLocker) TryAdvisoryLock(ctx context.Context, key int64) (bool, error) {
+func (f *fakeLockState) tryLock(ctx context.Context, key int64) (func(context.Context) error, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.keys = append(f.keys, key)
 	if f.err != nil {
-		return false, f.err
+		return nil, false, f.err
 	}
 	if f.held {
-		return false, nil
+		return nil, false, nil
 	}
 	f.held = true
-	return true, nil
+	return func(context.Context) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.held = false
+		return nil
+	}, true, nil
 }
 
-func (f *fakeLocker) AdvisoryUnlock(ctx context.Context, key int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.held = false
-	return nil
-}
-
-func (f *fakeLocker) isHeld() bool {
+func (f *fakeLockState) isHeld() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.held
@@ -182,20 +232,20 @@ func (f *fakeLocker) isHeld() bool {
 func TestTriggerNowAcquiresAndReleasesLock(t *testing.T) {
 	loc := time.FixedZone("Asia/Ho_Chi_Minh", 7*3600)
 	sched := &Schedule{Minute: 0, Hours: []int{7}, Location: loc}
-	lock := &fakeLocker{}
+	lock := &fakeLockState{}
 	var triggered int
 	var mu sync.Mutex
 	onTrigger := func(ctx context.Context) error {
 		mu.Lock()
 		triggered++
 		mu.Unlock()
-		// Lock must be held while onTrigger runs.
 		if !lock.isHeld() {
 			t.Error("lock not held during onTrigger")
 		}
 		return nil
 	}
-	sc := New(sched, lock, defaultLockKey, onTrigger)
+	sc := New(sched, nil, DefaultLockKey, onTrigger)
+	sc.tryLockFn = lock.tryLock
 
 	if err := sc.TriggerNow(context.Background()); err != nil {
 		t.Fatalf("TriggerNow: %v", err)
@@ -211,29 +261,20 @@ func TestTriggerNowAcquiresAndReleasesLock(t *testing.T) {
 func TestTriggerNowSerializes(t *testing.T) {
 	loc := time.FixedZone("Asia/Ho_Chi_Minh", 7*3600)
 	sched := &Schedule{Minute: 0, Hours: []int{7}, Location: loc}
-	lock := &fakeLocker{}
-	sc := New(sched, lock, defaultLockKey, func(context.Context) error { return nil })
+	lock := &fakeLockState{}
+	sc := New(sched, nil, DefaultLockKey, func(context.Context) error { return nil })
+	sc.tryLockFn = lock.tryLock
 
-	// Hold the lock directly to simulate an in-progress crawl.
-	if ok, err := lock.TryAdvisoryLock(context.Background(), defaultLockKey); err != nil || !ok {
+	unlock, ok, err := lock.tryLock(context.Background(), DefaultLockKey)
+	if err != nil || !ok {
 		t.Fatalf("direct lock: ok=%v err=%v", ok, err)
 	}
-	if !lock.isHeld() {
-		t.Error("lock should be held")
-	}
-
-	// TriggerNow while held -> ErrLocked.
-	err := sc.TriggerNow(context.Background())
-	if !errors.Is(err, ErrLocked) {
+	if err := sc.TriggerNow(context.Background()); !errors.Is(err, ErrLocked) {
 		t.Errorf("expected ErrLocked, got %v", err)
 	}
 
-	// Release; TriggerNow now succeeds.
-	if err := lock.AdvisoryUnlock(context.Background(), defaultLockKey); err != nil {
+	if err := unlock(context.Background()); err != nil {
 		t.Fatalf("unlock: %v", err)
-	}
-	if lock.isHeld() {
-		t.Error("lock should be released")
 	}
 	if err := sc.TriggerNow(context.Background()); err != nil {
 		t.Fatalf("TriggerNow after unlock: %v", err)

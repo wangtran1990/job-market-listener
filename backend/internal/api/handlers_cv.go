@@ -69,8 +69,14 @@ func (a *App) handleCVMatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	filter := storeCVMatchFilter(filters)
-	matches, err := a.CVMatcher.MatchCV(r.Context(), cvText, filter,
-		a.Cfg.LLMModelMatch, a.Cfg.EmbeddingModel, a.Cfg.LLMModelExtract)
+	var matches []cv.CVMatchResult
+	if a.ops != nil && a.ops.matchCV != nil {
+		matches, err = a.ops.matchCV(r.Context(), cvText, filter,
+			a.Cfg.LLMModelMatch, a.Cfg.EmbeddingModel, a.Cfg.LLMModelExtract)
+	} else {
+		matches, err = a.CVMatcher.MatchCV(r.Context(), cvText, filter,
+			a.Cfg.LLMModelMatch, a.Cfg.EmbeddingModel, a.Cfg.LLMModelExtract)
+	}
 	if err != nil {
 		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "match_failed"})
 		return

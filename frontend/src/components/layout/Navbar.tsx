@@ -4,7 +4,7 @@ interface NavbarProps {
   pathname: string;
 }
 
-const titles: Record<string, string> = {
+const ROUTE_TITLES: Record<string, string> = {
   "/": "Tổng quan thị trường",
   "/jobs": "Khám phá công việc",
   "/cv-match": "Đối chiếu CV",
@@ -13,13 +13,15 @@ const titles: Record<string, string> = {
 
 export function Navbar({ pathname }: NavbarProps) {
   return (
-    <nav className="navbar">
+    <header className="navbar">
       <div className="navbar__inner">
-        <span className="navbar__title">{titles[pathname] ?? "JML"}</span>
+        <span className="navbar__title">{ROUTE_TITLES[pathname] ?? "JML"}</span>
         <div className="navbar__actions">
-          <Link to="/" className="navbar__link">Trang chủ</Link>
+          <Link to="/" className="navbar__link">
+            Trang chủ
+          </Link>
         </div>
       </div>
-    </nav>
+    </header>
   );
 }

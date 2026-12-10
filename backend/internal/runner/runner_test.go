@@ -1,0 +1,231 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"job-market-listener/backend/internal/crawler"
+	"job-market-listener/backend/internal/scheduler"
+	"job-market-listener/backend/internal/store"
+)
+
+type stubSource struct {
+	name  string
+	crawl func(ctx context.Context, emit func(crawler.RawJob) (bool, error)) error
+}
+
+func (s stubSource) Name() string { return s.name }
+func (s stubSource) Crawl(ctx context.Context, emit func(crawler.RawJob) (bool, error)) error {
+	return s.crawl(ctx, emit)
+}
+
+type testLock struct {
+	mu   sync.Mutex
+	held bool
+}
+
+func (l *testLock) tryLock(ctx context.Context, key int64) (func(context.Context) error, bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.held {
+		return nil, false, nil
+	}
+	l.held = true
+	return func(context.Context) error {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.held = false
+		return nil
+	}, true, nil
+}
+
+func (l *testLock) isHeld() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.held
+}
+
+func TestCrawlRunnerStartBeforeCrawlAndFinishDefer(t *testing.T) {
+	lock := &testLock{}
+	var mu sync.Mutex
+	var events []string
+	var nextRunID atomic.Int64
+	var sawRunID int64
+	var finishedStatus string
+	var drainCalls int32
+
+	r := New(nil, crawler.NewFetcher(crawler.WithDelays(0, 0)), nil, 0, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	r.tryLockFn = lock.tryLock
+	r.listSrcFn = func(ctx context.Context) ([]store.SourceConfig, error) {
+		return []store.SourceConfig{
+			{Source: "itviec", Enabled: true},
+			{Source: "topcv", Enabled: false},
+		}, nil
+	}
+	r.startRunFn = func(ctx context.Context, source string) (int64, error) {
+		id := nextRunID.Add(1)
+		mu.Lock()
+		events = append(events, "start:"+source)
+		mu.Unlock()
+		return id, nil
+	}
+	r.finishRunFn = func(ctx context.Context, runID int64, status string, fetched, new_, updated, skipped, failed int, errSummary *string) error {
+		mu.Lock()
+		events = append(events, "finish:"+status)
+		finishedStatus = status
+		mu.Unlock()
+		return nil
+	}
+	r.upsertFn = func(ctx context.Context, p store.JobPosting) (int64, bool, bool, error) {
+		mu.Lock()
+		events = append(events, "upsert:"+p.Source)
+		if p.LastCrawlRunID != nil {
+			sawRunID = *p.LastCrawlRunID
+		}
+		mu.Unlock()
+		return 10, true, true, nil
+	}
+	r.buildSrcFn = func(name string, f *crawler.Fetcher) crawler.Source {
+		return stubSource{
+			name: name,
+			crawl: func(ctx context.Context, emit func(crawler.RawJob) (bool, error)) error {
+				_, err := emit(crawler.RawJob{Source: name, SourceJobID: "1", Title: "Go Dev", URL: "https://example.com/1", Body: "Go"})
+				return err
+			},
+		}
+	}
+	r.drainFn = func(ctx context.Context) error {
+		atomic.AddInt32(&drainCalls, 1)
+		return nil
+	}
+
+	if err := r.Run(context.Background(), nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if lock.isHeld() {
+		t.Error("lock must be released after Run")
+	}
+	if sawRunID != 1 {
+		t.Errorf("LastCrawlRunID on upsert = %d, want 1", sawRunID)
+	}
+	if finishedStatus != "success" {
+		t.Errorf("finishedStatus = %q, want success", finishedStatus)
+	}
+	if atomic.LoadInt32(&drainCalls) != 1 {
+		t.Errorf("drainCalls = %d, want 1", drainCalls)
+	}
+	// Verify ordering: start -> upsert -> finish.
+	wantOrder := []string{"start:itviec", "upsert:itviec", "finish:success"}
+	if len(events) != len(wantOrder) {
+		t.Fatalf("events = %v, want %v", events, wantOrder)
+	}
+	for i := range wantOrder {
+		if events[i] != wantOrder[i] {
+			t.Errorf("events[%d] = %q, want %q (all=%v)", i, events[i], wantOrder[i], events)
+		}
+	}
+}
+
+func TestCrawlRunnerTriggerAsyncConcurrencyAndLock(t *testing.T) {
+	lock := &testLock{}
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	r := New(nil, crawler.NewFetcher(crawler.WithDelays(0, 0)), nil, 0, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	r.tryLockFn = lock.tryLock
+	r.startRunFn = func(ctx context.Context, source string) (int64, error) { return 1, nil }
+	r.finishRunFn = func(ctx context.Context, runID int64, status string, fetched, new_, updated, skipped, failed int, errSummary *string) error {
+		return nil
+	}
+	r.upsertFn = func(ctx context.Context, p store.JobPosting) (int64, bool, bool, error) { return 1, true, true, nil }
+	r.drainFn = func(ctx context.Context) error { return nil }
+	r.buildSrcFn = func(name string, f *crawler.Fetcher) crawler.Source {
+		return stubSource{
+			name: name,
+			crawl: func(ctx context.Context, emit func(crawler.RawJob) (bool, error)) error {
+				close(started)
+				<-release
+				return nil
+			},
+		}
+	}
+
+	// First async trigger succeeds immediately while crawl runs in background.
+	srcs, err := r.TriggerAsync(context.Background(), []string{"itviec"})
+	if err != nil {
+		t.Fatalf("TriggerAsync 1: %v", err)
+	}
+	if len(srcs) != 1 || srcs[0] != "itviec" {
+		t.Fatalf("srcs = %v", srcs)
+	}
+
+	<-started
+
+	// Concurrent TriggerAsync calls while first is active must all get ErrLocked without race.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := r.TriggerAsync(context.Background(), []string{"itviec"})
+			if !errors.Is(err, scheduler.ErrLocked) {
+				t.Errorf("concurrent TriggerAsync err = %v, want ErrLocked", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	close(release)
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if lock.isHeld() {
+		t.Error("lock still held after Close")
+	}
+
+	// TriggerAsync after Close must fail cleanly.
+	if _, err := r.TriggerAsync(context.Background(), []string{"itviec"}); err == nil {
+		t.Error("expected error after Close")
+	}
+}
+
+func TestCrawlRunnerFinishRunOnCancel(t *testing.T) {
+	lock := &testLock{}
+	var finished atomic.Bool
+
+	r := New(nil, crawler.NewFetcher(crawler.WithDelays(0, 0)), nil, 0, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	r.tryLockFn = lock.tryLock
+	r.startRunFn = func(ctx context.Context, source string) (int64, error) { return 7, nil }
+	r.finishRunFn = func(ctx context.Context, runID int64, status string, fetched, new_, updated, skipped, failed int, errSummary *string) error {
+		if ctx.Err() != nil {
+			t.Errorf("finishRun received cancelled ctx: %v", ctx.Err())
+		}
+		finished.Store(true)
+		return nil
+	}
+	r.upsertFn = func(ctx context.Context, p store.JobPosting) (int64, bool, bool, error) { return 1, true, true, nil }
+	r.drainFn = func(ctx context.Context) error { return nil }
+	r.buildSrcFn = func(name string, f *crawler.Fetcher) crawler.Source {
+		return stubSource{
+			name: name,
+			crawl: func(ctx context.Context, emit func(crawler.RawJob) (bool, error)) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_ = r.Run(ctx, []string{"itviec"})
+
+	if !finished.Load() {
+		t.Fatal("FinishCrawlRun was not called when crawl context was cancelled")
+	}
+}

@@ -1,15 +1,17 @@
-import { useState } from "react";
-import { useCVMatch } from "../api/queries";
-import { useFacets } from "../api/queries";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { APIError } from "../../api/client";
+import { useCVMatch, useFacets } from "../../api/queries";
 import type {
   CVMatchFilterDTO,
   CVMatchItemDTO,
   CVMatchResponse,
+  FacetsResponse,
   PostedWithinDays,
   WorkMode,
-} from "../api/types";
-import { FileDropzone } from "../components/FileDropzone";
-import { MatchCard } from "../components/MatchCard";
+} from "../../api/types";
+import { WORK_MODE_LABELS } from "../../utils/format";
+import { FileDropzone } from "./FileDropzone";
+import { MatchCard } from "./MatchCard";
 
 const POSTED_WITHIN_OPTIONS: Array<{ label: string; value: PostedWithinDays }> = [
   { label: "7 ngày", value: 7 },
@@ -17,14 +19,16 @@ const POSTED_WITHIN_OPTIONS: Array<{ label: string; value: PostedWithinDays }> =
   { label: "30 ngày", value: 30 },
 ];
 
-const WORK_MODE_LABELS: Record<WorkMode, string> = {
-  remote: "Remote",
-  hybrid: "Hybrid",
-  onsite: "On-site",
-  unknown: "Khác",
+const EMPTY_FACETS: FacetsResponse = {
+  cities: [],
+  roles: [],
+  levels: [],
+  sources: [],
+  work_modes: [],
+  skills: [],
 };
 
-export function CVMatch() {
+export function CVMatchPage() {
   const facets = useFacets();
   const cvMatch = useCVMatch();
   const [file, setFile] = useState<File | null>(null);
@@ -33,49 +37,82 @@ export function CVMatch() {
   });
   const [data, setData] = useState<CVMatchResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  const facetsData = facets.data ?? {
-    cities: [],
-    roles: [],
-    levels: [],
-    sources: [],
-    work_modes: [],
-    skills: [],
-  };
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
 
-  const handleRun = () => {
+  const facetsData = facets.data ?? EMPTY_FACETS;
+
+  const handleRun = async () => {
     if (!file) {
       setError("Vui lòng chọn tệp CV trước khi đối chiếu.");
       return;
     }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setError(null);
-    void cvMatch
-      .mutateAsync({ file, filters })
-      .then((res) => {
-        setData(res);
-      })
-      .catch(() => {
-        setError("Không thể đối chiếu CV. Vui lòng thử lại sau.");
+
+    try {
+      const res = await cvMatch.mutateAsync({
+        file,
+        filters,
+        signal: controller.signal,
       });
+      if (!controller.signal.aborted) {
+        setData(res);
+      }
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
+      const message =
+        err instanceof APIError && err.message
+          ? err.message
+          : "Không thể đối chiếu CV. Vui lòng thử lại sau.";
+      setError(message);
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+    }
   };
 
-  const handleFile = (f: File) => {
-    setFile(f);
-    setData(null);
-    setError(null);
-  };
+  const handleFile = useCallback(
+    (f: File) => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      cvMatch.reset();
+      setFile(f);
+      setData(null);
+      setError(null);
+    },
+    [cvMatch],
+  );
 
   const items: CVMatchItemDTO[] = data?.items.slice(0, 10) ?? [];
   const isSubmitting = cvMatch.isPending;
+  const isEmptyResult = cvMatch.isSuccess && data !== null && data.items.length === 0;
 
   return (
     <div className="page">
       <div className="page__header">
-        <h1 className="page__title">Đối chiếu CV</h1>
-        <p className="page__subtitle">
-          Tải CV (PDF/DOCX, ≤5MB), chọn bộ lọc, xem Top 10 công việc phù hợp
-          nhất với điểm khớp và gợi ý cải thiện.
-        </p>
+        <div>
+          <h1 className="page__title">Đối chiếu CV</h1>
+          <p className="page__subtitle">
+            Tải CV (PDF/DOCX, ≤5MB), chọn bộ lọc, xem Top 10 công việc phù hợp
+            nhất với điểm khớp và gợi ý cải thiện.
+          </p>
+        </div>
       </div>
 
       <div className="cv-match__grid">
@@ -84,7 +121,7 @@ export function CVMatch() {
             <div className="card__header">
               <span className="card__title">Tải CV</span>
             </div>
-            <div className="card__body">
+            <div className="card__body cv-match__form-body">
               <FileDropzone onFile={handleFile} />
               {file && (
                 <div className="file-selected">
@@ -92,15 +129,18 @@ export function CVMatch() {
                 </div>
               )}
               <div className="filter-group">
-                <label className="filter-label">Đăng trong</label>
+                <label className="filter-label" htmlFor="cv-posted-within">
+                  Đăng trong
+                </label>
                 <select
+                  id="cv-posted-within"
                   className="filter-select"
                   value={String(filters.posted_within)}
                   onChange={(e) =>
-                    setFilters({
-                      ...filters,
+                    setFilters((prev) => ({
+                      ...prev,
                       posted_within: Number(e.target.value) as PostedWithinDays,
-                    })
+                    }))
                   }
                 >
                   {POSTED_WITHIN_OPTIONS.map((o) => (
@@ -111,12 +151,18 @@ export function CVMatch() {
                 </select>
               </div>
               <div className="filter-group">
-                <label className="filter-label">Thành phố</label>
+                <label className="filter-label" htmlFor="cv-city">
+                  Thành phố
+                </label>
                 <select
+                  id="cv-city"
                   className="filter-select"
                   value={filters.city ?? ""}
                   onChange={(e) =>
-                    setFilters({ ...filters, city: e.target.value || undefined })
+                    setFilters((prev) => ({
+                      ...prev,
+                      city: e.target.value || undefined,
+                    }))
                   }
                 >
                   <option value="">Tất cả</option>
@@ -128,15 +174,18 @@ export function CVMatch() {
                 </select>
               </div>
               <div className="filter-group">
-                <label className="filter-label">Hình thức</label>
+                <label className="filter-label" htmlFor="cv-work-mode">
+                  Hình thức
+                </label>
                 <select
+                  id="cv-work-mode"
                   className="filter-select"
                   value={filters.work_mode ?? ""}
                   onChange={(e) =>
-                    setFilters({
-                      ...filters,
+                    setFilters((prev) => ({
+                      ...prev,
                       work_mode: (e.target.value as WorkMode) || undefined,
-                    })
+                    }))
                   }
                 >
                   <option value="">Tất cả</option>
@@ -148,12 +197,18 @@ export function CVMatch() {
                 </select>
               </div>
               <div className="filter-group">
-                <label className="filter-label">Cấp bậc</label>
+                <label className="filter-label" htmlFor="cv-level">
+                  Cấp bậc
+                </label>
                 <select
+                  id="cv-level"
                   className="filter-select"
                   value={filters.level ?? ""}
                   onChange={(e) =>
-                    setFilters({ ...filters, level: e.target.value || undefined })
+                    setFilters((prev) => ({
+                      ...prev,
+                      level: e.target.value || undefined,
+                    }))
                   }
                 >
                   <option value="">Tất cả</option>
@@ -165,12 +220,18 @@ export function CVMatch() {
                 </select>
               </div>
               <div className="filter-group">
-                <label className="filter-label">Vị trí (role)</label>
+                <label className="filter-label" htmlFor="cv-role">
+                  Vị trí (role)
+                </label>
                 <select
+                  id="cv-role"
                   className="filter-select"
                   value={filters.role ?? ""}
                   onChange={(e) =>
-                    setFilters({ ...filters, role: e.target.value || undefined })
+                    setFilters((prev) => ({
+                      ...prev,
+                      role: e.target.value || undefined,
+                    }))
                   }
                 >
                   <option value="">Tất cả</option>
@@ -182,12 +243,18 @@ export function CVMatch() {
                 </select>
               </div>
               <div className="filter-group">
-                <label className="filter-label">Nguồn</label>
+                <label className="filter-label" htmlFor="cv-source">
+                  Nguồn
+                </label>
                 <select
+                  id="cv-source"
                   className="filter-select"
                   value={filters.source ?? ""}
                   onChange={(e) =>
-                    setFilters({ ...filters, source: e.target.value || undefined })
+                    setFilters((prev) => ({
+                      ...prev,
+                      source: e.target.value || undefined,
+                    }))
                   }
                 >
                   <option value="">Tất cả</option>
@@ -199,28 +266,41 @@ export function CVMatch() {
                 </select>
               </div>
               <div className="filter-group">
-                <label className="filter-label">Lương tối thiểu (VND/tháng)</label>
+                <label className="filter-label" htmlFor="cv-min-salary">
+                  Lương tối thiểu (VND/tháng)
+                </label>
                 <input
+                  id="cv-min-salary"
                   className="filter-input"
                   type="number"
+                  min={0}
+                  step={1000000}
                   value={filters.min_salary?.toString() ?? ""}
-                  onChange={(e) =>
-                    setFilters({
-                      ...filters,
-                      min_salary: e.target.value ? Number(e.target.value) : undefined,
-                    })
-                  }
+                  onChange={(e) => {
+                    const val = e.target.value ? Number(e.target.value) : undefined;
+                    setFilters((prev) => ({
+                      ...prev,
+                      min_salary:
+                        val !== undefined && Number.isFinite(val) && val > 0
+                          ? val
+                          : undefined,
+                    }));
+                  }}
                 />
               </div>
               <button
                 type="button"
                 className="run-button"
                 disabled={!file || isSubmitting}
-                onClick={handleRun}
+                onClick={() => void handleRun()}
               >
                 {isSubmitting ? "Đang đối chiếu…" : "Chạy đối chiếu"}
               </button>
-              {error && <span className="dropzone__error">{error}</span>}
+              {error && (
+                <span className="dropzone__error" role="alert">
+                  {error}
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -233,13 +313,19 @@ export function CVMatch() {
               </span>
             </div>
             <div className="card__body cv-match__results-body">
-              {data === null && !file ? (
-                <div className="chart-placeholder">
-                  Chưa có kết quả. Tải CV và nhấn Đối chiếu.
+              {isSubmitting ? (
+                <div className="chart-placeholder" aria-live="polite">
+                  Đang phân tích CV và đối chiếu công việc…
                 </div>
-              ) : items.length === 0 ? (
+              ) : isEmptyResult ? (
                 <div className="chart-placeholder">
                   Không tìm thấy công việc phù hợp với bộ lọc.
+                </div>
+              ) : data === null ? (
+                <div className="chart-placeholder">
+                  {file
+                    ? 'Đã chọn CV. Nhấn "Chạy đối chiếu" để bắt đầu.'
+                    : 'Chưa có kết quả. Tải CV và nhấn "Chạy đối chiếu".'}
                 </div>
               ) : (
                 items.map((item: CVMatchItemDTO, i: number) => (

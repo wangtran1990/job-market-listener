@@ -4,6 +4,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,64 +17,101 @@ import (
 	"testing"
 	"time"
 
+	"job-market-listener/backend/internal/llm"
 	"job-market-listener/backend/internal/store"
 )
 
-// ----- mock LLM for cv tests -----
-
-type cvMockLLM struct {
-	mu         sync.Mutex
-	chatCalls  int
-	embedCalls int
-	active     int32
-	maxActive  int32
-	chatResp   string
-	embedVecs  [][]float32
+type fakeCVLLM struct {
+	mu          sync.Mutex
+	srv         *httptest.Server
+	chatCalls   int
+	embedCalls  int
+	active      int32
+	maxActive   int32
+	extractResp string
+	matchResp   string
+	failExtract bool
+	failMatch   bool
+	embedDelay  time.Duration
+	lastMatchIn string
 }
 
-func (m *cvMockLLM) Chat(ctx context.Context, model, system, user string, jsonMode bool) (string, Usage, error) {
-	m.mu.Lock()
-	m.chatCalls++
-	m.mu.Unlock()
-	v := atomic.AddInt32(&m.active, 1)
-	if v > atomic.LoadInt32(&m.maxActive) {
-		atomic.StoreInt32(&m.maxActive, v)
+func newFakeCVLLM(t *testing.T) (*fakeCVLLM, *llm.Client) {
+	t.Helper()
+	f := &fakeCVLLM{
+		extractResp: `{"roles":["Backend Engineer"],"level":"Senior","skills":["go","postgres"]}`,
+		matchResp:   `{"match_score": 80, "match_reasons":["skills match"], "skill_gaps":["docker"], "cv_suggestions":["add docker"]}`,
 	}
-	defer atomic.AddInt32(&m.active, -1)
-	time.Sleep(5 * time.Millisecond)
-	return m.chatResp, Usage{TotalTokens: 10, Requests: 1}, nil
-}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/chat/completions":
+			var req struct {
+				Model    string `json:"model"`
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			v := atomic.AddInt32(&f.active, 1)
+			for {
+				cur := atomic.LoadInt32(&f.maxActive)
+				if v <= cur || atomic.CompareAndSwapInt32(&f.maxActive, cur, v) {
+					break
+				}
+			}
+			defer atomic.AddInt32(&f.active, -1)
 
-func (m *cvMockLLM) Embed(ctx context.Context, model string, texts []string) ([][]float32, Usage, error) {
-	m.mu.Lock()
-	m.embedCalls++
-	m.mu.Unlock()
-	if len(m.embedVecs) > 0 {
-		v := m.embedVecs[0]
-		m.embedVecs = m.embedVecs[1:]
-		return [][]float32{v}, Usage{TotalTokens: 5, Requests: 1}, nil
-	}
-	return [][]float32{{0.1, 0.2, 0.3}}, Usage{TotalTokens: 5, Requests: 1}, nil
-}
+			f.mu.Lock()
+			f.chatCalls++
+			isExtract := req.Model == "extract-m"
+			fail := (isExtract && f.failExtract) || (!isExtract && f.failMatch)
+			resp := f.matchResp
+			if isExtract {
+				resp = f.extractResp
+			} else if len(req.Messages) > 0 {
+				f.lastMatchIn = req.Messages[len(req.Messages)-1].Content
+			}
+			f.mu.Unlock()
 
-// ----- mock store -----
-
-type cvMockStore struct {
-	mu        sync.Mutex
-	cands     []store.CVMatchCandidate
-	callF     store.CVMatchFilter
-	callLimit int
-}
-
-func (m *cvMockStore) MatchCandidates(ctx context.Context, embedding []float32, f store.CVMatchFilter, limit int) ([]store.CVMatchCandidate, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.callF = f
-	m.callLimit = limit
-	return m.cands, nil
+			time.Sleep(5 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			if fail {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"message":"boom","type":"invalid_request_error"}}`)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]string{"role": "assistant", "content": resp}}},
+				"usage":   map[string]int64{"prompt_tokens": 6, "completion_tokens": 4, "total_tokens": 10},
+			})
+		case "/embeddings":
+			f.mu.Lock()
+			f.embedCalls++
+			delay := f.embedDelay
+			f.mu.Unlock()
+			if delay > 0 {
+				select {
+				case <-time.After(delay):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data":  []map[string]any{{"embedding": []float32{0.1, 0.2, 0.3}}},
+				"usage": map[string]int64{"prompt_tokens": 5, "total_tokens": 5},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(f.srv.Close)
+	return f, llm.New(f.srv.URL, "sk-test", 5*time.Second)
 }
 
 func mkCandidate(id int64, title, company, city string, skills []string, sim float32) store.CVMatchCandidate {
+	now := time.Now()
 	return store.CVMatchCandidate{
 		ID:         id,
 		Title:      title,
@@ -78,11 +119,9 @@ func mkCandidate(id int64, title, company, city string, skills []string, sim flo
 		City:       &city,
 		Skills:     skills,
 		VectorSim:  sim,
-		PostedAt:   ptrTime2(time.Now()),
+		PostedAt:   &now,
 	}
 }
-
-func ptrTime2(t time.Time) *time.Time { return &t }
 
 // ----- tests -----
 
@@ -95,11 +134,8 @@ func TestParseDOCXMultipleParagraphs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseCV: %v", err)
 	}
-	if !strings.Contains(text, "Hello world") {
-		t.Errorf("missing paragraph 1: %q", text)
-	}
-	if !strings.Contains(text, "Second paragraph") {
-		t.Errorf("missing paragraph 2: %q", text)
+	if !strings.Contains(text, "Hello world") || !strings.Contains(text, "Second paragraph") {
+		t.Errorf("parsed text = %q", text)
 	}
 }
 
@@ -112,11 +148,8 @@ func TestParseDOCXMalformed(t *testing.T) {
 
 func TestParseRejectsUnknownMagicBytes(t *testing.T) {
 	_, err := ParseCV([]byte("not a cv file"))
-	if err == nil {
-		t.Fatal("expected error for unknown file type")
-	}
-	if !strings.Contains(err.Error(), "unsupported") {
-		t.Errorf("error = %v", err)
+	if err == nil || !strings.Contains(err.Error(), "unsupported") {
+		t.Fatalf("expected unsupported error, got %v", err)
 	}
 }
 
@@ -124,18 +157,12 @@ func TestParsePDFScanRejected(t *testing.T) {
 	if _, err := exec.LookPath("pdftotext"); err != nil {
 		t.Skip("pdftotext not installed")
 	}
-	// A minimal valid PDF with no extractable text → pdftotext returns empty → <200 chars.
-	pdf := minimalPDF()
-	text, err := ParseCV(pdf)
-	if err == nil {
-		t.Fatalf("expected error for scan pdf, got text=%q", text)
-	}
-	if !strings.Contains(err.Error(), "too short") {
-		t.Errorf("error = %v", err)
+	text, err := ParseCV(minimalPDF())
+	if err == nil || !strings.Contains(err.Error(), "too short") {
+		t.Fatalf("expected too short error, got text=%q err=%v", text, err)
 	}
 }
 
-// Temp file cleanup: run ParseCV many times and ensure /tmp doesn't accumulate cv-*.pdf files.
 func TestParseCVTempFileCleanup(t *testing.T) {
 	before := countTempPDFs()
 	data, _ := makeDocx([]string{"just a cleanup check"}, nil)
@@ -144,65 +171,125 @@ func TestParseCVTempFileCleanup(t *testing.T) {
 			t.Fatalf("ParseCV: %v", err)
 		}
 	}
-	after := countTempPDFs()
-	if after > before {
+	if after := countTempPDFs(); after > before {
 		t.Errorf("temp pdf files leaked: before=%d after=%d", before, after)
 	}
 }
 
-func TestMatchCVSortedAndLimited(t *testing.T) {
-	st := &cvMockStore{
-		cands: []store.CVMatchCandidate{
-			mkCandidate(1, "Go Dev", "Acme", "HCM", []string{"go", "postgres"}, 0.9),
-			mkCandidate(2, "Java Dev", "Acme", "HN", []string{"java"}, 0.5),
-			mkCandidate(3, "Frontend", "Acme", "HCM", []string{"react"}, 0.4),
+func TestMatchCVBlendedScoreAndUsage(t *testing.T) {
+	fl, client := newFakeCVLLM(t)
+	var usageMu sync.Mutex
+	purposes := map[string]int{}
+
+	m := &Matcher{
+		llm: client,
+		matchCandidatesFn: func(ctx context.Context, embedding []float32, f store.CVMatchFilter, limit int) ([]store.CVMatchCandidate, error) {
+			return []store.CVMatchCandidate{
+				mkCandidate(1, "Go Dev", "Acme", "HCM", []string{"go", "postgres"}, 0.9),
+				mkCandidate(2, "Java Dev", "Acme", "HN", []string{"java"}, 0.5),
+				mkCandidate(3, "Frontend", "Acme", "HCM", []string{"react"}, 0.4),
+			}, nil
+		},
+		recordUsageFn: func(ctx context.Context, purpose, model string, pt, ct int64) error {
+			usageMu.Lock()
+			purposes[purpose]++
+			usageMu.Unlock()
+			return nil
 		},
 	}
-	llm := &cvMockLLM{
-		chatResp:  `{"match_score": 80, "match_reasons":["skills match"], "skill_gaps":["docker"], "cv_suggestions":["add docker"]}`,
-		embedVecs: [][]float32{{0.1, 0.2, 0.3}},
-	}
-	res, err := MatchCV(context.Background(), "go developer", store.CVMatchFilter{}, "match-m", "embed-m", "extract-m", llm, st)
+
+	res, err := m.MatchCV(context.Background(), "Senior Go engineer with 6 years of PostgreSQL experience", store.CVMatchFilter{}, "match-m", "embed-m", "extract-m")
 	if err != nil {
 		t.Fatalf("MatchCV: %v", err)
 	}
-	if len(res) > 10 {
-		t.Errorf("returned %d, want <= 10", len(res))
+	if len(res) != 3 {
+		t.Fatalf("returned %d, want 3", len(res))
 	}
-	for i := 1; i < len(res); i++ {
-		if res[i-1].MatchScore < res[i].MatchScore {
+	// Blended scores must be sorted descending and in 0..100.
+	for i := range res {
+		if res[i].MatchScore < 0 || res[i].MatchScore > 100 {
+			t.Errorf("result[%d] score out of bounds: %d", i, res[i].MatchScore)
+		}
+		if i > 0 && res[i-1].MatchScore < res[i].MatchScore {
 			t.Errorf("not sorted desc: %d < %d at %d", res[i-1].MatchScore, res[i].MatchScore, i)
 		}
 	}
-	// skill gap present (deterministic: job skills \ cv skills)
-	if len(res) > 0 && len(res[0].SkillGaps) == 0 && len(res[0].Job.Skills) > 0 {
-		// cvSkills empty in this mock (no extract), so gaps = all job skills
+	// Candidate 1 has higher pre-score (jacc=1.0, sim=0.9) so blended score > candidate 3.
+	if res[0].Job.ID != 1 || res[0].MatchScore <= res[2].MatchScore {
+		t.Errorf("expected candidate 1 highest blended score: res[0]=(id=%d score=%d) res[2]=(id=%d score=%d)",
+			res[0].Job.ID, res[0].MatchScore, res[2].Job.ID, res[2].MatchScore)
 	}
-	_ = st
-	_ = llm
+	// Full CV excerpt must be sent to llmMatch.
+	if !strings.Contains(fl.lastMatchIn, "6 years of PostgreSQL") {
+		t.Errorf("llmMatch did not receive CV excerpt: %q", fl.lastMatchIn)
+	}
+	// Usage recorded for extract, embed, and match.
+	if purposes["cv_extract"] != 1 || purposes["cv_embed"] != 1 || purposes["cv_match"] != 3 {
+		t.Errorf("usage purposes = %v", purposes)
+	}
+}
+
+func TestMatchCVAllMatchFailuresReturnsError(t *testing.T) {
+	fl, client := newFakeCVLLM(t)
+	fl.failMatch = true
+
+	m := &Matcher{
+		llm: client,
+		matchCandidatesFn: func(ctx context.Context, embedding []float32, f store.CVMatchFilter, limit int) ([]store.CVMatchCandidate, error) {
+			return []store.CVMatchCandidate{mkCandidate(1, "Go Dev", "Acme", "HCM", []string{"go"}, 0.9)}, nil
+		},
+	}
+
+	_, err := m.MatchCV(context.Background(), "go dev", store.CVMatchFilter{}, "match-m", "embed-m", "extract-m")
+	if err == nil {
+		t.Fatal("expected error when all LLM match calls fail")
+	}
+}
+
+func TestMatchCVExtractFailCancelsEmbedSibling(t *testing.T) {
+	fl, client := newFakeCVLLM(t)
+	fl.failExtract = true
+	fl.embedDelay = 3 * time.Second
+
+	m := &Matcher{
+		llm: client,
+		matchCandidatesFn: func(ctx context.Context, embedding []float32, f store.CVMatchFilter, limit int) ([]store.CVMatchCandidate, error) {
+			return nil, nil
+		},
+	}
+
+	start := time.Now()
+	_, err := m.MatchCV(context.Background(), "go dev", store.CVMatchFilter{}, "match-m", "embed-m", "extract-m")
+	if err == nil {
+		t.Fatal("expected extract error")
+	}
+	if time.Since(start) > time.Second {
+		t.Errorf("extract error did not cancel slow embed sibling promptly: took %v", time.Since(start))
+	}
 }
 
 func TestMatchCVConcurrencyLimit(t *testing.T) {
-	st := &cvMockStore{cands: []store.CVMatchCandidate{
-		mkCandidate(1, "A", "X", "HCM", []string{"go"}, 0.9),
-		mkCandidate(2, "B", "X", "HN", []string{"java"}, 0.8),
-		mkCandidate(3, "C", "X", "DN", []string{"js"}, 0.7),
-		mkCandidate(4, "D", "X", "HCM", []string{"go"}, 0.6),
-		mkCandidate(5, "E", "X", "HN", []string{"java"}, 0.5),
-	}}
-	llm := &cvMockLLM{
-		chatResp:  `{"match_score": 70, "match_reasons":["ok"], "skill_gaps":[], "cv_suggestions":[]}`,
-		embedVecs: [][]float32{{0.1, 0.2, 0.3}},
+	fl, client := newFakeCVLLM(t)
+	m := &Matcher{
+		llm: client,
+		matchCandidatesFn: func(ctx context.Context, embedding []float32, f store.CVMatchFilter, limit int) ([]store.CVMatchCandidate, error) {
+			return []store.CVMatchCandidate{
+				mkCandidate(1, "A", "X", "HCM", []string{"go"}, 0.9),
+				mkCandidate(2, "B", "X", "HN", []string{"java"}, 0.8),
+				mkCandidate(3, "C", "X", "DN", []string{"js"}, 0.7),
+				mkCandidate(4, "D", "X", "HCM", []string{"go"}, 0.6),
+				mkCandidate(5, "E", "X", "HN", []string{"java"}, 0.5),
+			}, nil
+		},
 	}
-	if _, err := MatchCV(context.Background(), "go", store.CVMatchFilter{}, "match-m", "embed-m", "extract-m", llm, st); err != nil {
+	if _, err := m.MatchCV(context.Background(), "go", store.CVMatchFilter{}, "match-m", "embed-m", "extract-m"); err != nil {
 		t.Fatalf("MatchCV: %v", err)
 	}
-	max := atomic.LoadInt32(&llm.maxActive)
-	if max > matchSemaphore {
+	if max := atomic.LoadInt32(&fl.maxActive); max > matchSemaphore {
 		t.Errorf("max concurrency = %d, want <= %d", max, matchSemaphore)
 	}
-	if llm.chatCalls != 6 {
-		t.Errorf("chatCalls = %d, want 6 (1 extract + 5 match)", llm.chatCalls)
+	if fl.chatCalls != 6 {
+		t.Errorf("chatCalls = %d, want 6 (1 extract + 5 match)", fl.chatCalls)
 	}
 }
 
@@ -240,7 +327,6 @@ func escapeXML(s string) string {
 }
 
 func minimalPDF() []byte {
-	// Minimal valid PDF structure with no text content.
 	return []byte("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/MediaBox[0 0 3 3]>>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer<</Size 4/Root 1 0 R>>\nstartxref\n158\n%%EOF\n")
 }
 

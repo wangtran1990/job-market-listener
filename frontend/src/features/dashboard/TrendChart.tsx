@@ -1,36 +1,35 @@
-import { useTrendsSeries } from "../api/queries";
-import type { TrendPeriod } from "../api/types";
 import {
-  LineChart,
+  CartesianGrid,
+  Legend,
   Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
   XAxis,
   YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
-  Legend,
 } from "recharts";
+import type { TrendSeriesPoint } from "../../api/types";
 
 interface TrendChartProps {
-  period: TrendPeriod;
+  points: TrendSeriesPoint[];
+  isLoading: boolean;
+  error?: Error | null;
 }
 
-export function TrendChart({ period }: TrendChartProps) {
-  const { data, isLoading } = useTrendsSeries(period);
-
-  if (isLoading) {
-    return <div className="chart-placeholder">Đang tải biểu đồ…</div>;
-  }
-
-  const points = data?.points ?? [];
-
+export function TrendChart({ points, isLoading, error }: TrendChartProps) {
   return (
     <div className="card">
       <div className="card__header">
         <span className="card__title">Chuỗi thời gian nhu cầu tuyển dụng</span>
       </div>
       <div className="trend-chart__wrap">
-        {points.length === 0 ? (
+        {isLoading ? (
+          <div className="chart-placeholder">Đang tải biểu đồ…</div>
+        ) : error ? (
+          <div className="chart-placeholder chart-placeholder--error" role="alert">
+            Không thể tải dữ liệu chuỗi thời gian: {error.message}
+          </div>
+        ) : points.length === 0 ? (
           <div className="chart-placeholder">Chưa có dữ liệu chuỗi thời gian.</div>
         ) : (
           <ResponsiveContainer width="100%" height={260}>

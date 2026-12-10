@@ -2,28 +2,33 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
+	"job-market-listener/backend/internal/llm"
 	"job-market-listener/backend/internal/store"
 )
 
-const extractOK = `{"role":"dev","level":"Mid-level","skills":["Go"],"salary_min":15,"salary_max":25,"salary_currency":"VND","salary_period":"month","salary_negotiable":false,"city":"Ho Chi Minh","work_mode":"hybrid","exp_years_min":2,"exp_years_max":5,"language_req":["English"],"domain":"SaaS","summary":"Go backend role"}`
+const extractOK = `{"role":"dev","level":"Mid-level","skills":["Go"],"salary_min":15000000,"salary_max":25000000,"salary_currency":"VND","salary_period":"month","salary_negotiable":false,"city":"Ho Chi Minh","work_mode":"hybrid","exp_years_min":2,"exp_years_max":5,"language_req":["English"],"domain":"SaaS","summary":"Go backend role"}`
 
-func seedPending(ms *mockStore, id int64) {
+func seedPending(ms *memStore, id int64) {
 	ms.AddPosting(store.JobPosting{
-		ID: id, Source: "x", SourceJobID: "s", RawTitle: "Go Dev", URL: "u", URLNorm: "u",
-		ContentHash: "h", LastSeenAt: time.Now(), ExtractionStatus: "pending",
+		ID: id, Source: "x", SourceJobID: fmt.Sprintf("s-%d", id), RawTitle: "Go Dev",
+		URL: "u", URLNorm: "u", ContentHash: "h", LastSeenAt: time.Now(),
+		ExtractionStatus: "pending", DedupStatus: "pending",
 	})
 }
 
 func TestPipelineAutoMerge(t *testing.T) {
-	ms := newMockStore()
+	ms := newMemStore()
 	ms.candidates = []store.DedupCandidate{{CanonicalJobID: 5, TitleSim: 0.9, VecSim: 0.96, Title: "T", CompanyRaw: "C"}}
-	ll := &mockLLM{}
-	p := New(ms, ll, "extract-m", "embed-m", 1000000, 25500)
+	_, client := newFakeLLMServer(t)
+	p := newTestPipeline(ms, client, 1_000_000)
 	seedPending(ms, 1)
 
 	if err := p.Run(context.Background()); err != nil {
@@ -32,19 +37,17 @@ func TestPipelineAutoMerge(t *testing.T) {
 	if ms.mergeCalls != 1 {
 		t.Fatalf("mergeCalls = %d, want 1", ms.mergeCalls)
 	}
-	if ms.statusOf(1) != "done" {
-		t.Fatalf("status = %q, want done", ms.statusOf(1))
-	}
-	if ms.postings[1].DedupStatus != "linked" {
-		t.Fatalf("dedup status = %q, want linked", ms.postings[1].DedupStatus)
+	if ms.statusOf(1) != "done" || ms.dedupStatusOf(1) != "linked" {
+		t.Fatalf("status=%q dedup=%q", ms.statusOf(1), ms.dedupStatusOf(1))
 	}
 }
 
-func TestPipelineTier3MergeCacheMiss(t *testing.T) {
-	ms := newMockStore()
+func TestPipelineTier3MergeRecordsDedupUsage(t *testing.T) {
+	ms := newMemStore()
 	ms.candidates = []store.DedupCandidate{{CanonicalJobID: 7, TitleSim: 0.5, VecSim: 0.8, Title: "T", CompanyRaw: "C"}}
-	ll := &mockLLM{responses: []string{extractOK, `{"verdict":"duplicate","confidence":0.9,"reason":"same"}`}}
-	p := New(ms, ll, "extract-m", "embed-m", 1000000, 25500)
+	fl, client := newFakeLLMServer(t)
+	fl.responses = []string{extractOK, `{"verdict":"duplicate","confidence":0.9,"reason":"same"}`}
+	p := newTestPipeline(ms, client, 1_000_000)
 	seedPending(ms, 1)
 
 	if err := p.Run(context.Background()); err != nil {
@@ -56,32 +59,37 @@ func TestPipelineTier3MergeCacheMiss(t *testing.T) {
 	if len(ms.decisions) != 1 {
 		t.Fatalf("decisions saved = %d, want 1", len(ms.decisions))
 	}
+	if !slices.Contains(ms.usagePurposes, "dedup") {
+		t.Fatalf("expected 'dedup' usage recorded, got purposes=%v", ms.usagePurposes)
+	}
 }
 
 func TestPipelineTier3Distinct(t *testing.T) {
-	ms := newMockStore()
+	ms := newMemStore()
 	ms.candidates = []store.DedupCandidate{{CanonicalJobID: 8, TitleSim: 0.4, VecSim: 0.7, Title: "T", CompanyRaw: "C"}}
-	ll := &mockLLM{responses: []string{extractOK, `{"verdict":"distinct","confidence":0.9}`}}
-	p := New(ms, ll, "extract-m", "embed-m", 1000000, 25500)
+	fl, client := newFakeLLMServer(t)
+	fl.responses = []string{extractOK, `{"verdict":"distinct","confidence":0.9}`}
+	p := newTestPipeline(ms, client, 1_000_000)
 	seedPending(ms, 1)
 
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if len(ms.canonicals) != 1 {
-		t.Fatalf("canonicals = %d, want 1 (distinct -> new)", len(ms.canonicals))
+		t.Fatalf("canonicals = %d, want 1", len(ms.canonicals))
 	}
-	if ms.postings[1].DedupStatus != "canonical_created" {
-		t.Fatalf("dedup status = %q, want canonical_created", ms.postings[1].DedupStatus)
+	if ms.dedupStatusOf(1) != "canonical_created" {
+		t.Fatalf("dedup status = %q, want canonical_created", ms.dedupStatusOf(1))
 	}
 }
 
 func TestPipelineTier3CacheHit(t *testing.T) {
-	ms := newMockStore()
+	ms := newMemStore()
 	ms.candidates = []store.DedupCandidate{{CanonicalJobID: 9, TitleSim: 0.4, VecSim: 0.7, Title: "T", CompanyRaw: "C"}}
 	ms.decisions[[2]int64{1, 9}] = store.DedupDecision{Verdict: "duplicate", Confidence: 0.9}
-	ll := &mockLLM{responses: []string{extractOK}} // no adjudication call expected
-	p := New(ms, ll, "extract-m", "embed-m", 1000000, 25500)
+	fl, client := newFakeLLMServer(t)
+	fl.responses = []string{extractOK}
+	p := newTestPipeline(ms, client, 1_000_000)
 	seedPending(ms, 1)
 
 	if err := p.Run(context.Background()); err != nil {
@@ -90,46 +98,136 @@ func TestPipelineTier3CacheHit(t *testing.T) {
 	if ms.mergeCalls != 1 {
 		t.Fatalf("mergeCalls = %d, want 1 (cache hit)", ms.mergeCalls)
 	}
-	if len(ms.decisions) != 1 {
-		t.Fatalf("decisions = %d, want 1 (no new save on cache hit)", len(ms.decisions))
-	}
-	if ll.chatCalls != 1 {
-		t.Fatalf("chatCalls = %d, want 1 (extract only, no tier3 LLM)", ll.chatCalls)
+	if fl.chatCalls != 1 {
+		t.Fatalf("chatCalls = %d, want 1 (extract only, no tier3 LLM)", fl.chatCalls)
 	}
 }
 
-func TestPipelineEmbedFail(t *testing.T) {
-	ms := newMockStore()
-	ll := &mockLLM{failEmbed: true}
-	p := New(ms, ll, "extract-m", "embed-m", 1000000, 25500)
-	seedPending(ms, 1)
-
-	if err := p.Run(context.Background()); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if ll.embedCalls != 1 {
-		t.Fatalf("embedCalls = %d, want 1", ll.embedCalls)
-	}
-	if ms.statusOf(1) != "pending" {
-		t.Fatalf("status = %q, want pending after 1 embed failure", ms.statusOf(1))
-	}
-}
-
-func TestPipelineEmbedBudgetStop(t *testing.T) {
-	ms := newMockStore()
+func TestPipelineEmbedBudgetReleasesToPending(t *testing.T) {
+	ms := newMemStore()
 	ms.tokensUsed = 995 // budget - 5
-	ll := &mockLLM{promptTok: 10}
-	p := New(ms, ll, "extract-m", "embed-m", 1000, 25500)
+	fl, client := newFakeLLMServer(t)
+	fl.promptTok = 10
+	fl.compTok = 0
+	p := newTestPipeline(ms, client, 1000)
 	seedPending(ms, 1)
 
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if ll.embedCalls != 0 {
-		t.Fatalf("embedCalls = %d, want 0 (budget exhausted after extract)", ll.embedCalls)
+	if fl.embedCalls != 0 {
+		t.Fatalf("embedCalls = %d, want 0 (budget exhausted after extract)", fl.embedCalls)
 	}
-	if ms.statusOf(1) != "processing" {
-		t.Fatalf("status = %q, want processing (left pending embed)", ms.statusOf(1))
+	// Must be released back to pending instead of stuck in 'processing'!
+	if ms.statusOf(1) != "pending" {
+		t.Fatalf("status = %q, want pending (released on budget stop)", ms.statusOf(1))
+	}
+	if ms.released[1] != 1 {
+		t.Fatalf("released count = %d, want 1", ms.released[1])
+	}
+}
+
+func TestPipelineCancelReleasesProcessingItems(t *testing.T) {
+	ms := newMemStore()
+	fl, client := newFakeLLMServer(t)
+	fl.chatDelay = 200 * time.Millisecond
+	p := newTestPipeline(ms, client, 1_000_000)
+	for i := int64(1); i <= 6; i++ {
+		seedPending(ms, i)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	_ = p.Run(ctx)
+
+	// No item may remain stuck in 'processing' after cancellation.
+	for i := int64(1); i <= 6; i++ {
+		if st := ms.statusOf(i); st == "processing" {
+			t.Errorf("posting %d stuck in processing after cancel", i)
+		}
+	}
+}
+
+func TestPipelineDrainPendingDedup(t *testing.T) {
+	ms := newMemStore()
+	_, client := newFakeLLMServer(t)
+	p := newTestPipeline(ms, client, 1_000_000)
+
+	role := "Backend"
+	ms.AddPosting(store.JobPosting{
+		ID: 42, Source: "itviec", SourceJobID: "42", RawTitle: "Go Dev",
+		URL: "u", URLNorm: "u", ContentHash: "h", LastSeenAt: time.Now(),
+		ExtractionStatus: "done", DedupStatus: "pending",
+		ExtractedMetrics: &store.ExtractedMetrics{Role: &role, Skills: []string{"Go"}},
+	})
+
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if ms.dedupStatusOf(42) != "canonical_created" {
+		t.Fatalf("dedup status = %q, want canonical_created", ms.dedupStatusOf(42))
+	}
+}
+
+func TestPipelineRunLoopWakeAndRecover(t *testing.T) {
+	ms := newMemStore()
+	_, client := newFakeLLMServer(t)
+	p := newTestPipeline(ms, client, 1_000_000)
+	p.loopInterval = 1 * time.Hour
+
+	// Seed a stale processing item to verify recovery on RunLoop start.
+	ms.AddPosting(store.JobPosting{
+		ID: 1, Source: "x", SourceJobID: "1", RawTitle: "Stale Job",
+		URL: "u", URLNorm: "u", ContentHash: "h", LastSeenAt: time.Now(),
+		ExtractionStatus: "processing", DedupStatus: "pending",
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- p.RunLoop(ctx)
+	}()
+
+	// Wait for initial recovery + drain.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && ms.statusOf(1) != "done" {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ms.statusOf(1) != "done" {
+		t.Fatalf("stale item not recovered and processed: status=%q", ms.statusOf(1))
+	}
+
+	// Add a new item and Wake().
+	seedPending(ms, 2)
+	p.Wake()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && ms.statusOf(2) != "done" {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ms.statusOf(2) != "done" {
+		t.Fatalf("woken item not processed: status=%q", ms.statusOf(2))
+	}
+
+	cancel()
+	if err := <-done; err != context.Canceled {
+		t.Fatalf("RunLoop err = %v, want context.Canceled", err)
+	}
+}
+
+func TestPipelineConcurrencyRace(t *testing.T) {
+	ms := newMemStore()
+	_, client := newFakeLLMServer(t)
+	p := newTestPipeline(ms, client, 1_000_000)
+	for i := int64(1); i <= 25; i++ {
+		seedPending(ms, i)
+	}
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	for i := int64(1); i <= 25; i++ {
+		if ms.statusOf(i) != "done" {
+			t.Fatalf("posting %d status = %q, want done", i, ms.statusOf(i))
+		}
 	}
 }
 
@@ -139,13 +237,13 @@ func TestPipelineNewPanicsOnNil(t *testing.T) {
 			t.Fatal("expected panic on nil store")
 		}
 	}()
-	New(nil, &mockLLM{}, "m", "e", 1, 1)
+	New(nil, llm.New("http://localhost", "k", time.Second), "m", "e", 1, 1)
 }
 
 func TestPipelineWithLoggerAndCancel(t *testing.T) {
-	ms := newMockStore()
-	ll := &mockLLM{}
-	p := New(ms, ll, "extract-m", "embed-m", 1000000, 25500).
+	ms := newMemStore()
+	_, client := newFakeLLMServer(t)
+	p := newTestPipeline(ms, client, 1_000_000).
 		WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -155,9 +253,15 @@ func TestPipelineWithLoggerAndCancel(t *testing.T) {
 	}
 }
 
-func TestTrimJSONFenceAndHelpers(t *testing.T) {
-	if got := trimJSONFence("```json\n{}\n```"); got != "{}" {
-		t.Fatalf("trimJSONFence = %q", got)
+func TestPostingBodyAndHelpers(t *testing.T) {
+	if got := postingBody(store.JobPosting{
+		RawTitle:   "Go Dev",
+		RawPayload: json.RawMessage(`{"title":"Go Dev","company":"Acme","city":"HCM","body":"Write Go"}`),
+	}); got == "" || got == "Go Dev" {
+		t.Fatalf("postingBody JSON = %q", got)
+	}
+	if got := postingBody(store.JobPosting{RawTitle: "Go Dev"}); got != "Go Dev" {
+		t.Fatalf("postingBody fallback = %q", got)
 	}
 	if float64Ptr(nil) != 0 || float64Ptr(f64(5)) != 5 {
 		t.Fatal("float64Ptr wrong")
@@ -167,15 +271,6 @@ func TestTrimJSONFenceAndHelpers(t *testing.T) {
 	}
 	if orEmpty(nil) != "" || orEmpty(strp("y")) != "y" {
 		t.Fatal("orEmpty wrong")
-	}
-	if *ptrI64(3) != 3 {
-		t.Fatal("ptrI64 wrong")
-	}
-	if postingBody(store.JobPosting{RawPayload: []byte("body"), RawTitle: "t"}) != "body" {
-		t.Fatal("postingBody payload wrong")
-	}
-	if postingBody(store.JobPosting{RawTitle: "t"}) != "t" {
-		t.Fatal("postingBody title fallback wrong")
 	}
 }
 

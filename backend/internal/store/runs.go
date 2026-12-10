@@ -2,9 +2,19 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	defaultCrawlRunsLimit = 50
+	maxCrawlRunsLimit     = 200
+	advisoryOpTimeout     = 5 * time.Second
 )
 
 // StartCrawlRun inserts a new 'running' crawl run and returns its id.
@@ -36,10 +46,13 @@ WHERE id = $1
 	return nil
 }
 
-// ListCrawlRuns returns recent crawl runs, newest first.
+// ListCrawlRuns returns recent crawl runs, newest first. Limit is clamped to [1, 200] (default 50).
 func (s *Store) ListCrawlRuns(ctx context.Context, limit int) ([]CrawlRun, error) {
 	if limit < 1 {
-		limit = 50
+		limit = defaultCrawlRunsLimit
+	}
+	if limit > maxCrawlRunsLimit {
+		limit = maxCrawlRunsLimit
 	}
 	rows, err := s.pool.Query(ctx, `
 SELECT id, source, status, started_at, finished_at, fetched_count, new_count,
@@ -85,8 +98,9 @@ SELECT source, enabled, updated_at FROM source_configs ORDER BY source
 }
 
 // SetSourceEnabled toggles a source's enabled flag.
+// Returns pgx.ErrNoRows if the source does not exist.
 func (s *Store) SetSourceEnabled(ctx context.Context, source string, enabled bool) error {
-	_, err := s.pool.Exec(ctx, `
+	cmd, err := s.pool.Exec(ctx, `
 UPDATE source_configs
 SET enabled = $2, updated_at = now()
 WHERE source = $1
@@ -94,44 +108,76 @@ WHERE source = $1
 	if err != nil {
 		return fmt.Errorf("set source enabled: %w", err)
 	}
+	if cmd.RowsAffected() == 0 {
+		return fmt.Errorf("source %q not found: %w", source, pgx.ErrNoRows)
+	}
 	return nil
 }
 
-// advisoryConn holds a dedicated connection for an advisory lock session.
-type advisoryConn struct {
+// AdvisoryLock holds a dedicated pgx connection for a PostgreSQL session advisory lock.
+// Unlock is idempotent and concurrency-safe via sync.Once; if unlocking fails,
+// the underlying connection is closed before release to prevent pool poisoning.
+type AdvisoryLock struct {
 	conn *pgxpool.Conn
+	key  int64
+	once sync.Once
+	err  error
 }
 
 // TryAdvisoryLock acquires pg_try_advisory_lock on a dedicated connection.
 // Returns (nil, nil) if the lock is already held by another caller.
-func (s *Store) TryAdvisoryLock(ctx context.Context, key int64) (*advisoryConn, error) {
+func (s *Store) TryAdvisoryLock(ctx context.Context, key int64) (*AdvisoryLock, error) {
 	lconn, err := s.pool.Acquire(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("acquire lock conn: %w", err)
 	}
 	var ok bool
-	if err := lconn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", key).Scan(&ok); err != nil || !ok {
+	if err := lconn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", key).Scan(&ok); err != nil {
+		// Close underlying connection so an indeterminate lock state cannot poison the pool.
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), advisoryOpTimeout)
+		_ = lconn.Conn().Close(closeCtx)
+		cancel()
 		lconn.Release()
-		if err != nil {
-			return nil, fmt.Errorf("try advisory lock: %w", err)
-		}
-		return nil, nil
-	}
-	return &advisoryConn{conn: lconn}, nil
-}
-
-// AdvisoryUnlock releases the advisory lock and the dedicated connection.
-func (a *advisoryConn) AdvisoryUnlock(ctx context.Context, key int64) error {
-	if a == nil || a.conn == nil {
-		return nil
-	}
-	defer a.conn.Release()
-	var ok bool
-	if err := a.conn.QueryRow(ctx, "SELECT pg_advisory_unlock($1)", key).Scan(&ok); err != nil {
-		return fmt.Errorf("advisory unlock: %w", err)
+		return nil, fmt.Errorf("try advisory lock: %w", err)
 	}
 	if !ok {
-		return fmt.Errorf("advisory unlock: lock not held")
+		lconn.Release()
+		return nil, nil
 	}
-	return nil
+	return &AdvisoryLock{conn: lconn, key: key}, nil
+}
+
+// Unlock releases the advisory lock and returns the connection to the pool.
+// Calling Unlock multiple times is safe and returns the result of the first call.
+func (l *AdvisoryLock) Unlock(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+	l.once.Do(func() {
+		if l.conn == nil {
+			return
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), advisoryOpTimeout)
+		defer cancel()
+
+		var ok bool
+		err := l.conn.QueryRow(unlockCtx, "SELECT pg_advisory_unlock($1)", l.key).Scan(&ok)
+		if err != nil || !ok {
+			_ = l.conn.Conn().Close(unlockCtx)
+			l.conn.Release()
+			l.conn = nil
+			if err != nil {
+				l.err = fmt.Errorf("advisory unlock: %w", err)
+			} else {
+				l.err = errors.New("advisory unlock: lock not held")
+			}
+			return
+		}
+		l.conn.Release()
+		l.conn = nil
+	})
+	return l.err
 }

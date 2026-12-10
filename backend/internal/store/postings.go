@@ -12,7 +12,7 @@ import (
 
 // UpsertPosting implements Tier 1 deterministic upsert (§3.2 pattern 1).
 // When content_hash is unchanged, extracted_metrics / extraction_status are preserved.
-// When content_hash changes, extraction_status and dedup_status reset to 'pending'.
+// When content_hash changes, extraction_status, dedup_status, extraction_error, and claimed_at reset.
 func (s *Store) UpsertPosting(ctx context.Context, p JobPosting) (id int64, isNew bool, changed bool, err error) {
 	rawPayload := p.RawPayload
 	if len(rawPayload) == 0 {
@@ -30,28 +30,32 @@ upserted AS (
         content_hash, raw_payload, raw_title, company_raw, company_norm, city, posted_at
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
     ON CONFLICT (source, source_job_id) DO UPDATE SET
-        last_crawl_run_id  = EXCLUDED.last_crawl_run_id,
-        url                = EXCLUDED.url,
-        url_norm           = EXCLUDED.url_norm,
-        last_seen_at       = now(),
-        posted_at          = COALESCE(EXCLUDED.posted_at, job_postings.posted_at),
-        raw_title          = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
-                                  THEN EXCLUDED.raw_title ELSE job_postings.raw_title END,
-        company_raw        = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
-                                  THEN EXCLUDED.company_raw ELSE job_postings.company_raw END,
-        company_norm       = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
-                                  THEN EXCLUDED.company_norm ELSE job_postings.company_norm END,
-        city               = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
-                                  THEN EXCLUDED.city ELSE job_postings.city END,
-        content_hash       = EXCLUDED.content_hash,
-        raw_payload        = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
-                                  THEN EXCLUDED.raw_payload ELSE job_postings.raw_payload END,
-        extraction_status  = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
-                                  THEN 'pending' ELSE job_postings.extraction_status END,
+        last_crawl_run_id   = EXCLUDED.last_crawl_run_id,
+        url                 = EXCLUDED.url,
+        url_norm            = EXCLUDED.url_norm,
+        last_seen_at        = now(),
+        posted_at           = COALESCE(EXCLUDED.posted_at, job_postings.posted_at),
+        raw_title           = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                   THEN EXCLUDED.raw_title ELSE job_postings.raw_title END,
+        company_raw         = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                   THEN EXCLUDED.company_raw ELSE job_postings.company_raw END,
+        company_norm        = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                   THEN EXCLUDED.company_norm ELSE job_postings.company_norm END,
+        city                = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                   THEN EXCLUDED.city ELSE job_postings.city END,
+        content_hash        = EXCLUDED.content_hash,
+        raw_payload         = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                   THEN EXCLUDED.raw_payload ELSE job_postings.raw_payload END,
+        extraction_status   = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                   THEN 'pending' ELSE job_postings.extraction_status END,
         extraction_attempts = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
                                    THEN 0 ELSE job_postings.extraction_attempts END,
-        dedup_status       = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
-                                  THEN 'pending' ELSE job_postings.dedup_status END
+        extraction_error    = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                   THEN NULL ELSE job_postings.extraction_error END,
+        claimed_at          = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                   THEN NULL ELSE job_postings.claimed_at END,
+        dedup_status        = CASE WHEN job_postings.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                                   THEN 'pending' ELSE job_postings.dedup_status END
     RETURNING id
 )
 SELECT u.id, e.id IS NULL, e.content_hash IS DISTINCT FROM $6
@@ -69,9 +73,13 @@ LEFT JOIN existing e ON true
 }
 
 func (s *Store) ClaimPendingExtraction(ctx context.Context, limit int) ([]JobPosting, error) {
+	if limit < 1 {
+		return nil, nil
+	}
 	const q = `
 UPDATE job_postings
-SET extraction_status = 'processing'
+SET extraction_status = 'processing',
+    claimed_at = now()
 WHERE id IN (
     SELECT id FROM job_postings
     WHERE extraction_status = 'pending'
@@ -82,11 +90,103 @@ WHERE id IN (
 RETURNING id, source, source_job_id, canonical_job_id, last_crawl_run_id,
           url, url_norm, content_hash, raw_payload, raw_title, company_raw,
           company_norm, city, extraction_version, extraction_status,
-          extraction_attempts, extraction_error, extracted_at, dedup_status,
+          extraction_attempts, extraction_error, claimed_at, extracted_at, dedup_status,
           posted_at, first_seen_at, last_seen_at
 `
 	rows, err := s.pool.Query(ctx, q, limit)
-	return s.scanPostings(ctx, rows, err)
+	return scanPostings(rows, err)
+}
+
+// ReleaseToPending returns a claimed 'processing' posting back to 'pending' (e.g. on
+// graceful shutdown or daily token budget exhaustion) without burning an attempt.
+func (s *Store) ReleaseToPending(ctx context.Context, id int64) error {
+	const q = `
+UPDATE job_postings
+SET extraction_status = 'pending',
+    claimed_at = NULL
+WHERE id = $1
+  AND extraction_status = 'processing'
+`
+	if _, err := s.pool.Exec(ctx, q, id); err != nil {
+		return fmt.Errorf("release to pending: %w", err)
+	}
+	return nil
+}
+
+// RecoverStaleProcessing resets postings stuck in 'processing' longer than olderThan back to 'pending'.
+func (s *Store) RecoverStaleProcessing(ctx context.Context, olderThan time.Duration) (int64, error) {
+	if olderThan <= 0 {
+		olderThan = 15 * time.Minute
+	}
+	cutoff := time.Now().UTC().Add(-olderThan)
+	const q = `
+UPDATE job_postings
+SET extraction_status = 'pending',
+    claimed_at = NULL
+WHERE extraction_status = 'processing'
+  AND COALESCE(claimed_at, last_seen_at) < $1
+`
+	cmd, err := s.pool.Exec(ctx, q, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("recover stale processing: %w", err)
+	}
+	return cmd.RowsAffected(), nil
+}
+
+// ListPendingDedup returns extracted postings whose deduplication is still 'pending'.
+func (s *Store) ListPendingDedup(ctx context.Context, limit int) ([]JobPosting, error) {
+	if limit < 1 {
+		return nil, nil
+	}
+	const q = `
+SELECT id, source, source_job_id, canonical_job_id, last_crawl_run_id,
+       url, url_norm, content_hash, raw_payload, raw_title, company_raw,
+       company_norm, city, extracted_metrics, extraction_version, extraction_status,
+       extraction_attempts, extraction_error, claimed_at, extracted_at, dedup_status,
+       posted_at, first_seen_at, last_seen_at
+FROM job_postings
+WHERE extraction_status = 'done'
+  AND dedup_status = 'pending'
+ORDER BY id
+LIMIT $1
+`
+	rows, err := s.pool.Query(ctx, q, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list pending dedup: %w", err)
+	}
+	defer rows.Close()
+
+	var out []JobPosting
+	for rows.Next() {
+		var p JobPosting
+		var metricsJSON []byte
+		var extractionError sql.NullString
+		var lastSeen sql.NullTime
+		if err := rows.Scan(
+			&p.ID, &p.Source, &p.SourceJobID, &p.CanonicalJobID, &p.LastCrawlRunID,
+			&p.URL, &p.URLNorm, &p.ContentHash, &p.RawPayload, &p.RawTitle,
+			&p.CompanyRaw, &p.CompanyNorm, &p.City, &metricsJSON, &p.ExtractionVersion,
+			&p.ExtractionStatus, &p.ExtractionAttempts, &extractionError, &p.ClaimedAt,
+			&p.ExtractedAt, &p.DedupStatus, &p.PostedAt, &p.FirstSeenAt, &lastSeen,
+		); err != nil {
+			return nil, fmt.Errorf("scan pending dedup posting: %w", err)
+		}
+		if extractionError.Valid {
+			p.ExtractionError = &extractionError.String
+		}
+		if lastSeen.Valid {
+			p.LastSeenAt = lastSeen.Time
+		}
+		if len(metricsJSON) > 0 {
+			var m ExtractedMetrics
+			if err := json.Unmarshal(metricsJSON, &m); err != nil {
+				return nil, fmt.Errorf("unmarshal extracted metrics: %w", err)
+			}
+			p.ExtractedMetrics = &m
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) MarkExtracted(ctx context.Context, id int64, metrics ExtractedMetrics, version int) error {
@@ -97,6 +197,8 @@ func (s *Store) MarkExtracted(ctx context.Context, id int64, metrics ExtractedMe
 	const q = `
 UPDATE job_postings
 SET extraction_status = 'done',
+    extraction_error = NULL,
+    claimed_at = NULL,
     extracted_at = now(),
     extracted_metrics = $2,
     extraction_version = $3
@@ -113,6 +215,7 @@ func (s *Store) MarkExtractFailed(ctx context.Context, id int64, errMsg string, 
 UPDATE job_postings
 SET extraction_attempts = extraction_attempts + 1,
     extraction_error = $2,
+    claimed_at = NULL,
     extraction_status = CASE WHEN extraction_attempts + 1 >= $3 THEN 'dead' ELSE 'pending' END
 WHERE id = $1
 `
@@ -141,6 +244,7 @@ UPDATE job_postings
 SET extraction_status = 'pending',
     extraction_attempts = 0,
     extraction_error = NULL,
+    claimed_at = NULL,
     dedup_status = 'pending'
 WHERE extraction_status = 'dead'
 `
@@ -199,7 +303,10 @@ func (s *Store) ResetForReprocess(ctx context.Context, since *time.Time) (int64,
 		const q = `
 UPDATE job_postings
 SET extraction_status = 'pending',
-    extraction_attempts = 0
+    extraction_attempts = 0,
+    extraction_error = NULL,
+    claimed_at = NULL,
+    dedup_status = 'pending'
 WHERE extraction_status IN ('failed', 'dead')
 `
 		cmd, err := s.pool.Exec(ctx, q)
@@ -211,7 +318,10 @@ WHERE extraction_status IN ('failed', 'dead')
 	const q = `
 UPDATE job_postings
 SET extraction_status = 'pending',
-    extraction_attempts = 0
+    extraction_attempts = 0,
+    extraction_error = NULL,
+    claimed_at = NULL,
+    dedup_status = 'pending'
 WHERE extraction_status IN ('failed', 'dead')
   AND last_seen_at >= $1
 `
@@ -222,7 +332,7 @@ WHERE extraction_status IN ('failed', 'dead')
 	return cmd.RowsAffected(), nil
 }
 
-func (s *Store) scanPostings(ctx context.Context, rows pgx.Rows, err error) ([]JobPosting, error) {
+func scanPostings(rows pgx.Rows, err error) ([]JobPosting, error) {
 	if err != nil {
 		return nil, fmt.Errorf("query postings: %w", err)
 	}
@@ -230,15 +340,14 @@ func (s *Store) scanPostings(ctx context.Context, rows pgx.Rows, err error) ([]J
 	var out []JobPosting
 	for rows.Next() {
 		var p JobPosting
-		var metricsJSON []byte
 		var extractionError sql.NullString
 		var lastSeen sql.NullTime
 		if err := rows.Scan(
 			&p.ID, &p.Source, &p.SourceJobID, &p.CanonicalJobID, &p.LastCrawlRunID,
 			&p.URL, &p.URLNorm, &p.ContentHash, &p.RawPayload, &p.RawTitle,
 			&p.CompanyRaw, &p.CompanyNorm, &p.City, &p.ExtractionVersion,
-			&p.ExtractionStatus, &p.ExtractionAttempts, &extractionError, &p.ExtractedAt,
-			&p.DedupStatus, &p.PostedAt, &p.FirstSeenAt, &lastSeen,
+			&p.ExtractionStatus, &p.ExtractionAttempts, &extractionError, &p.ClaimedAt,
+			&p.ExtractedAt, &p.DedupStatus, &p.PostedAt, &p.FirstSeenAt, &lastSeen,
 		); err != nil {
 			return nil, fmt.Errorf("scan posting: %w", err)
 		}
@@ -247,13 +356,6 @@ func (s *Store) scanPostings(ctx context.Context, rows pgx.Rows, err error) ([]J
 		}
 		if lastSeen.Valid {
 			p.LastSeenAt = lastSeen.Time
-		}
-		if len(metricsJSON) > 0 {
-			var m ExtractedMetrics
-			if err := json.Unmarshal(metricsJSON, &m); err != nil {
-				return nil, fmt.Errorf("unmarshal metrics: %w", err)
-			}
-			p.ExtractedMetrics = &m
 		}
 		out = append(out, p)
 	}

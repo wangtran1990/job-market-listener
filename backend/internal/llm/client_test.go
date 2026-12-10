@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -35,7 +36,7 @@ func TestChatSuccessAndUsage(t *testing.T) {
 			t.Errorf("json mode not set")
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(chatResponse{
+		_ = json.NewEncoder(w).Encode(chatResponse{
 			Choices: []struct {
 				Message struct {
 					Role    string `json:"role"`
@@ -62,23 +63,35 @@ func TestChatSuccessAndUsage(t *testing.T) {
 	if content != `{"role":"dev"}` {
 		t.Errorf("content = %q", content)
 	}
-	if usage.TotalTokens != 15 || usage.Requests != 1 {
+	if usage.PromptTokens != 10 || usage.CompletionTokens != 5 || usage.TotalTokens != 15 || usage.Requests != 1 {
 		t.Errorf("usage = %+v", usage)
 	}
 }
 
-func TestChat429Retry(t *testing.T) {
+func TestChatRetryPreservesRequestBody(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
 	calls := 0
 	srv := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
 		calls++
+		attempt := calls
+		bodies = append(bodies, string(raw))
+		mu.Unlock()
+
 		w.Header().Set("Content-Type", "application/json")
-		if calls < 2 {
+		if attempt == 1 {
 			w.WriteHeader(http.StatusTooManyRequests)
-			w.Header().Set("Retry-After", "10ms")
-			io.WriteString(w, `{"error":{"message":"rate limited","type":"rate_limit_error"}}`)
+			_, _ = io.WriteString(w, `{"error":{"message":"rate limited","type":"rate_limit_error"}}`)
 			return
 		}
-		json.NewEncoder(w).Encode(chatResponse{
+		if attempt == 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"message":"overloaded","type":"server_error"}}`)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(chatResponse{
 			Choices: []struct {
 				Message struct {
 					Role    string `json:"role"`
@@ -92,23 +105,61 @@ func TestChat429Retry(t *testing.T) {
 				PromptTokens     int64 `json:"prompt_tokens"`
 				CompletionTokens int64 `json:"completion_tokens"`
 				TotalTokens      int64 `json:"total_tokens"`
-			}{TotalTokens: 3},
+			}{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3},
 		})
 	})
 	defer srv.Close()
 
 	c := New(srv.URL, "sk-test", 10*time.Second)
-	content, usage, err := c.Chat(context.Background(), "m", "", "hi", false)
+	c.baseBackoff = 5 * time.Millisecond
+
+	content, usage, err := c.Chat(context.Background(), "m", "sys", "important payload", false)
 	if err != nil {
 		t.Fatalf("chat: %v", err)
 	}
 	if content != "ok" {
 		t.Errorf("content = %q", content)
 	}
-	if calls != 2 {
-		t.Errorf("calls = %d, want 2", calls)
+	if calls != 3 {
+		t.Fatalf("calls = %d, want 3", calls)
 	}
-	_ = usage
+	for i, b := range bodies {
+		if !strings.Contains(b, "important payload") {
+			t.Errorf("attempt %d lost request body: %q", i+1, b)
+		}
+		if i > 0 && b != bodies[0] {
+			t.Errorf("attempt %d body differed from attempt 1", i+1)
+		}
+	}
+	if usage.TotalTokens != 3 {
+		t.Errorf("usage = %+v", usage)
+	}
+}
+
+func TestRetryAfterParsing(t *testing.T) {
+	h := http.Header{}
+	h.Set("Retry-After", "5")
+	if got := retryAfter(h); got != 5*time.Second {
+		t.Errorf("retryAfter(5) = %v, want 5s", got)
+	}
+	h.Set("Retry-After", "120")
+	if got := retryAfter(h); got != maxRetryAfter {
+		t.Errorf("retryAfter(120) = %v, want clamped %v", got, maxRetryAfter)
+	}
+	h.Set("Retry-After", "0")
+	if got := retryAfter(h); got != 0 {
+		t.Errorf("retryAfter(0) = %v, want 0", got)
+	}
+	future := time.Now().UTC().Add(10 * time.Second).Format(http.TimeFormat)
+	h.Set("Retry-After", future)
+	if got := retryAfter(h); got <= 0 || got > 11*time.Second {
+		t.Errorf("retryAfter(http-date) = %v, want (0, 11s]", got)
+	}
+	farFuture := time.Now().UTC().Add(5 * time.Minute).Format(http.TimeFormat)
+	h.Set("Retry-After", farFuture)
+	if got := retryAfter(h); got != maxRetryAfter {
+		t.Errorf("retryAfter(far http-date) = %v, want clamped %v", got, maxRetryAfter)
+	}
 }
 
 func TestChat401NoRetry(t *testing.T) {
@@ -117,7 +168,7 @@ func TestChat401NoRetry(t *testing.T) {
 		calls++
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
-		io.WriteString(w, `{"error":{"message":"invalid key","type":"invalid_request_error"}}`)
+		_, _ = io.WriteString(w, `{"error":{"message":"invalid key","type":"invalid_request_error"}}`)
 	})
 	defer srv.Close()
 
@@ -134,7 +185,7 @@ func TestChat401NoRetry(t *testing.T) {
 	}
 }
 
-func TestEmbedBatch(t *testing.T) {
+func TestEmbedBatchAndUsagePromptTokens(t *testing.T) {
 	srv := testServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/embeddings" {
 			http.Error(w, "bad path", http.StatusNotFound)
@@ -149,14 +200,14 @@ func TestEmbedBatch(t *testing.T) {
 			t.Errorf("input len = %d, want 2", len(req.Input))
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(embedResponse{
+		_ = json.NewEncoder(w).Encode(embedResponse{
 			Data: []struct {
 				Embedding []float32 `json:"embedding"`
 			}{{Embedding: []float32{0.1, 0.2}}, {Embedding: []float32{0.3, 0.4}}},
 			Usage: struct {
 				PromptTokens int64 `json:"prompt_tokens"`
 				TotalTokens  int64 `json:"total_tokens"`
-			}{TotalTokens: 7},
+			}{PromptTokens: 0, TotalTokens: 7},
 		})
 	})
 	defer srv.Close()
@@ -169,8 +220,8 @@ func TestEmbedBatch(t *testing.T) {
 	if len(vecs) != 2 || len(vecs[0]) != 2 || vecs[1][1] != 0.4 {
 		t.Errorf("vecs = %v", vecs)
 	}
-	if usage.TotalTokens != 7 || usage.Requests != 1 {
-		t.Errorf("usage = %+v", usage)
+	if usage.PromptTokens != 7 || usage.TotalTokens != 7 || usage.Requests != 1 {
+		t.Errorf("usage = %+v, want PromptTokens=7 TotalTokens=7 Requests=1", usage)
 	}
 }
 
@@ -194,5 +245,27 @@ func TestTimeoutNoLeak(t *testing.T) {
 	}
 	if !errors.Is(err, context.DeadlineExceeded) && !strings.Contains(err.Error(), "timeout") && !strings.Contains(err.Error(), "context deadline") {
 		t.Errorf("unexpected timeout error: %v", err)
+	}
+}
+
+func TestTrimJSONFence(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"plain", `{"a":1}`, `{"a":1}`},
+		{"json fence", "```json\n{\"a\":1}\n```", `{"a":1}`},
+		{"upper JSON fence", "```JSON\n{\"a\":1}\n```", `{"a":1}`},
+		{"bare fence", "```\n{\"a\":1}\n```", `{"a":1}`},
+		{"whitespace", "  {\"a\":1}  ", `{"a":1}`},
+		{"empty", "", ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := TrimJSONFence(tc.in); got != tc.want {
+				t.Errorf("TrimJSONFence(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
 	}
 }

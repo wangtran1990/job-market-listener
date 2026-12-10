@@ -1,8 +1,8 @@
 import { Outlet, useLocation } from "react-router";
-import { Sidebar } from "./Sidebar";
 import { Navbar } from "./Navbar";
+import { Sidebar, type SidebarRoute } from "./Sidebar";
 
-const routes = [
+const ROUTES: SidebarRoute[] = [
   { path: "/", label: "Dashboard" },
   { path: "/jobs", label: "Job Explorer" },
   { path: "/cv-match", label: "CV Match" },
@@ -14,10 +14,12 @@ export function Layout() {
 
   return (
     <div className="layout">
-      <Sidebar routes={routes} active={location.pathname} />
+      <Sidebar routes={ROUTES} activePath={location.pathname} />
       <div className="layout__main">
         <Navbar pathname={location.pathname} />
-        <div className="layout__body"><Outlet /></div>
+        <main className="layout__body">
+          <Outlet />
+        </main>
       </div>
     </div>
   );

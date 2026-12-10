@@ -1,39 +1,42 @@
-import { useTrendsSkills } from "../api/queries";
-import type { TrendPeriod } from "../api/types";
 import {
-  BarChart,
   Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
   XAxis,
   YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
 } from "recharts";
+import type { SkillTrendItem } from "../../api/types";
 
 interface SkillsChartProps {
-  period: TrendPeriod;
+  items: SkillTrendItem[];
+  isLoading: boolean;
+  error?: Error | null;
 }
 
-export function SkillsChart({ period }: SkillsChartProps) {
-  const { data, isLoading } = useTrendsSkills(period, 10);
-
-  if (isLoading) {
-    return <div className="chart-placeholder">Đang tải kỹ năng…</div>;
-  }
-
-  const items = data?.items ?? [];
-
+export function SkillsChart({ items, isLoading, error }: SkillsChartProps) {
   return (
     <div className="card">
       <div className="card__header">
         <span className="card__title">Top kỹ năng được tìm kiếm</span>
       </div>
       <div className="skills-chart__wrap">
-        {items.length === 0 ? (
+        {isLoading ? (
+          <div className="chart-placeholder">Đang tải kỹ năng…</div>
+        ) : error ? (
+          <div className="chart-placeholder chart-placeholder--error" role="alert">
+            Không thể tải dữ liệu kỹ năng: {error.message}
+          </div>
+        ) : items.length === 0 ? (
           <div className="chart-placeholder">Chưa có dữ liệu kỹ năng.</div>
         ) : (
           <ResponsiveContainer width="100%" height={300}>
-            <BarChart data={items} margin={{ left: 10, right: 20 }}>
+            <BarChart
+              data={items}
+              layout="vertical"
+              margin={{ left: 10, right: 20, top: 8, bottom: 8 }}
+            >
               <CartesianGrid strokeDasharray="3 3" horizontal={false} />
               <YAxis
                 dataKey="skill"
@@ -44,6 +47,7 @@ export function SkillsChart({ period }: SkillsChartProps) {
                 width={110}
               />
               <XAxis
+                type="number"
                 tick={{ fontSize: 11, fill: "#94a3b8" }}
                 axisLine={false}
                 hide
@@ -61,6 +65,7 @@ export function SkillsChart({ period }: SkillsChartProps) {
               />
               <Bar
                 dataKey="current_count"
+                name="Số tin"
                 fill="#8b5cf6"
                 radius={[0, 6, 6, 0]}
               />

@@ -127,3 +127,17 @@ func TestAdapterCrawl(t *testing.T) {
 		t.Fatalf("got %d jobs, want 2", len(got))
 	}
 }
+
+func TestAdapterBadDateLeavesPostedAtNil(t *testing.T) {
+	html := `<div class="job" data-job-id="1"><h2 class="title"><a href="/job/1">Go Dev</a></h2><div class="company">Co</div><div class="location">HCM</div><time class="date" datetime="not-a-date">bad</time></div>`
+	jobs, _, err := parseList(html, "https://www.topcv.vn")
+	if err != nil {
+		t.Fatalf("parseList: %v", err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("got %d jobs, want 1", len(jobs))
+	}
+	if jobs[0].PostedAt != nil {
+		t.Fatalf("expected nil PostedAt on invalid date, got %v", jobs[0].PostedAt)
+	}
+}

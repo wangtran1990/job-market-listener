@@ -2,45 +2,24 @@ package analytics
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"job-market-listener/backend/internal/store"
 )
 
-type mockTrendStore struct {
-	summary store.TrendBucket
-	skills  []store.SkillTrend
-	series  []store.TrendBucket
-	err     error
-	periods []string
-}
-
-func (m *mockTrendStore) GetTrendsSummary(ctx context.Context, period string) (store.TrendBucket, error) {
-	m.periods = append(m.periods, period)
-	return m.summary, m.err
-}
-
-func (m *mockTrendStore) GetTopSkills(ctx context.Context, period string, limit int, role, level string) ([]store.SkillTrend, error) {
-	m.periods = append(m.periods, period)
-	return m.skills, m.err
-}
-
-func (m *mockTrendStore) GetTrendsSeries(ctx context.Context, period string, from time.Time) ([]store.TrendBucket, error) {
-	m.periods = append(m.periods, period)
-	return m.series, m.err
-}
-
 func TestAnalyticsGetTopSkillsSafePct(t *testing.T) {
-	m := &mockTrendStore{
-		skills: []store.SkillTrend{
-			{Skill: "Go", CurrentCount: 10, PrevCount: 5},  // +100%
-			{Skill: "Java", CurrentCount: 5, PrevCount: 0}, // nil (no div by zero)
-			{Skill: "Rust", CurrentCount: 0, PrevCount: 5}, // -100%
-			{Skill: "SQL", CurrentCount: 8, PrevCount: 8},  // 0%
+	a := &Analytics{
+		getSkillsFn: func(ctx context.Context, period string, limit int, role, level string) ([]store.SkillTrend, error) {
+			return []store.SkillTrend{
+				{Skill: "Go", CurrentCount: 10, PrevCount: 5},  // +100%
+				{Skill: "Java", CurrentCount: 5, PrevCount: 0}, // nil (single period / no prev)
+				{Skill: "Rust", CurrentCount: 0, PrevCount: 5}, // -100%
+				{Skill: "SQL", CurrentCount: 8, PrevCount: 8},  // 0%
+			}, nil
 		},
 	}
-	a := New(m)
 	out, err := a.GetTopSkills(context.Background(), "month", 10, "", "")
 	if err != nil {
 		t.Fatalf("GetTopSkills: %v", err)
@@ -63,13 +42,37 @@ func TestAnalyticsGetTopSkillsSafePct(t *testing.T) {
 	}
 }
 
-func TestAnalyticsDelegatesPeriod(t *testing.T) {
-	m := &mockTrendStore{}
-	a := New(m)
-	if _, err := a.GetTrendsSummary(context.Background(), "week"); err != nil {
-		t.Fatalf("GetTrendsSummary: %v", err)
+func TestAnalyticsEmptyDBAndInvalidPeriod(t *testing.T) {
+	var gotPeriods []string
+	a := &Analytics{
+		getSummaryFn: func(ctx context.Context, period string) (store.TrendBucket, error) {
+			gotPeriods = append(gotPeriods, period)
+			if period == "bad" {
+				return store.TrendBucket{}, store.ErrInvalidPeriod
+			}
+			// Empty DB returns zero TrendBucket and nil error.
+			return store.TrendBucket{}, nil
+		},
+		getSeriesFn: func(ctx context.Context, period string, from time.Time) ([]store.TrendBucket, error) {
+			gotPeriods = append(gotPeriods, period)
+			return nil, nil
+		},
 	}
-	if len(m.periods) != 1 || m.periods[0] != "week" {
-		t.Errorf("period = %v, want [week]", m.periods)
+
+	b, err := a.GetTrendsSummary(context.Background(), "week")
+	if err != nil {
+		t.Fatalf("GetTrendsSummary empty: %v", err)
+	}
+	if !b.Period.IsZero() || b.JobCount != 0 {
+		t.Errorf("expected zero TrendBucket, got %+v", b)
+	}
+	if _, err := a.GetTrendsSummary(context.Background(), "bad"); !errors.Is(err, store.ErrInvalidPeriod) {
+		t.Errorf("expected ErrInvalidPeriod, got %v", err)
+	}
+	if pts, err := a.GetTrendsSeries(context.Background(), "month", time.Now()); err != nil || len(pts) != 0 {
+		t.Errorf("GetTrendsSeries empty = (%v, %v)", pts, err)
+	}
+	if len(gotPeriods) != 3 || gotPeriods[0] != "week" || gotPeriods[2] != "month" {
+		t.Errorf("periods = %v", gotPeriods)
 	}
 }

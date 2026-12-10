@@ -1,19 +1,14 @@
-import type { JobSummaryDTO } from "../api/types";
+import type { JobSummaryDTO } from "../../api/types";
+import { formatSalaryVND, formatWorkMode } from "../../utils/format";
 
 interface JobTableProps {
   items: JobSummaryDTO[];
   total: number;
   page: number;
   pageSize: number;
+  isLoading?: boolean;
   onPageChange: (page: number) => void;
   onJobClick: (id: number) => void;
-}
-
-function formatSalary(job: JobSummaryDTO) {
-  if (!job.salary_min_vnd && !job.salary_max_vnd) return "Thương lương";
-  const min = job.salary_min_vnd ? new Intl.NumberFormat("vi-VN").format(job.salary_min_vnd) : "";
-  const max = job.salary_max_vnd ? new Intl.NumberFormat("vi-VN").format(job.salary_max_vnd) : "";
-  return job.salary_negotiable ? `Thương lương${min || max ? ` (${min}${max ? `–${max}` : ""})` : ""}` : `${min}${max ? ` – ${max}` : ""} VND`;
 }
 
 export function JobTable({
@@ -21,6 +16,7 @@ export function JobTable({
   total,
   page,
   pageSize,
+  isLoading = false,
   onPageChange,
   onJobClick,
 }: JobTableProps) {
@@ -36,11 +32,19 @@ export function JobTable({
             <th scope="col">Thành phố</th>
             <th scope="col">Hình thức</th>
             <th scope="col">Lương</th>
-            <th scope="col" style={{ textAlign: "right" }}>&nbsp;</th>
+            <th scope="col" style={{ textAlign: "right" }}>
+              &nbsp;
+            </th>
           </tr>
         </thead>
         <tbody>
-          {items.length === 0 ? (
+          {isLoading && items.length === 0 ? (
+            <tr>
+              <td colSpan={6} className="job-table__empty">
+                Đang tải danh sách công việc…
+              </td>
+            </tr>
+          ) : items.length === 0 ? (
             <tr>
               <td colSpan={6} className="job-table__empty">
                 Không tìm thấy tin tuyển dụng phù hợp.
@@ -64,27 +68,29 @@ export function JobTable({
                 <td className="job-table__title-cell">
                   <div className="job-table__title">{job.title}</div>
                   <div className="job-table__meta">
-                    {job.role ? `${job.role}` : ""}
-                    {job.level && job.role ? ` · ${job.level}` : job.level || ""}
+                    {job.role ?? ""}
+                    {job.level && job.role ? ` · ${job.level}` : (job.level ?? "")}
                   </div>
                 </td>
                 <td className="job-table__cell">{job.company}</td>
                 <td className="job-table__cell">{job.city ?? "—"}</td>
                 <td className="job-table__cell">
-                  <span className={`badge badge--${(job.work_mode ?? "unknown").toLowerCase()}`}>
-                    {job.work_mode ? (() => {
-                      switch (job.work_mode) {
-                        case "remote": return "Remote";
-                        case "hybrid": return "Hybrid";
-                        case "onsite": return "On-site";
-                        default: return "Khác";
-                      }
-                    })() : "—"}
+                  <span
+                    className={`badge badge--${(job.work_mode ?? "unknown").toLowerCase()}`}
+                  >
+                    {formatWorkMode(job.work_mode)}
                   </span>
                 </td>
-                <td className="job-table__cell">{formatSalary(job)}</td>
+                <td className="job-table__cell">
+                  {formatSalaryVND(
+                    job.salary_min_vnd,
+                    job.salary_max_vnd,
+                    job.salary_negotiable,
+                  )}
+                </td>
                 <td className="job-table__cell job-table__action-cell">
                   <button
+                    type="button"
                     className="detail-button"
                     onClick={(e) => {
                       e.stopPropagation();
@@ -108,6 +114,7 @@ export function JobTable({
           </span>
           <div className="pagination__controls">
             <button
+              type="button"
               className="pagination__btn"
               onClick={() => onPageChange(Math.max(1, page - 1))}
               disabled={page <= 1}
@@ -116,6 +123,7 @@ export function JobTable({
               Trước
             </button>
             <button
+              type="button"
               className="pagination__btn"
               onClick={() => onPageChange(Math.min(totalPages, page + 1))}
               disabled={page >= totalPages}

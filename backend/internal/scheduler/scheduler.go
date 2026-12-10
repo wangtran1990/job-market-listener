@@ -14,21 +14,19 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"job-market-listener/backend/internal/store"
 )
 
 const (
 	defaultLocation = "Asia/Ho_Chi_Minh"
-	defaultLockKey  = int64(0x4A4D4C4C) // "JMLL"
+	// DefaultLockKey is the shared PostgreSQL advisory lock key ("JMLL") used by
+	// both the scheduled runner and manual crawl triggers.
+	DefaultLockKey = int64(0x4A4D4C4C)
 )
 
 // ErrLocked is returned when an advisory lock is already held.
 var ErrLocked = errors.New("crawl lock already held")
-
-// Locker serializes crawl triggers across processes/manual triggers.
-type Locker interface {
-	TryAdvisoryLock(ctx context.Context, key int64) (bool, error)
-	AdvisoryUnlock(ctx context.Context, key int64) error
-}
 
 // Schedule describes the recurring crawl window.
 type Schedule struct {
@@ -112,13 +110,18 @@ func parseIntList(s string, lo, hi int) ([]int, error) {
 	return out, nil
 }
 
-// NextRun returns the next scheduled run time at or after now, including jitter.
-// The result is never before now.
-func (s *Schedule) NextRun(now time.Time) time.Time {
-	local := now.In(s.Location)
+// NextSlot returns both the unjittered cron baseSlot at or after now and the
+// jittered runAt time (clamped to never be before now). Tracking baseSlot
+// prevents negative jitter from double-firing the same slot.
+func (s *Schedule) NextSlot(now time.Time) (baseSlot time.Time, runAt time.Time) {
+	loc := s.Location
+	if loc == nil {
+		loc = time.UTC
+	}
+	local := now.In(loc)
 	var best time.Time
 	for _, h := range s.Hours {
-		cand := time.Date(local.Year(), local.Month(), local.Day(), h, s.Minute, 0, 0, s.Location)
+		cand := time.Date(local.Year(), local.Month(), local.Day(), h, s.Minute, 0, 0, loc)
 		if !cand.Before(local) {
 			if best.IsZero() || cand.Before(best) {
 				best = cand
@@ -127,44 +130,88 @@ func (s *Schedule) NextRun(now time.Time) time.Time {
 	}
 	if best.IsZero() {
 		nextDay := local.AddDate(0, 0, 1)
-		best = time.Date(nextDay.Year(), nextDay.Month(), nextDay.Day(), s.Hours[0], s.Minute, 0, 0, s.Location)
+		best = time.Date(nextDay.Year(), nextDay.Month(), nextDay.Day(), s.Hours[0], s.Minute, 0, 0, loc)
 	}
-	result := best.Add(s.jitterOffset(s.Jitter))
-	if result.Before(now) {
-		result = now
+	runAt = best.Add(s.jitterOffset(s.Jitter))
+	if runAt.Before(now) {
+		runAt = now
 	}
-	return result
+	return best, runAt
 }
 
-// Scheduler drives scheduled and manual crawl triggers under one advisory lock.
+// NextRun returns the next scheduled run time at or after now, including jitter.
+// The result is never before now.
+func (s *Schedule) NextRun(now time.Time) time.Time {
+	_, runAt := s.NextSlot(now)
+	return runAt
+}
+
+// Scheduler drives scheduled and manual crawl triggers under one concrete DB advisory lock.
 type Scheduler struct {
 	sched     *Schedule
-	lock      Locker
+	store     *store.Store
 	lockKey   int64
 	onTrigger func(ctx context.Context) error
+
+	// unexported test seams
+	tryLockFn    func(ctx context.Context, key int64) (unlock func(context.Context) error, acquired bool, err error)
+	nowFn        func() time.Time
+	tickInterval time.Duration
 }
 
-// New builds a Scheduler. onTrigger performs the actual crawl when the lock is held.
-func New(sched *Schedule, lock Locker, lockKey int64, onTrigger func(context.Context) error) *Scheduler {
+// New builds a Scheduler backed by concrete *store.Store advisory locking.
+// onTrigger performs the actual crawl when the lock is held.
+func New(sched *Schedule, st *store.Store, lockKey int64, onTrigger func(context.Context) error) *Scheduler {
 	if sched.Location == nil {
 		sched.Location = time.UTC
 	}
 	if lockKey == 0 {
-		lockKey = defaultLockKey
+		lockKey = DefaultLockKey
 	}
-	return &Scheduler{sched: sched, lock: lock, lockKey: lockKey, onTrigger: onTrigger}
+	return &Scheduler{
+		sched:        sched,
+		store:        st,
+		lockKey:      lockKey,
+		onTrigger:    onTrigger,
+		nowFn:        time.Now,
+		tickInterval: time.Minute,
+	}
+}
+
+func (s *Scheduler) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
+}
+
+func (s *Scheduler) tryLock(ctx context.Context) (func(context.Context) error, bool, error) {
+	if s.tryLockFn != nil {
+		return s.tryLockFn(ctx, s.lockKey)
+	}
+	if s.store == nil {
+		return nil, false, errors.New("scheduler: store is required")
+	}
+	lock, err := s.store.TryAdvisoryLock(ctx, s.lockKey)
+	if err != nil {
+		return nil, false, err
+	}
+	if lock == nil {
+		return nil, false, nil
+	}
+	return lock.Unlock, true, nil
 }
 
 // TriggerNow runs a manual crawl, sharing the same advisory lock as the scheduler.
 func (s *Scheduler) TriggerNow(ctx context.Context) error {
-	ok, err := s.lock.TryAdvisoryLock(ctx, s.lockKey)
+	unlock, ok, err := s.tryLock(ctx)
 	if err != nil {
 		return fmt.Errorf("try advisory lock: %w", err)
 	}
 	if !ok {
 		return ErrLocked
 	}
-	defer func() { _ = s.lock.AdvisoryUnlock(ctx, s.lockKey) }()
+	defer func() { _ = unlock(context.WithoutCancel(ctx)) }()
 	if s.onTrigger != nil {
 		if err := s.onTrigger(ctx); err != nil {
 			return fmt.Errorf("on trigger: %w", err)
@@ -174,33 +221,49 @@ func (s *Scheduler) TriggerNow(ctx context.Context) error {
 }
 
 // RunScheduler loops forever, firing onTrigger at each next run time under the
-// advisory lock. Returns when ctx is cancelled.
+// advisory lock. Advances past baseSlot + 1m after each slot fires so negative
+// jitter never causes double-firing. Returns when ctx is cancelled.
 func (s *Scheduler) RunScheduler(ctx context.Context) error {
-	next := s.sched.NextRun(time.Now())
-	ticker := time.NewTicker(time.Minute)
+	baseSlot, next := s.sched.NextSlot(s.now())
+	interval := s.tickInterval
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			if time.Now().Before(next) {
+			now := s.now()
+			if now.Before(next) {
 				continue
 			}
-			// Attempt the lock; if another process holds it, skip this tick.
-			ok, err := s.lock.TryAdvisoryLock(ctx, s.lockKey)
+			// Attempt the lock; if another process holds it, skip this slot.
+			unlock, ok, err := s.tryLock(ctx)
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return fmt.Errorf("try advisory lock: %w", err)
 			}
 			if ok {
 				func() {
-					defer func() { _ = s.lock.AdvisoryUnlock(ctx, s.lockKey) }()
+					defer func() { _ = unlock(context.WithoutCancel(ctx)) }()
 					if s.onTrigger != nil {
 						_ = s.onTrigger(ctx)
 					}
 				}()
 			}
-			next = s.sched.NextRun(time.Now())
+			// Advance past baseSlot + 1m (or current time if already later) so
+			// negative jitter cannot pick the same baseSlot twice.
+			after := baseSlot.Add(time.Minute)
+			if cur := s.now(); cur.After(after) {
+				after = cur
+			}
+			baseSlot, next = s.sched.NextSlot(after)
 		}
 	}
 }

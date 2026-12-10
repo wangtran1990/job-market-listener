@@ -14,9 +14,9 @@ export function FileDropzone({ onFile, accept = ".pdf,.docx" }: FileDropzoneProp
   const inputRef = useRef<HTMLInputElement>(null);
 
   const validate = useCallback((file: File): string | null => {
-    if (!file) return "Vui lòng chọn tệp.";
     const sizeOk = file.size <= MAX_SIZE_BYTES;
-    const nameOk = file.name.toLowerCase().endsWith(".pdf") || file.name.toLowerCase().endsWith(".docx");
+    const lowerName = file.name.toLowerCase();
+    const nameOk = lowerName.endsWith(".pdf") || lowerName.endsWith(".docx");
     if (!sizeOk || !nameOk) {
       return "Tệp phải là PDF hoặc DOCX và không vượt quá 5MB.";
     }
@@ -47,6 +47,7 @@ export function FileDropzone({ onFile, accept = ".pdf,.docx" }: FileDropzoneProp
       const err = validate(file);
       if (err) {
         setError(err);
+        e.target.value = "";
         return;
       }
       setError(null);
@@ -63,9 +64,18 @@ export function FileDropzone({ onFile, accept = ".pdf,.docx" }: FileDropzoneProp
   return (
     <div
       className={`file-dropzone ${drag ? "file-dropzone--drag" : ""} ${error ? "file-dropzone--error" : ""}`}
-      onDragEnter={(e) => { e.preventDefault(); setDrag(true); }}
-      onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
-      onDragLeave={(e) => { e.preventDefault(); setDrag(false); }}
+      onDragEnter={(e) => {
+        e.preventDefault();
+        setDrag(true);
+      }}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDrag(true);
+      }}
+      onDragLeave={(e) => {
+        e.preventDefault();
+        setDrag(false);
+      }}
       onDrop={handleDrop}
     >
       <input
@@ -82,7 +92,11 @@ export function FileDropzone({ onFile, accept = ".pdf,.docx" }: FileDropzoneProp
       <span className="dropzone__hint">
         PDF hoặc DOCX · tối đa {MAX_SIZE_MB}MB
       </span>
-      {error && <span className="dropzone__error">{error}</span>}
+      {error && (
+        <span className="dropzone__error" role="alert">
+          {error}
+        </span>
+      )}
     </div>
   );
 }

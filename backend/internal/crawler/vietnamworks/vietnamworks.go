@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -71,9 +70,8 @@ func New(f *crawler.Fetcher) *Adapter {
 func (a *Adapter) Name() string { return name }
 
 func (a *Adapter) Crawl(ctx context.Context, emit func(crawler.RawJob) (known bool, err error)) error {
-	page := 1
-	consecutiveKnown := 0
-	for page <= crawler.MaxListPages {
+	maxPages := a.fetcher.MaxListPages()
+	for page := 1; page <= maxPages; page++ {
 		u := fmt.Sprintf("%s/job-search?keyword=it&page=%d", a.baseURL, page)
 		body, _, err := a.fetcher.Fetch(ctx, u)
 		if err != nil {
@@ -91,9 +89,6 @@ func (a *Adapter) Crawl(ctx context.Context, emit func(crawler.RawJob) (known bo
 			}
 			if known {
 				pageKnown++
-				consecutiveKnown++
-			} else {
-				consecutiveKnown = 0
 			}
 		}
 		if len(jobs) > 0 && pageKnown == len(jobs) {
@@ -103,7 +98,6 @@ func (a *Adapter) Crawl(ctx context.Context, emit func(crawler.RawJob) (known bo
 		if !hasNext {
 			break
 		}
-		page++
 	}
 	return nil
 }
@@ -128,20 +122,6 @@ func parseDetail(body string) (*crawler.RawJob, error) {
 	}, nil
 }
 
-// jobRef reduces an absolute job URL to a host-relative reference so the URL
-// is rebuilt against the adapter's configured base host (preserving the SSRF
-// host check). VietnamWorks emits absolute same-host …-jd links.
-func jobRef(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Path == "" {
-		return raw
-	}
-	if u.RawQuery != "" {
-		return u.Path + "?" + u.RawQuery
-	}
-	return u.Path
-}
-
 func parseList(body, baseURL string) ([]crawler.RawJob, bool, error) {
 	m := nextDataRe.FindStringSubmatch(body)
 	if m == nil {
@@ -153,7 +133,7 @@ func parseList(body, baseURL string) ([]crawler.RawJob, bool, error) {
 	}
 	var out []crawler.RawJob
 	for _, j := range data.Props.PageProps.JobsData.BestJobs {
-		u, err := crawler.ResolveURL(baseURL, jobRef(j.URL))
+		u, err := crawler.ResolveURL(baseURL, j.URL)
 		if err != nil {
 			continue
 		}
@@ -163,6 +143,10 @@ func parseList(body, baseURL string) ([]crawler.RawJob, bool, error) {
 		}
 		title := strings.TrimSpace(j.Title)
 		company := strings.TrimSpace(j.Company)
+		jobBody := strings.TrimSpace(j.JobDescription)
+		if jobBody == "" {
+			jobBody = title + " at " + company
+		}
 		out = append(out, crawler.RawJob{
 			Source:      name,
 			SourceJobID: strconv.FormatInt(j.JobID, 10),
@@ -170,7 +154,7 @@ func parseList(body, baseURL string) ([]crawler.RawJob, bool, error) {
 			Title:       title,
 			CompanyRaw:  company,
 			City:        city,
-			Body:        title + " at " + company,
+			Body:        jobBody,
 		})
 	}
 	// VietnamWorks rotates the landing-page job set per page; keep paging until

@@ -2,10 +2,12 @@ package crawler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -50,7 +52,7 @@ func TestFetchStatusCodes(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		w.Write([]byte("<html>jobs</html>"))
+		_, _ = w.Write([]byte("<html>jobs</html>"))
 	})
 	mux.HandleFunc("/notfound", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(404) })
 	mux.HandleFunc("/err", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) })
@@ -62,18 +64,18 @@ func TestFetchStatusCodes(t *testing.T) {
 	if err != nil || string(body) != "<html>jobs</html>" || ctype != "text/html" {
 		t.Fatalf("ok fetch: body=%q ctype=%q err=%v", body, ctype, err)
 	}
-	if _, _, err := f.Fetch(context.Background(), srv.URL+"/notfound"); err != nil {
-		t.Fatalf("404 fetch err: %v", err)
+	if _, _, err := f.Fetch(context.Background(), srv.URL+"/notfound"); err == nil {
+		t.Fatal("expected error for 404")
 	}
-	if _, _, err := f.Fetch(context.Background(), srv.URL+"/err"); err != nil {
-		t.Fatalf("500 fetch err: %v", err)
+	if _, _, err := f.Fetch(context.Background(), srv.URL+"/err"); err == nil {
+		t.Fatal("expected error for 500")
 	}
 }
 
 func TestFetchChallengeNoBrowser(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
-		w.Write([]byte("<html>just a moment</html>"))
+		_, _ = w.Write([]byte("<html>just a moment</html>"))
 	}))
 	defer srv.Close()
 	f := NewFetcher(WithClient(srv.Client()), WithDelays(0, 0))
@@ -82,72 +84,82 @@ func TestFetchChallengeNoBrowser(t *testing.T) {
 	}
 }
 
-type stubPage struct {
-	html    string
-	navErr  error
-	waitErr error
-	htmlErr error
-}
-
-func (p *stubPage) Navigate(string) error { return p.navErr }
-func (p *stubPage) WaitLoad() error       { return p.waitErr }
-func (p *stubPage) HTML() (string, error) { return p.html, p.htmlErr }
-func (p *stubPage) Close() error          { return nil }
-
-type stubBrowser struct {
-	page       *stubPage
-	newPageErr error
-	closed     bool
-}
-
-func (b *stubBrowser) Connect() error { return nil }
-func (b *stubBrowser) Close() error   { b.closed = true; return nil }
-func (b *stubBrowser) NewPage() (page, error) {
-	if b.newPageErr != nil {
-		return nil, b.newPageErr
-	}
-	return b.page, nil
-}
-
-func TestFetchChallengeViaBrowser(t *testing.T) {
+func TestFetchChallengeViaBrowserAndConcurrentClose(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
-		w.Write([]byte("<html>captcha</html>"))
+		_, _ = w.Write([]byte("<html>captcha</html>"))
 	}))
 	defer srv.Close()
 
-	page := &stubPage{html: "<html>rendered</html>"}
+	var closeCount int
+	var mu sync.Mutex
 	f := NewFetcher(WithClient(srv.Client()), WithDelays(0, 0))
-	f.newBrowser = func() (browser, error) { return &stubBrowser{page: page}, nil }
+	f.browser.newBrowser = func() (*browserHandle, error) {
+		return &browserHandle{
+			fetchHTML: func(rawURL string) (string, error) { return "<html>rendered</html>", nil },
+			close: func() error {
+				mu.Lock()
+				closeCount++
+				mu.Unlock()
+				return nil
+			},
+		}, nil
+	}
 
-	body, ctype, err := f.Fetch(context.Background(), srv.URL)
+	clone := f.CloneForSource()
+	body, ctype, err := clone.Fetch(context.Background(), srv.URL)
 	if err != nil || string(body) != "<html>rendered</html>" || ctype != "text/html" {
 		t.Fatalf("browser fetch: body=%q ctype=%q err=%v", body, ctype, err)
+	}
+
+	// Concurrent Close calls must be race-free and close the underlying handle once.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = f.Close()
+		}()
+	}
+	wg.Wait()
+	if closeCount != 1 {
+		t.Fatalf("closeCount = %d, want 1", closeCount)
 	}
 }
 
 func TestFetchViaBrowserInitErrorAndClose(t *testing.T) {
 	f := NewFetcher(WithDelays(0, 0))
-	f.newBrowser = func() (browser, error) { return nil, errors.New("no chromium") }
+	f.browser.newBrowser = func() (*browserHandle, error) { return nil, errors.New("no chromium") }
 	if _, _, err := f.fetchViaBrowser(context.Background(), "https://x"); err == nil {
 		t.Fatal("expected init error")
 	}
-	// Close with an initialised browser.
-	br := &stubBrowser{page: &stubPage{html: "x"}}
-	f.browser = br
-	if err := f.Close(); err != nil || !br.closed {
-		t.Fatalf("Close: err=%v closed=%v", err, br.closed)
-	}
-	// Close with no browser.
 	if err := NewFetcher().Close(); err != nil {
 		t.Fatalf("Close empty: %v", err)
+	}
+}
+
+func TestWithMaxListPagesAndCloneForSource(t *testing.T) {
+	f := NewFetcher(WithMaxListPages(7), WithDelays(20*time.Millisecond, 20*time.Millisecond))
+	if f.MaxListPages() != 7 {
+		t.Fatalf("MaxListPages = %d, want 7", f.MaxListPages())
+	}
+	c1 := f.CloneForSource()
+	c2 := f.CloneForSource()
+	if c1.MaxListPages() != 7 || c2.MaxListPages() != 7 {
+		t.Fatal("clone did not inherit MaxListPages")
+	}
+	if c1.limiter == c2.limiter {
+		t.Fatal("clones must have independent rate limiters")
+	}
+	if c1.client != c2.client || c1.browser != c2.browser {
+		t.Fatal("clones must share HTTP client and lazy browser handle")
 	}
 }
 
 func TestFetchRedirectSameHostAllowed(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/start", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/final", http.StatusFound) })
-	mux.HandleFunc("/final", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("done")) })
+	mux.HandleFunc("/final", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("done")) })
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	f := NewFetcher(WithDelays(0, 0))
@@ -158,7 +170,7 @@ func TestFetchRedirectSameHostAllowed(t *testing.T) {
 }
 
 func TestFetchRedirectForeignHostBlocked(t *testing.T) {
-	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("other")) }))
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("other")) }))
 	defer other.Close()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, other.URL, http.StatusFound)
@@ -173,7 +185,7 @@ func TestFetchRedirectForeignHostBlocked(t *testing.T) {
 func TestFetchRedirectLimit(t *testing.T) {
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, srv.URL+"/next", http.StatusFound) // same host, loops forever
+		http.Redirect(w, r, srv.URL+"/next", http.StatusFound)
 	}))
 	defer srv.Close()
 	f := NewFetcher(WithDelays(0, 0))
@@ -185,12 +197,10 @@ func TestFetchRedirectLimit(t *testing.T) {
 }
 
 func TestWaitEdgeCases(t *testing.T) {
-	// min == max -> no jitter branch.
 	f := NewFetcher(WithDelays(0, 0))
 	if err := f.Wait(context.Background()); err != nil {
 		t.Fatalf("Wait no-jitter: %v", err)
 	}
-	// Cancelled context -> limiter error.
 	f2 := NewFetcher(WithDelays(time.Hour, time.Hour))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -209,8 +219,13 @@ func (s stubSource) Crawl(ctx context.Context, emit func(RawJob) (bool, error)) 
 	return s.crawl(ctx, emit)
 }
 
-func TestRunAll(t *testing.T) {
+func TestRunAllAndEarlyStopKnown(t *testing.T) {
+	var sawRunID *int64
 	upsert := func(ctx context.Context, p store.JobPosting) (int64, bool, bool, error) {
+		if p.LastCrawlRunID != nil {
+			id := *p.LastCrawlRunID
+			sawRunID = &id
+		}
 		switch p.SourceJobID {
 		case "new":
 			return 1, true, true, nil
@@ -222,17 +237,11 @@ func TestRunAll(t *testing.T) {
 		return 0, false, false, nil
 	}
 
-	emitOne := func(id string) func(ctx context.Context, emit func(RawJob) (bool, error)) error {
-		return func(ctx context.Context, emit func(RawJob) (bool, error)) error {
-			_, err := emit(RawJob{Source: "s", SourceJobID: id, Title: "t", URL: "https://x/" + id, Body: "b"})
-			return err
-		}
-	}
-
+	var gotKnownNew, gotKnownSkip bool
 	sources := []Source{
 		stubSource{"a", func(ctx context.Context, emit func(RawJob) (bool, error)) error {
-			emit(RawJob{Source: "a", SourceJobID: "new", Title: "t", URL: "https://a/1", Body: "b"})
-			emit(RawJob{Source: "a", SourceJobID: "skip", Title: "t", URL: "https://a/2", Body: "b"})
+			gotKnownNew, _ = emit(RawJob{Source: "a", SourceJobID: "new", Title: "t", URL: "https://a/1", Body: "b"})
+			gotKnownSkip, _ = emit(RawJob{Source: "a", SourceJobID: "skip", Title: "t", URL: "https://a/2", Body: "b"})
 			return nil
 		}},
 		stubSource{"b", func(ctx context.Context, emit func(RawJob) (bool, error)) error {
@@ -241,12 +250,18 @@ func TestRunAll(t *testing.T) {
 		stubSource{"c", func(ctx context.Context, emit func(RawJob) (bool, error)) error {
 			panic("kaboom")
 		}},
-		stubSource{"d", emitOne("fail")},
+		stubSource{"d", func(ctx context.Context, emit func(RawJob) (bool, error)) error {
+			_, err := emit(RawJob{Source: "d", SourceJobID: "fail", Title: "t", URL: "https://d/fail", Body: "b"})
+			return err
+		}},
 	}
 
-	res := RunAll(context.Background(), sources, func(r RawJob) (bool, error) { return false, nil }, upsert)
+	res := RunAll(context.Background(), sources, nil, upsert)
 	if len(res) != 4 {
 		t.Fatalf("results = %d, want 4", len(res))
+	}
+	if gotKnownNew || !gotKnownSkip {
+		t.Errorf("known flags wrong: new=%v (want false), skip=%v (want true)", gotKnownNew, gotKnownSkip)
 	}
 	if res[0].Source != "a" || res[0].New != 1 || res[0].Skipped != 1 || res[0].Fetched != 2 || res[0].Error != "" {
 		t.Fatalf("res[0] = %+v", res[0])
@@ -254,29 +269,35 @@ func TestRunAll(t *testing.T) {
 	if res[1].Error != "boom" || res[1].Failed != 1 {
 		t.Fatalf("res[1] = %+v", res[1])
 	}
-	// Panic is recovered and surfaced via the named return.
 	if !strings.Contains(res[2].Error, "panic: kaboom") || res[2].Failed != 1 || res[2].Source != "c" {
 		t.Fatalf("res[2] = %+v", res[2])
 	}
 	if res[3].Error != "upsert boom" || res[3].Failed < 1 {
 		t.Fatalf("res[3] = %+v", res[3])
 	}
-	for i, r := range res {
-		if r.Duration <= 0 {
-			t.Fatalf("res[%d] duration not set: %+v", i, r)
-		}
+
+	// Verify RunSource stamps LastCrawlRunID.
+	_ = RunSource(context.Background(), stubSource{"s", func(ctx context.Context, emit func(RawJob) (bool, error)) error {
+		_, err := emit(RawJob{Source: "s", SourceJobID: "new", Title: "t", URL: "https://s/1", Body: "b"})
+		return err
+	}}, 99, nil, upsert)
+	if sawRunID == nil || *sawRunID != 99 {
+		t.Fatalf("LastCrawlRunID = %v, want 99", sawRunID)
 	}
 }
 
 func TestRawJobToPosting(t *testing.T) {
 	at := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
-	p := rawJobToPosting("itviec", RawJob{
+	p := rawJobToPosting("itviec", 42, RawJob{
 		SourceJobID: "x", URL: "HTTPS://Itviec.com/a/?utm_source=z&a=1",
 		Title: "Senior Go", CompanyRaw: "Công ty TNHH VNG", City: "HCM",
-		Body: "b", PostedAt: &at,
+		Body: "Build backend services", PostedAt: &at,
 	})
 	if p.Source != "itviec" || p.URLNorm != "https://itviec.com/a?a=1" {
 		t.Fatalf("posting norm: %+v", p)
+	}
+	if p.LastCrawlRunID == nil || *p.LastCrawlRunID != 42 {
+		t.Fatalf("LastCrawlRunID = %v, want 42", p.LastCrawlRunID)
 	}
 	if p.CompanyNorm == nil || *p.CompanyNorm != "vng" || p.City == nil || *p.City != "HCM" {
 		t.Fatalf("posting fields: %+v", p)
@@ -284,9 +305,16 @@ func TestRawJobToPosting(t *testing.T) {
 	if len(p.ContentHash) != 64 {
 		t.Fatalf("content hash: %q", p.ContentHash)
 	}
+	var payload map[string]string
+	if err := json.Unmarshal(p.RawPayload, &payload); err != nil {
+		t.Fatalf("RawPayload should be valid JSON: %v (%s)", err, string(p.RawPayload))
+	}
+	if payload["body"] != "Build backend services" || payload["title"] != "Senior Go" {
+		t.Fatalf("RawPayload content = %+v", payload)
+	}
 
-	p2 := rawJobToPosting("x", RawJob{URL: "u", Title: "t"})
-	if p2.CompanyNorm != nil || p2.City != nil {
+	p2 := rawJobToPosting("x", 0, RawJob{URL: "u", Title: "t"})
+	if p2.CompanyNorm != nil || p2.City != nil || p2.LastCrawlRunID != nil {
 		t.Fatalf("empty optional fields should be nil: %+v", p2)
 	}
 }

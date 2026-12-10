@@ -45,6 +45,7 @@ func TestParseSalary(t *testing.T) {
 	}{
 		{"empty", "", 0, 0, "", false},
 		{"negotiable", "Thỏa thuận", 0, 0, "", false},
+		{"negotiable upper vi", "LƯƠNG THỎA THUẬN", 0, 0, "", false},
 		{"vnd range", "15 - 25 triệu", 15, 25, "VND", false},
 		{"usd symbols", "$1,500 - $2,000", 1500, 2000, "USD", false},
 		{"million vnd", "up to 30 million VND", 30, 30, "VND", false},
@@ -83,10 +84,12 @@ func TestToMonthlyVND(t *testing.T) {
 		wantErr          bool
 	}{
 		{"zero negotiable", 0, 0, "VND", "month", 25500, nil, nil, false},
-		{"vnd month", 15, 25, "VND", "month", 25500, ipr(382500), ipr(637500), false},
-		{"usd year", 1200, 2400, "USD", "year", 25000, ipr(2500000), ipr(5000000), false},
-		{"vietnamese year", 120, 240, "VND", "năm", 1000, ipr(10000), ipr(20000), false},
-		{"min only", 10, 0, "VND", "month", 25500, ipr(255000), nil, false},
+		{"vnd month NOT multiplied by usd rate", 15_000_000, 25_000_000, "VND", "month", 25500, ipr(15_000_000), ipr(25_000_000), false},
+		{"vnd year divided by 12", 240_000_000, 360_000_000, "VND", "year", 25500, ipr(20_000_000), ipr(30_000_000), false},
+		{"vietnamese year", 120_000_000, 240_000_000, "VND", "năm", 25500, ipr(10_000_000), ipr(20_000_000), false},
+		{"usd month multiplied by rate", 1500, 2000, "USD", "month", 25500, ipr(38_250_000), ipr(51_000_000), false},
+		{"usd year multiplied and divided by 12", 1200, 2400, "USD", "year", 25000, ipr(2_500_000), ipr(5_000_000), false},
+		{"min only vnd", 20_000_000, 0, "VND", "month", 25500, ipr(20_000_000), nil, false},
 		{"bad currency", 10, 20, "EUR", "month", 25500, nil, nil, true},
 		{"bad rate", 10, 20, "VND", "month", 0, nil, nil, true},
 	}
@@ -133,6 +136,24 @@ func TestValidateMetrics(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 		})
+	}
+
+	// Inverted exp_years should be swapped instead of violating chk_canonical_exp_range.
+	m := map[string]any{"exp_years_min": int16(5), "exp_years_max": int16(2)}
+	if err := ValidateMetrics(m); err != nil {
+		t.Fatalf("inverted exp_years err: %v", err)
+	}
+	if m["exp_years_min"] != 2 || m["exp_years_max"] != 5 {
+		t.Fatalf("exp_years not swapped: min=%v max=%v", m["exp_years_min"], m["exp_years_max"])
+	}
+
+	// Negative exp_years should be removed.
+	mNeg := map[string]any{"exp_years_min": int16(-1), "exp_years_max": int16(3)}
+	if err := ValidateMetrics(mNeg); err != nil {
+		t.Fatalf("negative exp_years err: %v", err)
+	}
+	if _, ok := mNeg["exp_years_min"]; ok {
+		t.Fatalf("negative exp_years_min should be removed, got %v", mNeg["exp_years_min"])
 	}
 }
 

@@ -9,8 +9,12 @@
 - [x] Phase 1: Làm rõ & chốt Business Requirements
 - [x] Phase 2: Thảo luận & chốt Kiến trúc / Kỹ thuật (Technical Design)
 - [x] Phase 3: Lập kế hoạch triển khai chi tiết (Implementation Plan)
-- [ ] Phase 4: Implement & Verify từng module
+- [x] Phase 4: Implement & Verify từng module
 - [x] Phase 5: Kiểm thử tích hợp, Review & Nghiệm thu
+- [x] Phase 6: Hardening, Test Coverage & E2E Crawl (P1–P4e & G1–G4 Sweep)
+- [x] Phase 7: Refactor Cấu trúc, Hiệu năng, Chống Race Condition & Tối ưu DB
+- [ ] Phase 8: Audit & Vá Lỗi An Ninh Bảo Mật Toàn Diện
+- [ ] Phase 9: Xây dựng Bubble Tea TUI, Kiểm định, Khởi chạy Service & Hướng dẫn
 
 ## Nhật ký hành động (Step-by-step Action Log)
 
@@ -43,3 +47,12 @@
 | 25 | Phase 6 (E2E P4d itviec) | Chặn Cloudflare chỉ tạm thời (curl lại 200/536KB); cập nhật itviec selector khớp markup live + parsePostedAt (relative→absolute) → 58 jobs thật, 10 posted trong 6h, 0 LLM, 14s, đã dọn | `@fixer` | `itviec.go`, test, fixture; verify: gofmt/vet sạch, itviec 4/4 pass, evidence psql | `[x]` Done |
 | 26 | Phase 6 (E2E P4e vnworks/topcv) | vietnamworks parse từ `__NEXT_DATA__` JSON → 72 jobs thật (0 LLM, 23s, đã dọn); topcv bị Cloudflare 403 (dừng, không sửa); gate G4 theo `verification-gates.md` (file gate mới) | `@fixer` | `vietnamworks.go`, test, 2 fixture; verify: gofmt/vet/build sạch, crawler tests pass | `[x]` Done |
 | 27 | Gate re-check sweep | Chạy lại toàn bộ G1–G4 sau P4e: gofmt/vet/build sạch, full tests pass (store 82.9% qua DB ephemeral), tổng cover 74.4%, 0 migration/0 dep mới, không secret, tree sạch, không container thừa | Orchestrator | coverage.gate sweep, static scan | `[x]` Done |
+| 28 | Phase 7 | Cập nhật đồng bộ tài liệu dự án (`business-requirements.md`, `technical-design.md`, `implementation-plan.md`, `AGENTS.md`, `tracking.md`) | `@fixer` | `document/*.md`, `AGENTS.md` | `[x]` Done |
+| 29 | Phase 7 | Refactor Backend (`internal/runner/`, dọn interface thừa), thêm migrations `00002` (`claimed_at`) & `00003` (`COALESCE(posted_at, first_seen_at)` CONCURRENTLY), tối ưu CTE `MatchCandidates`, async `POST /api/crawl/trigger` (`202`/`409`), `min_salary` & `work_mode` ratios | `@go-specialist` | `backend/internal/runner/`, `backend/migrations/0000{2,3}_*.sql`, `backend/internal/{store,pipeline,analytics,api}/`; verify: gofmt/vet/build/test -race 15/15 PASS, 1 interface `crawler.Source`, leaf `store`/`llm` | `[x]` Done |
+| 30 | Phase 7 | Refactor Frontend sang cấu trúc feature-based (`app/`, `api/`, `components/{layout,ui}/`, `features/{dashboard,jobs,cv-match,ops}/`) & đồng bộ API contract mới | `@ts-specialist` | `frontend/src/{app,api,components,features,utils}/`; verify: `tsc --noEmit` & `vite build` PASS | `[x]` Done |
+| 31 | Phase 8 | Hardening bảo mật toàn diện: HTTP security headers, CSRF (`Origin`/`Sec-Fetch-Site`), SSRF DNS-rebinding `DialContext`, CV parser hardening, Frontend `http:`/`https:` URL allowlist, Docker hardening (`BIND_ADDR`, non-root, `cap_drop`) | `@go-specialist`, `@ts-specialist`, `@fixer` | `backend/internal/{api,crawler,cv,config}/`, `frontend/src/`, `Dockerfile`, `docker-compose.yml`, `.env.example` | `[ ]` Pending |
+| 32 | Phase 8 | Security audit & verification sweep (`-race`, SSRF/CSRF/headers/CV/XSS tests, static secret scan, `docker compose config`) | `@reviewer`, `@db-reviewer` | Báo cáo audit bảo mật & kết quả test | `[ ]` Pending |
+| 33 | Phase 9 | Xây dựng Terminal UI bằng Go Bubble Tea (`backend/internal/tui/`) & subcommand `jml tui` đầy đủ 4 màn hình (Dashboard/Trends, Job Explorer + Detail, CV Matching, Ops Control Center) | `@go-specialist` | `backend/internal/tui/`, `backend/cmd/jml/main.go`, `backend/go.mod` | `[ ]` Pending |
+| 34 | Phase 9 | Viết & chạy kiểm thử TUI + hồi quy toàn bộ Backend (`go test -race ./...`) & Frontend (`tsc --noEmit`, `npm run build`) | `@go-specialist`, `@reviewer` | `backend/internal/tui/*_test.go`, kết quả verify toàn bộ | `[ ]` Pending |
+| 35 | Phase 9 | Build Docker image, khởi chạy service thực tế (`docker compose up -d --build`), verify health/API/Web Dashboard & kết nối `jml tui` thực tế | `@fixer` | Stack `db` + `app` healthy, bằng chứng kiểm thử E2E & TUI | `[ ]` Pending |
+| 36 | Phase 9 | Cập nhật `README.md` (hướng dẫn vận hành, `.env`, Web Dashboard, CLI & phím tắt `jml tui`) và nghiệm thu hoàn tất | `@fixer` | `README.md` hoàn chỉnh | `[ ]` Pending |

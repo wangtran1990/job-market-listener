@@ -41,8 +41,8 @@ func New(f *crawler.Fetcher) *Adapter {
 func (a *Adapter) Name() string { return name }
 
 func (a *Adapter) Crawl(ctx context.Context, emit func(crawler.RawJob) (known bool, err error)) error {
-	page := 1
-	for page <= crawler.MaxListPages {
+	maxPages := a.fetcher.MaxListPages()
+	for page := 1; page <= maxPages; page++ {
 		u := fmt.Sprintf("%s/viec-lam/tim-kiem?keyword=go&page=%d", a.baseURL, page)
 		body, _, err := a.fetcher.Fetch(ctx, u)
 		if err != nil {
@@ -68,7 +68,6 @@ func (a *Adapter) Crawl(ctx context.Context, emit func(crawler.RawJob) (known bo
 		if !hasNext {
 			break
 		}
-		page++
 	}
 	return nil
 }

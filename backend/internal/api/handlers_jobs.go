@@ -2,48 +2,66 @@
 package api
 
 import (
-	"job-market-listener/backend/internal/store"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
+
+	"job-market-listener/backend/internal/store"
 )
 
 // handleJobsList GET /api/jobs
 func (a *App) handleJobsList(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
 	f := store.JobFilter{
-		Query:    r.URL.Query().Get("q"),
-		City:     r.URL.Query().Get("city"),
-		Role:     r.URL.Query().Get("role"),
-		Level:    r.URL.Query().Get("level"),
-		WorkMode: r.URL.Query().Get("work_mode"),
-		Source:   r.URL.Query().Get("source"),
-		Skill:    r.URL.Query().Get("skill"),
-		Sort:     r.URL.Query().Get("sort"),
+		Query:    q.Get("q"),
+		City:     q.Get("city"),
+		Role:     q.Get("role"),
+		Level:    q.Get("level"),
+		WorkMode: q.Get("work_mode"),
+		Source:   q.Get("source"),
+		Skill:    q.Get("skill"),
+		Sort:     q.Get("sort"),
 		Page:     1,
 		PageSize: 20,
 	}
-	if v := r.URL.Query().Get("salary_min"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+	salParam := q.Get("min_salary")
+	if salParam == "" {
+		salParam = q.Get("salary_min")
+	}
+	if salParam != "" {
+		if n, err := strconv.ParseInt(salParam, 10, 64); err == nil {
 			f.SalaryMinVND = &n
 		}
 	}
-	if v := r.URL.Query().Get("posted_within"); v != "" {
+	if v := q.Get("posted_within"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			f.PostedWithinDays = n
 		}
 	}
-	if v := r.URL.Query().Get("page"); v != "" {
+	if v := q.Get("page"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			f.Page = n
 		}
 	}
-	if v := r.URL.Query().Get("page_size"); v != "" {
+	if v := q.Get("page_size"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 100 {
 			f.PageSize = n
 		}
 	}
 
-	items, total, err := a.Store.ListJobs(r.Context(), f)
+	var (
+		items []store.CanonicalJob
+		total int64
+		err   error
+	)
+	if a.ops != nil && a.ops.listJobs != nil {
+		items, total, err = a.ops.listJobs(r.Context(), f)
+	} else {
+		items, total, err = a.Store.ListJobs(r.Context(), f)
+	}
 	if err != nil {
 		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "list_failed"})
 		return
@@ -63,9 +81,18 @@ func (a *App) handleJobDetail(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid job id", Code: "invalid_id"})
 		return
 	}
-	c, links, err := a.Store.GetJobDetail(r.Context(), id)
+
+	var (
+		c     store.CanonicalJob
+		links []store.SourceLink
+	)
+	if a.ops != nil && a.ops.getJobDetail != nil {
+		c, links, err = a.ops.getJobDetail(r.Context(), id)
+	} else {
+		c, links, err = a.Store.GetJobDetail(r.Context(), id)
+	}
 	if err != nil {
-		if strings.Contains(err.Error(), "no rows") {
+		if errors.Is(err, pgx.ErrNoRows) || strings.Contains(err.Error(), "no rows") {
 			respondJSON(w, http.StatusNotFound, ErrorResponse{Error: "job not found", Code: "not_found"})
 			return
 		}
@@ -91,7 +118,15 @@ func (a *App) handleJobDetail(w http.ResponseWriter, r *http.Request) {
 
 // handleFacets GET /api/facets
 func (a *App) handleFacets(w http.ResponseWriter, r *http.Request) {
-	f, err := a.Store.GetFacets(r.Context())
+	var (
+		f   store.Facets
+		err error
+	)
+	if a.ops != nil && a.ops.getFacets != nil {
+		f, err = a.ops.getFacets(r.Context())
+	} else {
+		f, err = a.Store.GetFacets(r.Context())
+	}
 	if err != nil {
 		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "facets_failed"})
 		return
@@ -130,6 +165,8 @@ func cvCandidateToSummary(c store.CVMatchCandidate) JobSummaryDTO {
 		ID:           c.ID,
 		Title:        c.Title,
 		Company:      c.CompanyRaw,
+		Role:         c.Role,
+		Level:        c.Level,
 		Skills:       c.Skills,
 		SalaryMinVND: c.SalaryMinVND,
 		SalaryMaxVND: c.SalaryMaxVND,

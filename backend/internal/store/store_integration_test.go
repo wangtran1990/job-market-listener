@@ -130,12 +130,16 @@ func TestAdvisoryLock(t *testing.T) {
 		t.Fatalf("try lock second: %v", err)
 	}
 	if b != nil {
-		b.AdvisoryUnlock(ctx, 12345)
+		_ = b.Unlock(ctx)
 		t.Fatal("expected second lock not acquired")
 	}
 
-	if err := a.AdvisoryUnlock(ctx, 12345); err != nil {
+	if err := a.Unlock(ctx); err != nil {
 		t.Fatalf("unlock: %v", err)
+	}
+	// Idempotent second unlock should also succeed.
+	if err := a.Unlock(ctx); err != nil {
+		t.Fatalf("second unlock: %v", err)
 	}
 }
 

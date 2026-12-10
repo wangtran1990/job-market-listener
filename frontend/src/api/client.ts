@@ -56,6 +56,14 @@ export function setAdminToken(token: string): void {
   }
 }
 
+export function clearAdminToken(): void {
+  try {
+    sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors in restricted environments.
+  }
+}
+
 function isErrorResponse(value: unknown): value is ErrorResponse {
   return (
     typeof value === "object" &&
@@ -201,15 +209,74 @@ export function getCrawlRuns(
   );
 }
 
-export function triggerCrawl(
+export interface CrawlTriggerResult extends CrawlTriggerResponse {
+  httpStatus: number;
+}
+
+async function requestWithStatus<T>(
+  path: string,
+  options: RequestOptions = {},
+): Promise<{ status: number; data: T | null }> {
+  const { admin = false, headers: initHeaders, ...rest } = options;
+  const headers = new Headers(initHeaders);
+  headers.set("Accept", "application/json");
+
+  if (admin) {
+    const token = getAdminToken();
+    if (token) {
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+  }
+
+  const res = await fetch(path, { ...rest, headers });
+
+  if (!res.ok) {
+    let message = res.statusText || `HTTP ${res.status}`;
+    let code: string | undefined;
+    try {
+      const data: unknown = await res.json();
+      if (isErrorResponse(data)) {
+        message = data.error;
+        code = data.code;
+      }
+    } catch {
+      // Non-JSON error body; keep HTTP status text.
+    }
+    throw new APIError(res.status, message, code);
+  }
+
+  if (res.status === 204) {
+    return { status: res.status, data: null };
+  }
+
+  try {
+    const data = (await res.json()) as T;
+    return { status: res.status, data };
+  } catch {
+    return { status: res.status, data: null };
+  }
+}
+
+export async function triggerCrawl(
   body: CrawlTriggerRequest = {},
-): Promise<CrawlTriggerResponse> {
-  return request<CrawlTriggerResponse>("/api/crawl/trigger", {
-    method: "POST",
-    admin: true,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  signal?: AbortSignal,
+): Promise<CrawlTriggerResult> {
+  const { status, data } = await requestWithStatus<CrawlTriggerResponse>(
+    "/api/crawl/trigger",
+    {
+      method: "POST",
+      admin: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    },
+  );
+  return {
+    started: data?.started ?? true,
+    sources: data?.sources ?? body.sources ?? [],
+    message: data?.message ?? (status === 202 ? "Crawl đã được kích hoạt chạy nền." : "Crawl đã được kích hoạt."),
+    httpStatus: status,
+  };
 }
 
 export function getPipelineStatus(

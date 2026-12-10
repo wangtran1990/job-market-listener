@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type APIError,
+  type CrawlTriggerResult,
   getCrawlRuns,
   getFacets,
   getHealth,
@@ -19,7 +20,6 @@ import {
 import type {
   CrawlRunDTO,
   CrawlTriggerRequest,
-  CrawlTriggerResponse,
   CVMatchFilterDTO,
   CVMatchResponse,
   FacetsResponse,
@@ -110,24 +110,30 @@ export function useFacets() {
 export interface CVMatchVariables {
   file: File;
   filters: CVMatchFilterDTO;
+  signal?: AbortSignal;
 }
 
 export function useCVMatch() {
   return useMutation<CVMatchResponse, APIError, CVMatchVariables>({
-    mutationFn: ({ file, filters }) => matchCV(file, filters),
+    mutationFn: ({ file, filters, signal }) => matchCV(file, filters, signal),
   });
 }
 
-export function useCrawlRuns(limit = 20) {
+export interface AdminQueryOptions {
+  enabled?: boolean;
+}
+
+export function useCrawlRuns(limit = 20, options?: AdminQueryOptions) {
   return useQuery<CrawlRunDTO[], APIError>({
     queryKey: queryKeys.crawlRuns(limit),
     queryFn: ({ signal }) => getCrawlRuns(limit, signal),
+    enabled: options?.enabled ?? true,
   });
 }
 
 export function useTriggerCrawl() {
   const qc = useQueryClient();
-  return useMutation<CrawlTriggerResponse, APIError, CrawlTriggerRequest | undefined>({
+  return useMutation<CrawlTriggerResult, APIError, CrawlTriggerRequest | undefined>({
     mutationFn: (body) => triggerCrawl(body),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["crawl", "runs"] });
@@ -136,10 +142,11 @@ export function useTriggerCrawl() {
   });
 }
 
-export function usePipelineStatus() {
+export function usePipelineStatus(options?: AdminQueryOptions) {
   return useQuery<PipelineStatusResponse, APIError>({
     queryKey: queryKeys.pipelineStatus,
     queryFn: ({ signal }) => getPipelineStatus(signal),
+    enabled: options?.enabled ?? true,
   });
 }
 
@@ -153,10 +160,11 @@ export function useRetryDead() {
   });
 }
 
-export function useSources() {
+export function useSources(options?: AdminQueryOptions) {
   return useQuery<SourceConfigDTO[], APIError>({
     queryKey: queryKeys.sources,
     queryFn: ({ signal }) => getSources(signal),
+    enabled: options?.enabled ?? true,
   });
 }
 

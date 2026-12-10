@@ -67,12 +67,15 @@ func TestAdapterCrawlStopsOnKnownPage(t *testing.T) {
 	list := readFixture(t, "list.html")
 	empty := readFixture(t, "empty.html")
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.RequestURI(), "page=2") {
-			w.Write([]byte(empty))
+			_, _ = w.Write([]byte(empty))
 			return
 		}
-		w.Write([]byte(list))
+		// Rewrite fixture URLs to match the test server's host (SSRF host check).
+		rewritten := strings.ReplaceAll(list, "https://www.vietnamworks.com", srv.URL)
+		_, _ = w.Write([]byte(rewritten))
 	}))
 	defer srv.Close()
 
@@ -134,5 +137,16 @@ func TestAdapterMalformedNoPanic(t *testing.T) {
 	}
 	if hasNext {
 		t.Errorf("expected hasNext=false, got true")
+	}
+}
+
+func TestAdapterRejectsForeignHostURL(t *testing.T) {
+	html := `<script id="__NEXT_DATA__">{"props":{"pageProps":{"jobsData":{"bestJobs":[{"title":"Evil","company":"X","jobId":1,"url":"https://evil.example.com/steal"}]}}}}</script>`
+	jobs, _, err := parseList(html, "https://www.vietnamworks.com")
+	if err != nil {
+		t.Fatalf("parseList: %v", err)
+	}
+	if len(jobs) != 0 {
+		t.Fatalf("expected foreign-host job to be rejected, got %+v", jobs)
 	}
 }

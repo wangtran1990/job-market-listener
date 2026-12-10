@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from "react";
-import { useJobDetail } from "../api/queries";
+import { useEffect, useRef } from "react";
+import { useJobDetail } from "../../api/queries";
+import { formatSalaryVND, formatWorkMode } from "../../utils/format";
+import { getSafeExternalUrl } from "../../utils/url";
 
 interface JobDetailDrawerProps {
   isOpen: boolean;
@@ -7,78 +9,75 @@ interface JobDetailDrawerProps {
   onClose: () => void;
 }
 
+function formatExperience(min: number | null, max: number | null): string {
+  if (min != null && max != null) return `${min}–${max} năm`;
+  if (min != null) return `Từ ${min} năm`;
+  if (max != null) return `Tối đa ${max} năm`;
+  return "—";
+}
+
 export function JobDetailDrawer({
   isOpen,
   jobId,
   onClose,
 }: JobDetailDrawerProps) {
-  const { data: job, isLoading, error } = useJobDetail(jobId);
+  const { data: job, isLoading, error } = useJobDetail(isOpen ? jobId : null);
   const drawerRef = useRef<HTMLDivElement>(null);
-  const previousActiveRef = useRef<Element | null>(null);
-  const [returnFocus, setReturnFocus] = useState(false);
+  const previousActiveRef = useRef<HTMLElement | null>(null);
 
+  // Manage body scroll lock and focus return using refs (no extra state re-render).
   useEffect(() => {
-    if (!isOpen) return;
-    previousActiveRef.current = document.activeElement;
+    if (!isOpen) {
+      if (previousActiveRef.current?.isConnected) {
+        previousActiveRef.current.focus();
+      }
+      previousActiveRef.current = null;
+      return;
+    }
+
+    previousActiveRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     document.body.style.overflow = "hidden";
-    const firstFocusable = drawerRef.current?.querySelector(
+
+    const firstFocusable = drawerRef.current?.querySelector<HTMLElement>(
       'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
-    ) as HTMLElement | null;
-    firstFocusable?.focus?.();
+    );
+    firstFocusable?.focus();
 
     return () => {
       document.body.style.overflow = "";
-      setReturnFocus(true);
     };
   }, [isOpen]);
 
+  // Close drawer on Escape key from anywhere in the window while open.
   useEffect(() => {
-    if (!returnFocus) return;
-    if (previousActiveRef.current) {
-      (previousActiveRef.current as HTMLElement).focus?.();
-    }
-    previousActiveRef.current = null;
-    setReturnFocus(false);
-  }, [returnFocus]);
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
-  const workModeLabel = (wm: string | null) => {
-    switch (wm) {
-      case "remote":
-        return "Remote";
-      case "hybrid":
-        return "Hybrid";
-      case "onsite":
-        return "On-site";
-      default:
-        return "—";
-    }
-  };
+  const safeLinks = (job?.source_links ?? []).flatMap((sl, index) => {
+    const href = getSafeExternalUrl(sl.url);
+    return href ? [{ key: `${sl.source}-${index}`, source: sl.source, href }] : [];
+  });
 
   return (
     <>
-      <span
-        tabIndex={0}
-        className="sr-only"
-        dangerouslySetInnerHTML={{ __html: "" }}
-      />
       <div
         className="drawer-overlay"
         onClick={onClose}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") onClose();
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            onClose();
-          }
-        }}
+        aria-hidden="true"
       />
       <div
         ref={drawerRef}
-        className="drawer"
+        className="drawer drawer--open"
         role="dialog"
         aria-modal="true"
         aria-labelledby="drawer-title"
@@ -88,6 +87,7 @@ export function JobDetailDrawer({
             {job?.title ?? "Chi tiết công việc"}
           </h2>
           <button
+            type="button"
             className="drawer__close"
             onClick={onClose}
             aria-label="Đóng chi tiết"
@@ -100,7 +100,9 @@ export function JobDetailDrawer({
           {isLoading ? (
             <div className="drawer__loading">Đang tải chi tiết…</div>
           ) : error ? (
-            <div className="drawer__error">Không tải được chi tiết công việc.</div>
+            <div className="drawer__error" role="alert">
+              Không tải được chi tiết công việc: {error.message}
+            </div>
           ) : job ? (
             <>
               <div className="drawer__meta">
@@ -115,19 +117,17 @@ export function JobDetailDrawer({
                 <div className="meta-item">
                   <span className="meta__label">Hình thức</span>
                   <span className="meta__value badge meta__badge">
-                    {job.work_mode ? workModeLabel(job.work_mode) : "—"}
+                    {formatWorkMode(job.work_mode)}
                   </span>
                 </div>
                 <div className="meta-item">
                   <span className="meta__label">Lương</span>
                   <span className="meta__value">
-                    {job.salary_min_vnd || job.salary_max_vnd
-                      ? `${job.salary_min_vnd?.toLocaleString("vi-VN") ?? ""}${
-                          job.salary_max_vnd
-                            ? ` – ${job.salary_max_vnd.toLocaleString("vi-VN")}`
-                            : ""
-                        } VND${job.salary_negotiable ? " · thương lương" : ""}`
-                      : "Thương lương"}
+                    {formatSalaryVND(
+                      job.salary_min_vnd,
+                      job.salary_max_vnd,
+                      job.salary_negotiable,
+                    )}
                   </span>
                 </div>
                 <div className="meta-item">
@@ -137,9 +137,7 @@ export function JobDetailDrawer({
                 <div className="meta-item">
                   <span className="meta__label">Kinh nghiệm</span>
                   <span className="meta__value">
-                    {job.exp_years_min != null && job.exp_years_max != null
-                      ? `${job.exp_years_min}–${job.exp_years_max} năm`
-                      : "—"}
+                    {formatExperience(job.exp_years_min, job.exp_years_max)}
                   </span>
                 </div>
               </div>
@@ -149,7 +147,9 @@ export function JobDetailDrawer({
                   <h3 className="drawer__section-title">Kỹ năng</h3>
                   <div className="skill-tags">
                     {job.skills.map((s) => (
-                      <span key={s} className="skill-tag">{s}</span>
+                      <span key={s} className="skill-tag">
+                        {s}
+                      </span>
                     ))}
                   </div>
                 </div>
@@ -162,14 +162,14 @@ export function JobDetailDrawer({
                 </div>
               )}
 
-              {job.source_links.length > 0 && (
+              {safeLinks.length > 0 && (
                 <div className="drawer__section">
                   <h3 className="drawer__section-title">Nguồn gốc</h3>
                   <ul className="source-list">
-                    {job.source_links.map((sl, i) => (
-                      <li key={i} className="source-item">
+                    {safeLinks.map((sl) => (
+                      <li key={sl.key} className="source-item">
                         <a
-                          href={sl.url}
+                          href={sl.href}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="source-link"
@@ -192,11 +192,6 @@ export function JobDetailDrawer({
           ) : null}
         </div>
       </div>
-      <span
-        tabIndex={0}
-        className="sr-only"
-        dangerouslySetInnerHTML={{ __html: "" }}
-      />
     </>
   );
 }

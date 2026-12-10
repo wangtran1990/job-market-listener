@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -22,6 +23,9 @@ func (s *Store) FindDedupCandidates(
 	postedAt *time.Time,
 	excludeSource string,
 ) ([]DedupCandidate, error) {
+	if strings.TrimSpace(companyNorm) == "" {
+		return nil, nil
+	}
 	var vecParam any
 	if len(embedding) > 0 {
 		vecParam = pgvector.NewVector(embedding)
@@ -35,7 +39,7 @@ SELECT id, title, company_raw, skills, summary,
 FROM canonical_jobs
 WHERE company_norm = $3
   AND ($4::TEXT IS NULL OR city IS NULL OR city = $4)
-  AND ($6::TEXT = '' OR NOT ($6 = ANY(sources)))
+  AND ($6::TEXT = '' OR NOT (sources @> ARRAY[$6::TEXT]))
   AND (posted_at IS NULL OR $5::TIMESTAMPTZ IS NULL
        OR posted_at BETWEEN $5::TIMESTAMPTZ - INTERVAL '21 days'
                         AND $5::TIMESTAMPTZ + INTERVAL '21 days')
@@ -73,6 +77,23 @@ LIMIT 5
 }
 
 func (s *Store) CreateCanonical(ctx context.Context, c CanonicalJob, embedding []float32) (int64, error) {
+	skills := c.Skills
+	if skills == nil {
+		skills = []string{}
+	}
+	langReq := c.LanguageReq
+	if langReq == nil {
+		langReq = []string{}
+	}
+	sources := c.Sources
+	if sources == nil {
+		sources = []string{}
+	}
+	var vecParam any
+	if len(embedding) > 0 {
+		vecParam = pgvector.NewVector(embedding)
+	}
+
 	const q = `
 INSERT INTO canonical_jobs (
     title, company_raw, company_norm, role, level, skills,
@@ -91,11 +112,11 @@ RETURNING id
 `
 	var id int64
 	err := s.pool.QueryRow(ctx, q,
-		c.Title, c.CompanyRaw, c.CompanyNorm, c.Role, c.Level, c.Skills,
+		c.Title, c.CompanyRaw, c.CompanyNorm, c.Role, c.Level, skills,
 		c.SalaryMin, c.SalaryMax, c.SalaryCurrency, c.SalaryNegotiable,
 		c.SalaryMinVND, c.SalaryMaxVND, c.City, c.District, c.WorkMode,
-		c.ExpYearsMin, c.ExpYearsMax, c.LanguageReq, c.Domain, c.Summary,
-		c.Sources, c.PostedAt, pgvector.NewVector(embedding), c.EmbeddingModel, c.ExtractionVersion,
+		c.ExpYearsMin, c.ExpYearsMax, langReq, c.Domain, c.Summary,
+		sources, c.PostedAt, vecParam, c.EmbeddingModel, c.ExtractionVersion,
 	).Scan(&id)
 	if err != nil {
 		return 0, fmt.Errorf("create canonical: %w", err)
@@ -105,11 +126,14 @@ RETURNING id
 
 // MergeIntoCanonical adds source/skills to an existing canonical job and refreshes last_seen_at.
 func (s *Store) MergeIntoCanonical(ctx context.Context, canonicalID int64, source string, skills []string, lastSeen time.Time) error {
+	if skills == nil {
+		skills = []string{}
+	}
 	const q = `
 UPDATE canonical_jobs
-SET sources = ARRAY(SELECT DISTINCT x FROM unnest(sources || ARRAY[$2::TEXT]) AS x),
-    skills = ARRAY(SELECT DISTINCT x FROM unnest(skills || $3::TEXT[]) AS x),
-    last_seen_at = $4,
+SET sources = ARRAY(SELECT DISTINCT x FROM unnest(COALESCE(sources, '{}') || ARRAY[$2::TEXT]) AS x WHERE x IS NOT NULL),
+    skills = ARRAY(SELECT DISTINCT x FROM unnest(COALESCE(skills, '{}') || COALESCE($3::TEXT[], '{}')) AS x WHERE x IS NOT NULL),
+    last_seen_at = GREATEST(last_seen_at, $4),
     updated_at = now()
 WHERE id = $1
 `
@@ -119,7 +143,13 @@ WHERE id = $1
 	return nil
 }
 
-// ListJobs returns canonical jobs matching the filter, never raw JD/payload.
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func escapeLikePattern(q string) string {
+	return "%" + likeEscaper.Replace(q) + "%"
+}
+
+// ListJobs returns canonical jobs matching the filter, never raw JD/payload or embedding.
 func (s *Store) ListJobs(ctx context.Context, f JobFilter) ([]CanonicalJob, int64, error) {
 	page := f.Page
 	if page < 1 {
@@ -134,41 +164,43 @@ func (s *Store) ListJobs(ctx context.Context, f JobFilter) ([]CanonicalJob, int6
 	args := []any{}
 	conds := []string{}
 
-	addCond := func(cond string, arg any) {
+	addEq := func(col string, arg any) {
 		args = append(args, arg)
-		conds = append(conds, cond+" = $"+fmt.Sprint(len(args)))
+		conds = append(conds, col+" = $"+fmt.Sprint(len(args)))
 	}
 
-	if f.Query != "" {
-		args = append(args, f.Query)
-		conds = append(conds, "title ILIKE $"+fmt.Sprint(len(args)))
+	if q := strings.TrimSpace(f.Query); q != "" {
+		args = append(args, escapeLikePattern(q))
+		p := "$" + fmt.Sprint(len(args))
+		conds = append(conds, `(title ILIKE `+p+` ESCAPE '\' OR company_raw ILIKE `+p+` ESCAPE '\')`)
 	}
 	if f.Role != "" {
-		addCond("role", f.Role)
+		addEq("role", f.Role)
 	}
 	if f.Level != "" {
-		addCond("level", f.Level)
+		addEq("level", f.Level)
 	}
 	if f.City != "" {
-		addCond("city", f.City)
+		addEq("city", f.City)
 	}
 	if f.WorkMode != "" {
-		addCond("work_mode", f.WorkMode)
+		addEq("work_mode", f.WorkMode)
 	}
 	if f.Source != "" {
 		args = append(args, f.Source)
-		conds = append(conds, "$"+fmt.Sprint(len(args))+" = ANY(sources)")
+		conds = append(conds, "sources @> ARRAY[$"+fmt.Sprint(len(args))+"::TEXT]")
 	}
 	if f.Skill != "" {
 		args = append(args, f.Skill)
-		conds = append(conds, "$"+fmt.Sprint(len(args))+" = ANY(skills)")
+		conds = append(conds, "skills @> ARRAY[$"+fmt.Sprint(len(args))+"::TEXT]")
 	}
 	if f.SalaryMinVND != nil {
-		addCond("salary_min_vnd", *f.SalaryMinVND)
+		args = append(args, *f.SalaryMinVND)
+		conds = append(conds, "COALESCE(salary_max_vnd, salary_min_vnd) >= $"+fmt.Sprint(len(args)))
 	}
 	if f.PostedWithinDays > 0 {
 		args = append(args, f.PostedWithinDays)
-		conds = append(conds, "posted_at >= now() - make_interval(days => $"+fmt.Sprint(len(args))+")")
+		conds = append(conds, "COALESCE(posted_at, first_seen_at) >= now() - make_interval(days => $"+fmt.Sprint(len(args))+")")
 	}
 
 	where := ""
@@ -179,7 +211,7 @@ func (s *Store) ListJobs(ctx context.Context, f JobFilter) ([]CanonicalJob, int6
 	order := "ORDER BY last_seen_at DESC"
 	switch f.Sort {
 	case "posted_at_desc":
-		order = "ORDER BY posted_at DESC NULLS LAST"
+		order = "ORDER BY COALESCE(posted_at, first_seen_at) DESC"
 	case "salary_desc":
 		order = "ORDER BY COALESCE(salary_max_vnd, salary_min_vnd) DESC NULLS LAST"
 	}
@@ -195,7 +227,7 @@ SELECT id, title, company_raw, company_norm, role, level, skills,
        salary_min, salary_max, salary_currency, salary_negotiable,
        salary_min_vnd, salary_max_vnd, city, district, work_mode,
        exp_years_min, exp_years_max, language_req, domain, summary,
-       sources, posted_at, first_seen_at, last_seen_at, embedding,
+       sources, posted_at, first_seen_at, last_seen_at,
        embedding_model, extraction_version, created_at, updated_at
 FROM canonical_jobs ` + where + ` ` + order + `
 LIMIT $` + fmt.Sprint(len(args)+1) + ` OFFSET $` + fmt.Sprint(len(args)+2)
@@ -219,35 +251,25 @@ LIMIT $` + fmt.Sprint(len(args)+1) + ` OFFSET $` + fmt.Sprint(len(args)+2)
 }
 
 func scanCanonicalJob(rows pgx.Rows, c *CanonicalJob) error {
-	var emb *pgvector.Vector
-	if err := rows.Scan(
+	return rows.Scan(
 		&c.ID, &c.Title, &c.CompanyRaw, &c.CompanyNorm, &c.Role, &c.Level, &c.Skills,
 		&c.SalaryMin, &c.SalaryMax, &c.SalaryCurrency, &c.SalaryNegotiable,
 		&c.SalaryMinVND, &c.SalaryMaxVND, &c.City, &c.District, &c.WorkMode,
 		&c.ExpYearsMin, &c.ExpYearsMax, &c.LanguageReq, &c.Domain, &c.Summary,
-		&c.Sources, &c.PostedAt, &c.FirstSeenAt, &c.LastSeenAt, &emb,
+		&c.Sources, &c.PostedAt, &c.FirstSeenAt, &c.LastSeenAt,
 		&c.EmbeddingModel, &c.ExtractionVersion, &c.CreatedAt, &c.UpdatedAt,
-	); err != nil {
-		return err
-	}
-	// pgvector's pgx codec only decodes into *pgvector.Vector (and the codec
-	// rejects NULL); a **pgvector.Vector target is NULL-aware, so convert after.
-	if emb != nil {
-		c.Embedding = emb.Slice()
-	}
-	return nil
+	)
 }
 
-// GetJobDetail returns normalized metrics and source links, never raw JD/payload.
+// GetJobDetail returns normalized metrics and source links, never raw JD/payload or embedding.
 func (s *Store) GetJobDetail(ctx context.Context, id int64) (CanonicalJob, []SourceLink, error) {
 	var c CanonicalJob
-	var emb *pgvector.Vector
 	err := s.pool.QueryRow(ctx, `
 SELECT id, title, company_raw, company_norm, role, level, skills,
        salary_min, salary_max, salary_currency, salary_negotiable,
        salary_min_vnd, salary_max_vnd, city, district, work_mode,
        exp_years_min, exp_years_max, language_req, domain, summary,
-       sources, posted_at, first_seen_at, last_seen_at, embedding,
+       sources, posted_at, first_seen_at, last_seen_at,
        embedding_model, extraction_version, created_at, updated_at
 FROM canonical_jobs WHERE id = $1
 `, id).Scan(
@@ -255,14 +277,11 @@ FROM canonical_jobs WHERE id = $1
 		&c.SalaryMin, &c.SalaryMax, &c.SalaryCurrency, &c.SalaryNegotiable,
 		&c.SalaryMinVND, &c.SalaryMaxVND, &c.City, &c.District, &c.WorkMode,
 		&c.ExpYearsMin, &c.ExpYearsMax, &c.LanguageReq, &c.Domain, &c.Summary,
-		&c.Sources, &c.PostedAt, &c.FirstSeenAt, &c.LastSeenAt, &emb,
+		&c.Sources, &c.PostedAt, &c.FirstSeenAt, &c.LastSeenAt,
 		&c.EmbeddingModel, &c.ExtractionVersion, &c.CreatedAt, &c.UpdatedAt,
 	)
 	if err != nil {
 		return CanonicalJob{}, nil, fmt.Errorf("get job detail: %w", err)
-	}
-	if emb != nil {
-		c.Embedding = emb.Slice()
 	}
 	rows, err := s.pool.Query(ctx, `
 SELECT source, url FROM job_postings WHERE canonical_job_id = $1 ORDER BY id
@@ -294,7 +313,7 @@ func (s *Store) GetFacets(ctx context.Context) (Facets, error) {
 		{&f.Levels, "SELECT DISTINCT level FROM canonical_jobs WHERE level IS NOT NULL ORDER BY level"},
 		{&f.Sources, "SELECT DISTINCT source FROM source_configs ORDER BY source"},
 		{&f.WorkModes, "SELECT DISTINCT work_mode FROM canonical_jobs WHERE work_mode IS NOT NULL ORDER BY work_mode"},
-		{&f.Skills, "SELECT DISTINCT x FROM canonical_jobs, unnest(skills) AS x ORDER BY x"},
+		{&f.Skills, "SELECT x FROM canonical_jobs, unnest(skills) AS x GROUP BY x ORDER BY COUNT(*) DESC, x ASC LIMIT 200"},
 	}
 	for _, q := range qs {
 		rows, err := s.pool.Query(ctx, q.q)
@@ -309,6 +328,10 @@ func (s *Store) GetFacets(ctx context.Context) (Facets, error) {
 			}
 			*q.dest = append(*q.dest, v)
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return Facets{}, fmt.Errorf("facets rows: %w", err)
+		}
 		rows.Close()
 	}
 	return f, nil
@@ -316,6 +339,9 @@ func (s *Store) GetFacets(ctx context.Context) (Facets, error) {
 
 // MatchCandidates implements §3.2 pattern 4 (hybrid filter + iterative HNSW scan).
 func (s *Store) MatchCandidates(ctx context.Context, embedding []float32, f CVMatchFilter, limit int) ([]CVMatchCandidate, error) {
+	if len(embedding) == 0 {
+		return nil, errors.New("match candidates: empty embedding")
+	}
 	if limit < 1 {
 		limit = 10
 	}
@@ -323,89 +349,103 @@ func (s *Store) MatchCandidates(ctx context.Context, embedding []float32, f CVMa
 		limit = 50
 	}
 
-	var out []CVMatchCandidate
-	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SET LOCAL hnsw.iterative_scan = relaxed_order"); err != nil {
-			return fmt.Errorf("set iterative_scan: %w", err)
-		}
-		if _, err := tx.Exec(ctx, "SET LOCAL hnsw.ef_search = 100"); err != nil {
-			return fmt.Errorf("set ef_search: %w", err)
-		}
-
-		args := []any{pgvector.NewVector(embedding)}
-		conds := []string{"c.embedding IS NOT NULL"}
-
-		if f.PostedWithin > 0 {
-			args = append(args, f.PostedWithin)
-			conds = append(conds, "COALESCE(c.posted_at, c.first_seen_at) >= now() - make_interval(days => $"+fmt.Sprint(len(args))+")")
-		}
-		if f.City != nil {
-			args = append(args, *f.City)
-			conds = append(conds, "c.city = $"+fmt.Sprint(len(args)))
-		}
-		if f.WorkMode != nil {
-			args = append(args, *f.WorkMode)
-			conds = append(conds, "c.work_mode = $"+fmt.Sprint(len(args)))
-		}
-		if f.Level != nil {
-			args = append(args, *f.Level)
-			conds = append(conds, "c.level = $"+fmt.Sprint(len(args)))
-		}
-		if f.Role != nil {
-			args = append(args, *f.Role)
-			conds = append(conds, "c.role = $"+fmt.Sprint(len(args)))
-		}
-		if f.Source != nil {
-			args = append(args, *f.Source)
-			conds = append(conds, "$"+fmt.Sprint(len(args))+" = ANY(c.sources)")
-		}
-		if f.MinSalary != nil {
-			args = append(args, *f.MinSalary)
-			conds = append(conds, "COALESCE(c.salary_max_vnd, c.salary_min_vnd) >= $"+fmt.Sprint(len(args)))
-		}
-
-		where := strings.Join(conds, " AND ")
-		q := `
-SELECT c.id, c.title, c.company_raw, c.city, c.work_mode, c.level, c.role,
-       c.skills, c.salary_min_vnd, c.salary_max_vnd, c.posted_at,
-       1 - (c.embedding <=> $1) AS vector_sim,
-       COALESCE(
-           jsonb_agg(jsonb_build_object('source', jp.source, 'url', jp.url))
-           FILTER (WHERE jp.id IS NOT NULL), '[]'::jsonb
-       ) AS source_links
-FROM canonical_jobs c
-LEFT JOIN job_postings jp ON jp.canonical_job_id = c.id
-WHERE ` + where + `
-GROUP BY c.id
-ORDER BY c.embedding <=> $1
-LIMIT $` + fmt.Sprint(len(args)+1)
-		args = append(args, limit)
-
-		rows, err := tx.Query(ctx, q, args...)
-		if err != nil {
-			return fmt.Errorf("match candidates: %w", err)
-		}
-		defer rows.Close()
-
-		for rows.Next() {
-			var c CVMatchCandidate
-			var linksJSON []byte
-			if err := rows.Scan(
-				&c.ID, &c.Title, &c.CompanyRaw, &c.City, &c.WorkMode, &c.Level, &c.Role,
-				&c.Skills, &c.SalaryMinVND, &c.SalaryMaxVND, &c.PostedAt,
-				&c.VectorSim, &linksJSON,
-			); err != nil {
-				return fmt.Errorf("scan candidate: %w", err)
-			}
-			if err := json.Unmarshal(linksJSON, &c.SourceLinks); err != nil {
-				return fmt.Errorf("unmarshal source links: %w", err)
-			}
-			out = append(out, c)
-		}
-		return rows.Err()
-	})
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("begin read-only tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, "SET LOCAL hnsw.iterative_scan = relaxed_order"); err != nil {
+		return nil, fmt.Errorf("set iterative_scan: %w", err)
+	}
+	if _, err := tx.Exec(ctx, "SET LOCAL hnsw.ef_search = 100"); err != nil {
+		return nil, fmt.Errorf("set ef_search: %w", err)
+	}
+
+	args := []any{pgvector.NewVector(embedding)}
+	conds := []string{"c.embedding IS NOT NULL"}
+
+	if f.PostedWithin > 0 {
+		args = append(args, f.PostedWithin)
+		conds = append(conds, "COALESCE(c.posted_at, c.first_seen_at) >= now() - make_interval(days => $"+fmt.Sprint(len(args))+")")
+	}
+	if f.City != nil {
+		args = append(args, *f.City)
+		conds = append(conds, "c.city = $"+fmt.Sprint(len(args)))
+	}
+	if f.WorkMode != nil {
+		args = append(args, *f.WorkMode)
+		conds = append(conds, "c.work_mode = $"+fmt.Sprint(len(args)))
+	}
+	if f.Level != nil {
+		args = append(args, *f.Level)
+		conds = append(conds, "c.level = $"+fmt.Sprint(len(args)))
+	}
+	if f.Role != nil {
+		args = append(args, *f.Role)
+		conds = append(conds, "c.role = $"+fmt.Sprint(len(args)))
+	}
+	if f.Source != nil {
+		args = append(args, *f.Source)
+		conds = append(conds, "c.sources @> ARRAY[$"+fmt.Sprint(len(args))+"::TEXT]")
+	}
+	if f.MinSalary != nil {
+		args = append(args, *f.MinSalary)
+		conds = append(conds, "COALESCE(c.salary_max_vnd, c.salary_min_vnd) >= $"+fmt.Sprint(len(args)))
+	}
+
+	where := strings.Join(conds, " AND ")
+	q := `
+WITH top_jobs AS (
+    SELECT c.id, c.title, c.company_raw, c.city, c.work_mode, c.level, c.role,
+           c.skills, c.salary_min_vnd, c.salary_max_vnd, c.posted_at,
+           1 - (c.embedding <=> $1) AS vector_sim
+    FROM canonical_jobs c
+    WHERE ` + where + `
+    ORDER BY c.embedding <=> $1
+    LIMIT $` + fmt.Sprint(len(args)+1) + `
+)
+SELECT t.id, t.title, t.company_raw, t.city, t.work_mode, t.level, t.role,
+       t.skills, t.salary_min_vnd, t.salary_max_vnd, t.posted_at,
+       t.vector_sim,
+       COALESCE(
+           (SELECT jsonb_agg(jsonb_build_object('source', jp.source, 'url', jp.url) ORDER BY jp.id)
+            FROM job_postings jp
+            WHERE jp.canonical_job_id = t.id),
+           '[]'::jsonb
+       ) AS source_links
+FROM top_jobs t
+ORDER BY t.vector_sim DESC
+`
+	args = append(args, limit)
+
+	rows, err := tx.Query(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("match candidates: %w", err)
+	}
+	defer rows.Close()
+
+	var out []CVMatchCandidate
+	for rows.Next() {
+		var c CVMatchCandidate
+		var linksJSON []byte
+		if err := rows.Scan(
+			&c.ID, &c.Title, &c.CompanyRaw, &c.City, &c.WorkMode, &c.Level, &c.Role,
+			&c.Skills, &c.SalaryMinVND, &c.SalaryMaxVND, &c.PostedAt,
+			&c.VectorSim, &linksJSON,
+		); err != nil {
+			return nil, fmt.Errorf("scan candidate: %w", err)
+		}
+		if err := json.Unmarshal(linksJSON, &c.SourceLinks); err != nil {
+			return nil, fmt.Errorf("unmarshal source links: %w", err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("match candidates rows: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit read-only tx: %w", err)
 	}
 	return out, nil
 }

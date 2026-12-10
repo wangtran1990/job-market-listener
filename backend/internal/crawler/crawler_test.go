@@ -166,14 +166,17 @@ func TestIsChallenge(t *testing.T) {
 }
 
 func TestFetcherWaitPaces(t *testing.T) {
-	f := NewFetcher(WithDelays(10*time.Millisecond, 30*time.Millisecond))
+	f := NewFetcher(WithDelays(15*time.Millisecond, 25*time.Millisecond))
 	ctx := context.Background()
 	start := time.Now()
 	if err := f.Wait(ctx); err != nil {
-		t.Fatalf("Wait: %v", err)
+		t.Fatalf("Wait 1: %v", err)
+	}
+	if err := f.Wait(ctx); err != nil {
+		t.Fatalf("Wait 2: %v", err)
 	}
 	elapsed := time.Since(start)
-	if elapsed < 10*time.Millisecond {
-		t.Errorf("Wait too fast: %v", elapsed)
+	if elapsed < 15*time.Millisecond {
+		t.Errorf("Wait too fast: %v (want >= 15ms)", elapsed)
 	}
 }

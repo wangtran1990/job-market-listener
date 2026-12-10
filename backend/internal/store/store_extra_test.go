@@ -217,8 +217,8 @@ func TestDedupDecisionCache(t *testing.T) {
 		t.Fatalf("create canonical: %v", err)
 	}
 
-	if _, err := st.GetDedupDecision(ctx, pid, cid); err == nil {
-		t.Fatal("expected cache miss error")
+	if got, err := st.GetDedupDecision(ctx, pid, cid); err != nil || got != nil {
+		t.Fatalf("expected cache miss (nil, nil), got (%+v, %v)", got, err)
 	}
 	vec := float32(0.75)
 	d := DedupDecision{
