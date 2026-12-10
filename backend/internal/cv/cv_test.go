@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -130,7 +131,7 @@ func TestParseDOCXMultipleParagraphs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("makeDocx: %v", err)
 	}
-	text, err := ParseCV(data)
+	text, err := ParseCV(context.Background(), data)
 	if err != nil {
 		t.Fatalf("ParseCV: %v", err)
 	}
@@ -140,14 +141,14 @@ func TestParseDOCXMultipleParagraphs(t *testing.T) {
 }
 
 func TestParseDOCXMalformed(t *testing.T) {
-	_, err := ParseCV([]byte("PK\x03\x04not a real zip"))
+	_, err := ParseCV(context.Background(), []byte("PK\x03\x04not a real zip"))
 	if err == nil {
 		t.Fatal("expected error for malformed docx")
 	}
 }
 
 func TestParseRejectsUnknownMagicBytes(t *testing.T) {
-	_, err := ParseCV([]byte("not a cv file"))
+	_, err := ParseCV(context.Background(), []byte("not a cv file"))
 	if err == nil || !strings.Contains(err.Error(), "unsupported") {
 		t.Fatalf("expected unsupported error, got %v", err)
 	}
@@ -157,7 +158,7 @@ func TestParsePDFScanRejected(t *testing.T) {
 	if _, err := exec.LookPath("pdftotext"); err != nil {
 		t.Skip("pdftotext not installed")
 	}
-	text, err := ParseCV(minimalPDF())
+	text, err := ParseCV(context.Background(), minimalPDF())
 	if err == nil || !strings.Contains(err.Error(), "too short") {
 		t.Fatalf("expected too short error, got text=%q err=%v", text, err)
 	}
@@ -167,13 +168,92 @@ func TestParseCVTempFileCleanup(t *testing.T) {
 	before := countTempPDFs()
 	data, _ := makeDocx([]string{"just a cleanup check"}, nil)
 	for i := 0; i < 10; i++ {
-		if _, err := ParseCV(data); err != nil {
+		if _, err := ParseCV(context.Background(), data); err != nil {
 			t.Fatalf("ParseCV: %v", err)
 		}
 	}
 	if after := countTempPDFs(); after > before {
 		t.Errorf("temp pdf files leaked: before=%d after=%d", before, after)
 	}
+}
+
+func TestParseDOCXSecurityLimits(t *testing.T) {
+	t.Run("rejects >256 zip entries", func(t *testing.T) {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for i := 0; i <= docxMaxZipEntries; i++ {
+			f, err := zw.Create(fmt.Sprintf("file_%04d.txt", i))
+			if err != nil {
+				t.Fatalf("create entry %d: %v", i, err)
+			}
+			_, _ = f.Write([]byte("x"))
+		}
+		f, _ := zw.Create("word/document.xml")
+		_, _ = f.Write([]byte(`<w:document><w:body><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:body></w:document>`))
+		_ = zw.Close()
+
+		_, err := ParseCV(context.Background(), buf.Bytes())
+		if err == nil || !strings.Contains(err.Error(), "too many zip entries") {
+			t.Fatalf("expected too many zip entries error, got: %v", err)
+		}
+	})
+
+	t.Run("rejects XML depth >128", func(t *testing.T) {
+		var doc strings.Builder
+		for i := 0; i < docxMaxXMLDepth+5; i++ {
+			doc.WriteString("<a>")
+		}
+		for i := 0; i < docxMaxXMLDepth+5; i++ {
+			doc.WriteString("</a>")
+		}
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		f, _ := zw.Create("word/document.xml")
+		_, _ = f.Write([]byte(doc.String()))
+		_ = zw.Close()
+
+		_, err := ParseCV(context.Background(), buf.Bytes())
+		if err == nil || !strings.Contains(err.Error(), "max XML depth") {
+			t.Fatalf("expected max XML depth error, got: %v", err)
+		}
+	})
+
+	t.Run("rejects document.xml exceeding uncompressed cap", func(t *testing.T) {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		f, _ := zw.Create("word/document.xml")
+		_, _ = f.Write([]byte(`<w:document><!--`))
+		chunk := bytes.Repeat([]byte("A"), 64*1024)
+		for written := 0; written <= docxMaxUncompressed+64*1024; written += len(chunk) {
+			_, _ = f.Write(chunk)
+		}
+		_, _ = f.Write([]byte(`--></w:document>`))
+		_ = zw.Close()
+
+		_, err := ParseCV(context.Background(), buf.Bytes())
+		if err == nil || !strings.Contains(err.Error(), "too large") && !strings.Contains(err.Error(), "exceeds max uncompressed") {
+			t.Fatalf("expected uncompressed size rejection, got: %v", err)
+		}
+	})
+
+	t.Run("rejects XML tokens >250000", func(t *testing.T) {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		f, _ := zw.Create("word/document.xml")
+		_, _ = f.Write([]byte("<w:document>"))
+		// Each <a/> produces StartElement + EndElement = 2 tokens. 130,000 * 2 = 260,000 > 250,000.
+		unit := bytes.Repeat([]byte("<a/>"), 1000)
+		for i := 0; i < 130; i++ {
+			_, _ = f.Write(unit)
+		}
+		_, _ = f.Write([]byte("</w:document>"))
+		_ = zw.Close()
+
+		_, err := ParseCV(context.Background(), buf.Bytes())
+		if err == nil || !strings.Contains(err.Error(), "max XML tokens") {
+			t.Fatalf("expected max XML tokens error, got: %v", err)
+		}
+	})
 }
 
 func TestMatchCVBlendedScoreAndUsage(t *testing.T) {

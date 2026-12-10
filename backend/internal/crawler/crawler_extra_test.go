@@ -96,7 +96,7 @@ func TestFetchChallengeViaBrowserAndConcurrentClose(t *testing.T) {
 	f := NewFetcher(WithClient(srv.Client()), WithDelays(0, 0))
 	f.browser.newBrowser = func() (*browserHandle, error) {
 		return &browserHandle{
-			fetchHTML: func(rawURL string) (string, error) { return "<html>rendered</html>", nil },
+			fetchHTML: func(ctx context.Context, rawURL string) (string, error) { return "<html>rendered</html>", nil },
 			close: func() error {
 				mu.Lock()
 				closeCount++
@@ -162,7 +162,7 @@ func TestFetchRedirectSameHostAllowed(t *testing.T) {
 	mux.HandleFunc("/final", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("done")) })
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
-	f := NewFetcher(WithDelays(0, 0))
+	f := NewFetcher(WithDelays(0, 0), withAllowLoopbackForTest())
 	body, _, err := f.Fetch(context.Background(), srv.URL+"/start")
 	if err != nil || string(body) != "done" {
 		t.Fatalf("same-host redirect: body=%q err=%v", body, err)
@@ -176,7 +176,7 @@ func TestFetchRedirectForeignHostBlocked(t *testing.T) {
 		http.Redirect(w, r, other.URL, http.StatusFound)
 	}))
 	defer srv.Close()
-	f := NewFetcher(WithDelays(0, 0))
+	f := NewFetcher(WithDelays(0, 0), withAllowLoopbackForTest())
 	if _, _, err := f.Fetch(context.Background(), srv.URL); err == nil {
 		t.Fatal("expected cross-host redirect to be blocked")
 	}
@@ -188,7 +188,7 @@ func TestFetchRedirectLimit(t *testing.T) {
 		http.Redirect(w, r, srv.URL+"/next", http.StatusFound)
 	}))
 	defer srv.Close()
-	f := NewFetcher(WithDelays(0, 0))
+	f := NewFetcher(WithDelays(0, 0), withAllowLoopbackForTest())
 	if _, _, err := f.Fetch(context.Background(), srv.URL); err == nil {
 		t.Fatal("expected redirect limit error")
 	} else if !strings.Contains(err.Error(), "redirect") {

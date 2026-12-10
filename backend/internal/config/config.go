@@ -16,6 +16,7 @@ const (
 	defaultCrawlSchedule      = "0 7,19 * * *"
 	defaultCrawlJitterMinutes = 20
 	defaultPort               = 8080
+	defaultBindAddr           = "127.0.0.1"
 )
 
 type Config struct {
@@ -31,6 +32,8 @@ type Config struct {
 	CrawlSchedule       string
 	CrawlJitterMinutes  int
 	Port                int
+	BindAddr            string
+	APIURL              string
 	AdminToken          string
 }
 
@@ -83,6 +86,7 @@ func load(getenv func(string) string) (Config, error) {
 		return v
 	}
 
+	port := intVal("PORT", defaultPort)
 	cfg := Config{
 		DatabaseURL:         req("DATABASE_URL"),
 		LLMBaseURL:          strings.TrimRight(req("LLM_BASE_URL"), "/"),
@@ -95,7 +99,9 @@ func load(getenv func(string) string) (Config, error) {
 		USDToVNDRate:        int64Val("USD_TO_VND_RATE", defaultUSDToVNDRate),
 		CrawlSchedule:       strVal("CRAWL_SCHEDULE", defaultCrawlSchedule),
 		CrawlJitterMinutes:  intVal("CRAWL_JITTER_MINUTES", defaultCrawlJitterMinutes),
-		Port:                intVal("PORT", defaultPort),
+		Port:                port,
+		BindAddr:            strVal("BIND_ADDR", defaultBindAddr),
+		APIURL:              strings.TrimRight(strVal("JML_API_URL", "http://127.0.0.1:"+strconv.Itoa(port)), "/"),
 		AdminToken:          strings.TrimSpace(getenv("ADMIN_TOKEN")),
 	}
 
@@ -103,6 +109,12 @@ func load(getenv func(string) string) (Config, error) {
 		u, err := url.Parse(cfg.LLMBaseURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			errs = append(errs, fmt.Errorf("LLM_BASE_URL must be a valid http(s) URL"))
+		}
+	}
+	if cfg.APIURL != "" {
+		u, err := url.Parse(cfg.APIURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Errorf("JML_API_URL must be a valid http(s) URL"))
 		}
 	}
 	if cfg.EmbeddingDims != RequiredEmbeddingDims {

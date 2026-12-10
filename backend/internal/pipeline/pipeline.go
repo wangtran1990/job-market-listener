@@ -84,6 +84,7 @@ type Pipeline struct {
 	loopInterval time.Duration
 	staleAfter   time.Duration
 	wakeCh       chan struct{}
+	dedupMu      sync.Mutex
 	logger       *slog.Logger
 }
 
@@ -235,6 +236,9 @@ func (p *Pipeline) drainPendingDedup(ctx context.Context) error {
 	if p.ops.listPendingDedup == nil {
 		return nil
 	}
+	p.dedupMu.Lock()
+	defer p.dedupMu.Unlock()
+
 	seen := map[int64]struct{}{}
 	for {
 		if err := ctx.Err(); err != nil {

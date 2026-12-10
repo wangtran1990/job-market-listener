@@ -185,6 +185,28 @@ func TestChat401NoRetry(t *testing.T) {
 	}
 }
 
+func TestErrorRedactsAPIKeyFromBody(t *testing.T) {
+	const secret = "sk-super-secret-12345"
+	srv := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":{"message":"Incorrect API key provided: `+secret+`","type":"invalid_request_error"}}`)
+	})
+	defer srv.Close()
+
+	c := New(srv.URL, secret, 10*time.Second)
+	_, _, err := c.Chat(context.Background(), "m", "", "hi", false)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("error leaks API key: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] in error, got: %v", err)
+	}
+}
+
 func TestEmbedBatchAndUsagePromptTokens(t *testing.T) {
 	srv := testServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/embeddings" {

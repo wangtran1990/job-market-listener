@@ -6,35 +6,80 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strings"
+	"time"
 
 	"job-market-listener/backend/internal/cv"
 	"job-market-listener/backend/internal/store"
 )
 
+const (
+	maxCVUploadBytes   = 5 << 20
+	cvMatchWriteWindow = 180 * time.Second
+)
+
 // handleCVMatch POST /api/cv/match
 func (a *App) handleCVMatch(w http.ResponseWriter, r *http.Request) {
+	if a.cvLimiter != nil && !a.cvLimiter.Allow() {
+		respondJSON(w, http.StatusTooManyRequests, ErrorResponse{Error: "rate limit exceeded", Code: "rate_limited"})
+		return
+	}
+	if a.cvSem != nil {
+		select {
+		case a.cvSem <- struct{}{}:
+			defer func() { <-a.cvSem }()
+		default:
+			respondJSON(w, http.StatusTooManyRequests, ErrorResponse{Error: "too many concurrent cv match requests", Code: "rate_limited"})
+			return
+		}
+	}
+
+	// Extend write deadline beyond global WriteTimeout for LLM-backed CV matching.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(cvMatchWriteWindow))
+
 	// Limit upload to 5 MB (§7.3 security).
-	r.Body = http.MaxBytesReader(w, r.Body, 5<<20)
-	if err := r.ParseMultipartForm(5 << 20); err != nil {
-		if errors.Is(err, http.ErrMissingFile) || strings.Contains(err.Error(), "too large") {
+	r.Body = http.MaxBytesReader(w, r.Body, maxCVUploadBytes)
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+	if err := r.ParseMultipartForm(maxCVUploadBytes); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
 			respondJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{Error: "file too large (max 5 MB)", Code: "entity_too_large"})
 			return
 		}
-		respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid multipart request: " + err.Error(), Code: "bad_request"})
+		a.log().Warn("cv multipart parse failed", "error", err)
+		respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid multipart request", Code: "bad_request"})
 		return
 	}
 
 	file, _, err := r.FormFile("cv")
 	if err != nil {
-		respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: "missing cv file", Code: "missing_file"})
+		if errors.Is(err, http.ErrMissingFile) {
+			respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: "missing cv file", Code: "missing_file"})
+			return
+		}
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			respondJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{Error: "file too large (max 5 MB)", Code: "entity_too_large"})
+			return
+		}
+		a.log().Warn("cv form file failed", "error", err)
+		respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid cv file", Code: "bad_request"})
 		return
 	}
 	defer file.Close()
 
 	fileBytes, err := io.ReadAll(file)
 	if err != nil {
-		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to read cv file: " + err.Error(), Code: "read_failed"})
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			respondJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{Error: "file too large (max 5 MB)", Code: "entity_too_large"})
+			return
+		}
+		a.log().Error("read cv upload failed", "error", err)
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to read cv file", Code: "read_failed"})
 		return
 	}
 
@@ -48,7 +93,7 @@ func (a *App) handleCVMatch(w http.ResponseWriter, r *http.Request) {
 	filters := CVMatchFilterDTO{}
 	if v := r.FormValue("filters"); v != "" {
 		if err := json.Unmarshal([]byte(v), &filters); err != nil {
-			respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid filters JSON: " + err.Error(), Code: "bad_request"})
+			respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid filters JSON", Code: "bad_request"})
 			return
 		}
 	}
@@ -62,9 +107,10 @@ func (a *App) handleCVMatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Extract CV text (never stored).
-	cvText, err := cv.ParseCV(fileBytes)
+	cvText, err := cv.ParseCV(r.Context(), fileBytes)
 	if err != nil {
-		respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: "parse_failed"})
+		a.log().Warn("cv parse failed", "error", err)
+		respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: "failed to parse cv file", Code: "parse_failed"})
 		return
 	}
 
@@ -78,7 +124,8 @@ func (a *App) handleCVMatch(w http.ResponseWriter, r *http.Request) {
 			a.Cfg.LLMModelMatch, a.Cfg.EmbeddingModel, a.Cfg.LLMModelExtract)
 	}
 	if err != nil {
-		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "match_failed"})
+		a.log().Error("cv match failed", "error", err)
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to match cv", Code: "match_failed"})
 		return
 	}
 

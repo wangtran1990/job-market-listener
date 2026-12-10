@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/launcher"
+	"github.com/go-rod/rod/lib/proto"
 	"github.com/go-rod/stealth"
 	"golang.org/x/time/rate"
 
@@ -60,12 +63,81 @@ const (
 	// DefaultMaxListPages bounds pagination per source unless overridden via WithMaxListPages.
 	DefaultMaxListPages = 50
 
-	defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-	defaultMinDelay  = 3 * time.Second
-	defaultMaxDelay  = 6 * time.Second
-	crawlTimeout     = 45 * time.Minute
-	maxRedirects     = 3
+	defaultUserAgent    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+	defaultMinDelay     = 3 * time.Second
+	defaultMaxDelay     = 6 * time.Second
+	crawlTimeout        = 45 * time.Minute
+	browserFetchTimeout = 45 * time.Second
+	maxRedirects        = 3
 )
+
+var blockedIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),     // "This network"
+	netip.MustParsePrefix("100.64.0.0/10"), // CGNAT (RFC 6598)
+	netip.MustParsePrefix("192.0.0.0/24"),  // IETF Protocol Assignments
+	netip.MustParsePrefix("192.0.2.0/24"),  // TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"), // Benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"), // Reserved for future use
+	netip.MustParsePrefix("fc00::/7"),    // IPv6 ULA
+	netip.MustParsePrefix("100::/64"),    // Discard-only
+	netip.MustParsePrefix("2001:db8::/32"),
+}
+
+// isBlockedIP returns true if ip is nil, invalid, or belongs to loopback, private,
+// link-local, multicast, unspecified, CGNAT, IPv6 ULA, or reserved address space.
+func isBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	if !addr.IsValid() {
+		return true
+	}
+	if addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
+		addr.IsUnspecified() {
+		return true
+	}
+	for _, pfx := range blockedIPPrefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowedRemoteIP(ip net.IP, allowLoopback bool) bool {
+	if allowLoopback {
+		if addr, ok := netip.AddrFromSlice(ip); ok && addr.Unmap().IsLoopback() {
+			return true
+		}
+	}
+	return !isBlockedIP(ip)
+}
+
+func validateFetchURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("invalid url: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return nil, fmt.Errorf("disallowed url scheme %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return nil, errors.New("url host is required")
+	}
+	return u, nil
+}
 
 var challengeMarkers = []string{
 	"cf-chl",
@@ -216,7 +288,7 @@ func strPtr(s string) *string { return &s }
 
 // browserHandle holds concrete function hooks for a headless browser instance.
 type browserHandle struct {
-	fetchHTML func(rawURL string) (string, error)
+	fetchHTML func(ctx context.Context, rawURL string) (string, error)
 	close     func() error
 }
 
@@ -267,13 +339,14 @@ func (sb *sharedBrowser) close() error {
 // configurable max list pages, and an optional lazy go-rod browser fallback
 // for anti-bot challenges.
 type Fetcher struct {
-	client       *http.Client
-	limiter      *rate.Limiter
-	minDelay     time.Duration
-	maxDelay     time.Duration
-	maxListPages int
-	ua           string
-	browser      *sharedBrowser
+	client        *http.Client
+	limiter       *rate.Limiter
+	minDelay      time.Duration
+	maxDelay      time.Duration
+	maxListPages  int
+	ua            string
+	allowLoopback bool
+	browser       *sharedBrowser
 }
 
 // FetcherOption configures a Fetcher.
@@ -282,6 +355,12 @@ type FetcherOption func(*Fetcher)
 // WithClient sets a custom HTTP client (useful for tests).
 func WithClient(c *http.Client) FetcherOption {
 	return func(f *Fetcher) { f.client = c }
+}
+
+// withAllowLoopbackForTest permits dialing loopback addresses (127.0.0.1 / ::1)
+// in unit tests against httptest.Server. Never enabled in production.
+func withAllowLoopbackForTest() FetcherOption {
+	return func(f *Fetcher) { f.allowLoopback = true }
 }
 
 // WithDelays sets the min/max inter-request delay per source and updates the limiter.
@@ -325,31 +404,65 @@ func newDelayLimiter(min time.Duration) *rate.Limiter {
 	return rate.NewLimiter(rate.Every(min), 1)
 }
 
-// NewFetcher returns a Fetcher with a real browser User-Agent and a rate limiter
-// that paces requests to minDelay..maxDelay per source.
-func NewFetcher(opts ...FetcherOption) *Fetcher {
-	var transport http.RoundTripper
+func ssrfSafeTransport(allowLoopback bool) http.RoundTripper {
+	tr := &http.Transport{
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     90 * time.Second,
+	}
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-		tr := dt.Clone()
+		tr = dt.Clone()
 		tr.MaxIdleConns = 32
 		tr.MaxIdleConnsPerHost = 8
 		tr.IdleConnTimeout = 90 * time.Second
-		transport = tr
 	}
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid dial address %q: %w", addr, err)
+		}
+		var verifiedIPs []net.IP
+		if ip := net.ParseIP(host); ip != nil {
+			if !isAllowedRemoteIP(ip, allowLoopback) {
+				return nil, fmt.Errorf("ssrf blocked: disallowed ip %s", ip)
+			}
+			verifiedIPs = []net.IP{ip}
+		} else {
+			ipAddrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, fmt.Errorf("dns lookup %q: %w", host, err)
+			}
+			if len(ipAddrs) == 0 {
+				return nil, fmt.Errorf("dns lookup %q returned no addresses", host)
+			}
+			for _, ia := range ipAddrs {
+				if !isAllowedRemoteIP(ia.IP, allowLoopback) {
+					return nil, fmt.Errorf("ssrf blocked: host %q resolved to disallowed ip %s", host, ia.IP)
+				}
+				verifiedIPs = append(verifiedIPs, ia.IP)
+			}
+		}
+		var lastErr error
+		for _, ip := range verifiedIPs {
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
+	return tr
+}
+
+// NewFetcher returns a Fetcher with a real browser User-Agent and a rate limiter
+// that paces requests to minDelay..maxDelay per source.
+func NewFetcher(opts ...FetcherOption) *Fetcher {
 	f := &Fetcher{
-		client: &http.Client{
-			Timeout:   30 * time.Second,
-			Transport: transport,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= maxRedirects {
-					return fmt.Errorf("stopped after %d redirects", maxRedirects)
-				}
-				if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
-					return fmt.Errorf("redirect to different host %q not allowed", req.URL.Host)
-				}
-				return nil
-			},
-		},
 		ua:           defaultUserAgent,
 		minDelay:     defaultMinDelay,
 		maxDelay:     defaultMaxDelay,
@@ -360,6 +473,24 @@ func NewFetcher(opts ...FetcherOption) *Fetcher {
 	for _, o := range opts {
 		o(f)
 	}
+	if f.client == nil {
+		f.client = &http.Client{
+			Timeout:   30 * time.Second,
+			Transport: ssrfSafeTransport(f.allowLoopback),
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= maxRedirects {
+					return fmt.Errorf("stopped after %d redirects", maxRedirects)
+				}
+				if !strings.EqualFold(req.URL.Scheme, "http") && !strings.EqualFold(req.URL.Scheme, "https") {
+					return fmt.Errorf("redirect to disallowed scheme %q", req.URL.Scheme)
+				}
+				if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+					return fmt.Errorf("redirect to different host %q not allowed", req.URL.Host)
+				}
+				return nil
+			},
+		}
+	}
 	return f
 }
 
@@ -367,13 +498,14 @@ func NewFetcher(opts ...FetcherOption) *Fetcher {
 // while sharing the underlying HTTP client (transport pool) and lazy browser instance.
 func (f *Fetcher) CloneForSource() *Fetcher {
 	return &Fetcher{
-		client:       f.client,
-		limiter:      newDelayLimiter(f.minDelay),
-		minDelay:     f.minDelay,
-		maxDelay:     f.maxDelay,
-		maxListPages: f.maxListPages,
-		ua:           f.ua,
-		browser:      f.browser,
+		client:        f.client,
+		limiter:       newDelayLimiter(f.minDelay),
+		minDelay:      f.minDelay,
+		maxDelay:      f.maxDelay,
+		maxListPages:  f.maxListPages,
+		ua:            f.ua,
+		allowLoopback: f.allowLoopback,
+		browser:       f.browser,
 	}
 }
 
@@ -417,6 +549,9 @@ func (f *Fetcher) Wait(ctx context.Context) error {
 // an anti-bot challenge (403/503 + challenge markers), it transparently retries
 // through the lazy go-rod+stealth browser. Non-challenge HTTP >= 400 returns an error.
 func (f *Fetcher) Fetch(ctx context.Context, rawURL string) ([]byte, string, error) {
+	if _, err := validateFetchURL(rawURL); err != nil {
+		return nil, "", err
+	}
 	if err := f.Wait(ctx); err != nil {
 		return nil, "", err
 	}
@@ -452,11 +587,14 @@ func (f *Fetcher) fetchViaBrowser(ctx context.Context, rawURL string) ([]byte, s
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
+	if _, err := validateFetchURL(rawURL); err != nil {
+		return nil, "", err
+	}
 	b, err := f.browser.get()
 	if err != nil {
 		return nil, "", fmt.Errorf("browser init: %w", err)
 	}
-	html, err := b.fetchHTML(rawURL)
+	html, err := b.fetchHTML(ctx, rawURL)
 	if err != nil {
 		return nil, "", err
 	}
@@ -484,6 +622,32 @@ func isChallenge(resp *http.Response, body []byte) bool {
 	return false
 }
 
+func isAllowedBrowserRequest(ctx context.Context, u, target *url.URL) bool {
+	if u == nil || target == nil {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	if u.Host == "" || !strings.EqualFold(u.Host, target.Host) {
+		return false
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		return !isBlockedIP(ip)
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(addrs) == 0 {
+		return false
+	}
+	for _, a := range addrs {
+		if isBlockedIP(a.IP) {
+			return false
+		}
+	}
+	return true
+}
+
 // newRealBrowser creates a real go-rod browser with stealth evasions.
 // It is only invoked lazily on the first challenge response. It uses the
 // system Chromium (found via launcher.LookPath) with --no-sandbox so it can run
@@ -503,12 +667,34 @@ func newRealBrowser() (*browserHandle, error) {
 		return nil, fmt.Errorf("connect browser: %w", err)
 	}
 	return &browserHandle{
-		fetchHTML: func(rawURL string) (string, error) {
+		fetchHTML: func(ctx context.Context, rawURL string) (string, error) {
+			targetURL, err := validateFetchURL(rawURL)
+			if err != nil {
+				return "", err
+			}
+			fetchCtx, cancel := context.WithTimeout(ctx, browserFetchTimeout)
+			defer cancel()
+
 			p, err := stealth.Page(b)
 			if err != nil {
 				return "", err
 			}
 			defer func() { _ = p.Close() }()
+			p = p.Context(fetchCtx)
+
+			router := p.HijackRequests()
+			if err := router.Add("*", "", func(h *rod.Hijack) {
+				if !isAllowedBrowserRequest(fetchCtx, h.Request.URL(), targetURL) {
+					h.Response.Fail(proto.NetworkErrorReasonBlockedByClient)
+					return
+				}
+				h.ContinueRequest(&proto.FetchContinueRequest{})
+			}); err != nil {
+				return "", fmt.Errorf("hijack requests: %w", err)
+			}
+			go router.Run()
+			defer func() { _ = router.Stop() }()
+
 			if err := p.Navigate(rawURL); err != nil {
 				return "", err
 			}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -271,6 +272,42 @@ func TestPostingBodyAndHelpers(t *testing.T) {
 	}
 	if orEmpty(nil) != "" || orEmpty(strp("y")) != "y" {
 		t.Fatal("orEmpty wrong")
+	}
+}
+
+func TestPipelineDrainPendingDedupConcurrentSerialized(t *testing.T) {
+	ms := newMemStore()
+	fl, client := newFakeLLMServer(t)
+	p := newTestPipeline(ms, client, 1_000_000)
+
+	ms.AddPosting(store.JobPosting{
+		ID: 101, Source: "x", SourceJobID: "s-101", RawTitle: "Go Dev",
+		URL: "u", URLNorm: "u", ContentHash: "h", LastSeenAt: time.Now(),
+		ExtractionStatus: "done", DedupStatus: "pending",
+		ExtractedMetrics: &store.ExtractedMetrics{Skills: []string{"go"}},
+	})
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- p.drainPendingDedup(context.Background())
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("drainPendingDedup: %v", err)
+		}
+	}
+	if fl.embedCalls != 1 {
+		t.Fatalf("embedCalls = %d, want 1 (concurrent drainPendingDedup must serialize)", fl.embedCalls)
+	}
+	if len(ms.canonicals) != 1 {
+		t.Fatalf("canonicals = %d, want 1", len(ms.canonicals))
 	}
 }
 

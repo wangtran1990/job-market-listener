@@ -2,7 +2,10 @@ package crawler
 
 import (
 	"context"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -178,5 +181,75 @@ func TestFetcherWaitPaces(t *testing.T) {
 	elapsed := time.Since(start)
 	if elapsed < 15*time.Millisecond {
 		t.Errorf("Wait too fast: %v (want >= 15ms)", elapsed)
+	}
+}
+
+func TestIsBlockedIP(t *testing.T) {
+	tests := []struct {
+		ip      string
+		blocked bool
+	}{
+		{"127.0.0.1", true},
+		{"::1", true},
+		{"::ffff:127.0.0.1", true},
+		{"10.0.0.1", true},
+		{"172.16.0.1", true},
+		{"192.168.1.10", true},
+		{"169.254.169.254", true},
+		{"::ffff:169.254.169.254", true},
+		{"fe80::1", true},
+		{"100.64.0.1", true},
+		{"0.0.0.0", true},
+		{"0.1.2.3", true},
+		{"224.0.0.1", true},
+		{"ff02::1", true},
+		{"fc00::1", true},
+		{"fd12:3456:789a::1", true},
+		{"192.0.2.1", true},
+		{"198.18.0.1", true},
+		{"240.0.0.1", true},
+		{"2001:db8::1", true},
+		{"8.8.8.8", false},
+		{"1.1.1.1", false},
+		{"2606:4700:4700::1111", false},
+	}
+	for _, tc := range tests {
+		ip := net.ParseIP(tc.ip)
+		if ip == nil {
+			t.Fatalf("failed to parse IP %q", tc.ip)
+		}
+		if got := isBlockedIP(ip); got != tc.blocked {
+			t.Errorf("isBlockedIP(%s) = %v, want %v", tc.ip, got, tc.blocked)
+		}
+	}
+	if !isBlockedIP(nil) {
+		t.Error("isBlockedIP(nil) = false, want true")
+	}
+}
+
+func TestFetcherSSRFBlocked(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("secret metadata"))
+	}))
+	defer srv.Close()
+
+	// Default NewFetcher must block loopback/private IPs without dialing.
+	f := NewFetcher(WithDelays(0, 0))
+	if _, _, err := f.Fetch(context.Background(), srv.URL); err == nil || !strings.Contains(err.Error(), "ssrf blocked") {
+		t.Fatalf("expected ssrf blocked error for loopback httptest server, got: %v", err)
+	}
+	// Hostname resolving to loopback (localhost) must also be blocked via DNS dialer check.
+	localhostURL := strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)
+	if _, _, err := f.Fetch(context.Background(), localhostURL); err == nil || !strings.Contains(err.Error(), "ssrf blocked") {
+		t.Fatalf("expected ssrf blocked error for localhost DNS resolution, got: %v", err)
+	}
+	// Link-local metadata endpoint must also be blocked even with allowLoopback test helper.
+	fTest := NewFetcher(WithDelays(0, 0), withAllowLoopbackForTest())
+	if _, _, err := fTest.Fetch(context.Background(), "http://169.254.169.254/latest/meta-data/"); err == nil || !strings.Contains(err.Error(), "ssrf blocked") {
+		t.Fatalf("expected ssrf blocked error for 169.254.169.254, got: %v", err)
+	}
+	// Non-http/https scheme must be rejected.
+	if _, _, err := f.Fetch(context.Background(), "file:///etc/passwd"); err == nil || !strings.Contains(err.Error(), "disallowed url scheme") {
+		t.Fatalf("expected disallowed url scheme error, got: %v", err)
 	}
 }

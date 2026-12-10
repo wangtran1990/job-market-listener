@@ -46,6 +46,12 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.Port != 8080 {
 		t.Errorf("Port = %d, want 8080", cfg.Port)
 	}
+	if cfg.BindAddr != "127.0.0.1" {
+		t.Errorf("BindAddr = %q, want 127.0.0.1", cfg.BindAddr)
+	}
+	if cfg.APIURL != "http://127.0.0.1:8080" {
+		t.Errorf("APIURL = %q, want http://127.0.0.1:8080", cfg.APIURL)
+	}
 	if cfg.AdminToken != "" {
 		t.Errorf("AdminToken = %q, want empty", cfg.AdminToken)
 	}
@@ -58,6 +64,8 @@ func TestLoad_Overrides(t *testing.T) {
 	env["CRAWL_SCHEDULE"] = "0 8 * * *"
 	env["CRAWL_JITTER_MINUTES"] = "0"
 	env["PORT"] = "9090"
+	env["BIND_ADDR"] = "0.0.0.0"
+	env["JML_API_URL"] = "http://127.0.0.1:9090/"
 	env["ADMIN_TOKEN"] = "secret-admin"
 
 	cfg, err := load(envLookup(env))
@@ -65,7 +73,8 @@ func TestLoad_Overrides(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if cfg.LLMDailyTokenBudget != 1000000 || cfg.USDToVNDRate != 26000 || cfg.CrawlSchedule != "0 8 * * *" ||
-		cfg.CrawlJitterMinutes != 0 || cfg.Port != 9090 || cfg.AdminToken != "secret-admin" {
+		cfg.CrawlJitterMinutes != 0 || cfg.Port != 9090 || cfg.BindAddr != "0.0.0.0" ||
+		cfg.APIURL != "http://127.0.0.1:9090" || cfg.AdminToken != "secret-admin" {
 		t.Errorf("unexpected overrides: %+v", cfg)
 	}
 }

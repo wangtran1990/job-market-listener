@@ -13,6 +13,8 @@ import (
 	"job-market-listener/backend/internal/store"
 )
 
+const maxCrawlRunsLimit = 200
+
 // handleHealthz GET /api/healthz
 func (a *App) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	var err error
@@ -22,7 +24,8 @@ func (a *App) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		err = a.Store.Ping(r.Context())
 	}
 	if err != nil {
-		respondJSON(w, http.StatusServiceUnavailable, HealthResponse{Status: "degraded", DB: "error: " + err.Error()})
+		a.log().Error("healthz ping failed", "error", err)
+		respondJSON(w, http.StatusServiceUnavailable, HealthResponse{Status: "degraded", DB: "unavailable"})
 		return
 	}
 	respondJSON(w, http.StatusOK, HealthResponse{Status: "ok", DB: "ok"})
@@ -33,6 +36,9 @@ func (a *App) handleCrawlRuns(w http.ResponseWriter, r *http.Request) {
 	limit := 50
 	if v := r.URL.Query().Get("limit"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			if n > maxCrawlRunsLimit {
+				n = maxCrawlRunsLimit
+			}
 			limit = n
 		}
 	}
@@ -46,7 +52,8 @@ func (a *App) handleCrawlRuns(w http.ResponseWriter, r *http.Request) {
 		runs, err = a.Store.ListCrawlRuns(r.Context(), limit)
 	}
 	if err != nil {
-		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "list_failed"})
+		a.log().Error("list crawl runs failed", "error", err)
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to list crawl runs", Code: "list_failed"})
 		return
 	}
 	out := make([]CrawlRunDTO, len(runs))
@@ -73,7 +80,12 @@ func (a *App) handleCrawlRuns(w http.ResponseWriter, r *http.Request) {
 // returning 202 Accepted (or 409 Conflict if a crawl is already in progress).
 func (a *App) handleCrawlTrigger(w http.ResponseWriter, r *http.Request) {
 	var req CrawlTriggerRequest
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			respondJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{Error: "request body too large", Code: "entity_too_large"})
+			return
+		}
 		req.Sources = nil
 	}
 	var (
@@ -90,7 +102,8 @@ func (a *App) handleCrawlTrigger(w http.ResponseWriter, r *http.Request) {
 			respondJSON(w, http.StatusConflict, ErrorResponse{Error: "a crawl is already running", Code: "locked"})
 			return
 		}
-		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "crawl_failed"})
+		a.log().Error("trigger crawl failed", "error", err)
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to trigger crawl", Code: "crawl_failed"})
 		return
 	}
 	respondJSON(w, http.StatusAccepted, CrawlTriggerResponse{Started: true, Sources: sources, Message: "crawl accepted"})
@@ -108,7 +121,8 @@ func (a *App) handlePipelineStatus(w http.ResponseWriter, r *http.Request) {
 		st, err = a.Store.GetPipelineStatus(r.Context(), a.Cfg.LLMDailyTokenBudget)
 	}
 	if err != nil {
-		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "status_failed"})
+		a.log().Error("get pipeline status failed", "error", err)
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to get pipeline status", Code: "status_failed"})
 		return
 	}
 	usage := make([]LLMUsageDTO, len(st.LLMUsage))
@@ -146,7 +160,8 @@ func (a *App) handleRetryDead(w http.ResponseWriter, r *http.Request) {
 		n, err = a.Store.RetryDead(r.Context())
 	}
 	if err != nil {
-		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "retry_failed"})
+		a.log().Error("retry dead postings failed", "error", err)
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to retry dead postings", Code: "retry_failed"})
 		return
 	}
 	if a.ops != nil && a.ops.wakePipeline != nil {
@@ -169,7 +184,8 @@ func (a *App) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 		sources, err = a.Store.ListSources(r.Context())
 	}
 	if err != nil {
-		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "list_failed"})
+		a.log().Error("list sources failed", "error", err)
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to list sources", Code: "list_failed"})
 		return
 	}
 	out := make([]SourceConfigDTO, len(sources))
@@ -182,7 +198,12 @@ func (a *App) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 // handleSourcesPatch PATCH /api/sources
 func (a *App) handleSourcesPatch(w http.ResponseWriter, r *http.Request) {
 	var req SourcePatchRequest
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			respondJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{Error: "request body too large", Code: "entity_too_large"})
+			return
+		}
 		respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid request body", Code: "bad_request"})
 		return
 	}
@@ -201,7 +222,8 @@ func (a *App) handleSourcesPatch(w http.ResponseWriter, r *http.Request) {
 			respondJSON(w, http.StatusNotFound, ErrorResponse{Error: "source not found", Code: "not_found"})
 			return
 		}
-		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "update_failed"})
+		a.log().Error("update source failed", "source", req.Source, "error", err)
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to update source", Code: "update_failed"})
 		return
 	}
 	respondJSON(w, http.StatusOK, SourceConfigDTO{Source: req.Source, Enabled: req.Enabled, UpdatedAt: time.Now()})

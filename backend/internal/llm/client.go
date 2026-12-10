@@ -229,7 +229,13 @@ func (c *Client) handleError(status int, raw []byte) error {
 		} `json:"error"`
 	}
 	if json.Unmarshal(raw, &errResp) == nil && errResp.Error.Message != "" {
-		return fmt.Errorf("llm: HTTP %d: %s (type=%s)", status, errResp.Error.Message, errResp.Error.Type)
+		msg := errResp.Error.Message
+		errType := errResp.Error.Type
+		if c.apiKey != "" {
+			msg = strings.ReplaceAll(msg, c.apiKey, "[REDACTED]")
+			errType = strings.ReplaceAll(errType, c.apiKey, "[REDACTED]")
+		}
+		return fmt.Errorf("llm: HTTP %d: %s (type=%s)", status, msg, errType)
 	}
 	return fmt.Errorf("llm: HTTP %d", status)
 }

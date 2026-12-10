@@ -10,6 +10,8 @@ import (
 	"job-market-listener/backend/internal/store"
 )
 
+const maxTrendsSkillsLimit = 100
+
 // handleTrendsSummary GET /api/trends/summary
 func (a *App) handleTrendsSummary(w http.ResponseWriter, r *http.Request) {
 	period := r.URL.Query().Get("period")
@@ -28,10 +30,11 @@ func (a *App) handleTrendsSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidPeriod) {
-			respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: "invalid_period"})
+			respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid period", Code: "invalid_period"})
 			return
 		}
-		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "trends_failed"})
+		a.log().Error("get trends summary failed", "period", period, "error", err)
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to load trends summary", Code: "trends_failed"})
 		return
 	}
 
@@ -66,6 +69,9 @@ func (a *App) handleTrendsSkills(w http.ResponseWriter, r *http.Request) {
 	limit := 20
 	if v := r.URL.Query().Get("limit"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			if n > maxTrendsSkillsLimit {
+				n = maxTrendsSkillsLimit
+			}
 			limit = n
 		}
 	}
@@ -83,10 +89,11 @@ func (a *App) handleTrendsSkills(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidPeriod) {
-			respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: "invalid_period"})
+			respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid period", Code: "invalid_period"})
 			return
 		}
-		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "trends_failed"})
+		a.log().Error("get top skills failed", "period", period, "error", err)
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to load skill trends", Code: "trends_failed"})
 		return
 	}
 
@@ -126,10 +133,11 @@ func (a *App) handleTrendsSeries(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidPeriod) {
-			respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: "invalid_period"})
+			respondJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid period", Code: "invalid_period"})
 			return
 		}
-		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "trends_failed"})
+		a.log().Error("get trends series failed", "period", period, "error", err)
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to load trends series", Code: "trends_failed"})
 		return
 	}
 

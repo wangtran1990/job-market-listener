@@ -4,12 +4,18 @@ package api
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 
 	"job-market-listener/backend/internal/store"
+)
+
+const (
+	maxJobsPage     = 1000
+	maxJobsPageSize = 100
 )
 
 // handleJobsList GET /api/jobs
@@ -43,11 +49,17 @@ func (a *App) handleJobsList(w http.ResponseWriter, r *http.Request) {
 	}
 	if v := q.Get("page"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			if n > maxJobsPage {
+				n = maxJobsPage
+			}
 			f.Page = n
 		}
 	}
 	if v := q.Get("page_size"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 100 {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			if n > maxJobsPageSize {
+				n = maxJobsPageSize
+			}
 			f.PageSize = n
 		}
 	}
@@ -63,7 +75,8 @@ func (a *App) handleJobsList(w http.ResponseWriter, r *http.Request) {
 		items, total, err = a.Store.ListJobs(r.Context(), f)
 	}
 	if err != nil {
-		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "list_failed"})
+		a.log().Error("list jobs failed", "error", err)
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to list jobs", Code: "list_failed"})
 		return
 	}
 	out := make([]JobSummaryDTO, len(items))
@@ -96,7 +109,8 @@ func (a *App) handleJobDetail(w http.ResponseWriter, r *http.Request) {
 			respondJSON(w, http.StatusNotFound, ErrorResponse{Error: "job not found", Code: "not_found"})
 			return
 		}
-		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "detail_failed"})
+		a.log().Error("get job detail failed", "job_id", id, "error", err)
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to load job detail", Code: "detail_failed"})
 		return
 	}
 	dto := JobDetailDTO{
@@ -128,7 +142,8 @@ func (a *App) handleFacets(w http.ResponseWriter, r *http.Request) {
 		f, err = a.Store.GetFacets(r.Context())
 	}
 	if err != nil {
-		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error(), Code: "facets_failed"})
+		a.log().Error("get facets failed", "error", err)
+		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to load facets", Code: "facets_failed"})
 		return
 	}
 	respondJSON(w, http.StatusOK, FacetsResponse{
@@ -176,10 +191,21 @@ func cvCandidateToSummary(c store.CVMatchCandidate) JobSummaryDTO {
 	}
 }
 
+func isSafeHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) && u.Host != ""
+}
+
 func sourceLinksDTO(links []store.SourceLink) []SourceLinkDTO {
-	out := make([]SourceLinkDTO, len(links))
-	for i, l := range links {
-		out[i] = SourceLinkDTO{Source: l.Source, URL: l.URL}
+	out := make([]SourceLinkDTO, 0, len(links))
+	for _, l := range links {
+		if !isSafeHTTPURL(l.URL) {
+			continue
+		}
+		out = append(out, SourceLinkDTO{Source: l.Source, URL: l.URL})
 	}
 	return out
 }

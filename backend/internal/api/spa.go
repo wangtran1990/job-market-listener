@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"path"
 	"strings"
 )
 
@@ -26,6 +27,25 @@ func NewSPA() (*SPA, error) {
 	return &SPA{fs: sub}, nil
 }
 
+func (s *SPA) serveIndex(w http.ResponseWriter, r *http.Request) {
+	index, err := s.fs.Open("index.html")
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := io.ReadAll(index)
+	index.Close()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
+}
+
 func (s *SPA) Handler() http.Handler {
 	fileServer := http.FileServer(http.FS(s.fs))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -33,27 +53,23 @@ func (s *SPA) Handler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		_, err := fs.Stat(s.fs, strings.TrimPrefix(r.URL.Path, "/"))
+		name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		if name == "" || name == "." || name == "index.html" {
+			s.serveIndex(w, r)
+			return
+		}
+		info, err := fs.Stat(s.fs, name)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			// SPA fallback: serve index.html so client-side routing works.
-			index, err := s.fs.Open("index.html")
-			if err != nil {
-				http.NotFound(w, r)
-				return
-			}
-			data, err := io.ReadAll(index)
-			index.Close()
-			if err != nil {
-				http.NotFound(w, r)
-				return
-			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			w.Write(data)
+			s.serveIndex(w, r)
 			return
 		case err != nil:
 			http.NotFound(w, r)
+			return
+		case info.IsDir():
+			// Reject directory listing; serve index.html for SPA routes.
+			s.serveIndex(w, r)
 			return
 		}
 		fileServer.ServeHTTP(w, r)
