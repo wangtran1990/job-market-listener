@@ -14,7 +14,7 @@
 - [x] Phase 6: Hardening, Test Coverage & E2E Crawl (P1–P4e & G1–G4 Sweep)
 - [x] Phase 7: Refactor Cấu trúc, Hiệu năng, Chống Race Condition & Tối ưu DB
 - [x] Phase 8: Audit & Vá Lỗi An Ninh Bảo Mật Toàn Diện
-- [ ] Phase 9: Xây dựng Bubble Tea TUI, Kiểm định, Khởi chạy Service & Hướng dẫn
+- [x] Phase 9: Xây dựng Bubble Tea TUI, Kiểm định, Khởi chạy Service & Hướng dẫn
 
 ## Nhật ký hành động (Step-by-step Action Log)
 
@@ -52,7 +52,7 @@
 | 30 | Phase 7 | Refactor Frontend sang cấu trúc feature-based (`app/`, `api/`, `components/{layout,ui}/`, `features/{dashboard,jobs,cv-match,ops}/`) & đồng bộ API contract mới | `@ts-specialist` | `frontend/src/{app,api,components,features,utils}/`; verify: `tsc --noEmit` & `vite build` PASS | `[x]` Done |
 | 31 | Phase 8 | Hardening bảo mật toàn diện: HTTP security headers, CSRF (`Origin`/`Sec-Fetch-Site`), SSRF DNS-rebinding `DialContext`, CV parser hardening, Frontend `http:`/`https:` URL allowlist, Docker hardening (`BIND_ADDR`, non-root, `cap_drop`) | `@go-specialist`, `@ts-specialist`, `@fixer` | `backend/internal/{api,crawler,cv,config}/`, `frontend/src/`, `Dockerfile`, `docker-compose.yml`, `.env.example`; verify: `go test -race` 14/14 + security tests pass, `tsc`/`vite build` pass | `[x]` Done |
 | 32 | Phase 8 | Security audit & verification sweep (`-race`, SSRF/CSRF/headers/CV/XSS tests, static secret scan, `docker compose config`) | `@reviewer`, `@db-reviewer` | Báo cáo audit bảo mật & DB: **PASS** (0 Critical/High/Medium), `store`/`llm` leaf, 1 interface `crawler.Source`, 6 bảng DB | `[x]` Done |
-| 33 | Phase 9 | Xây dựng Terminal UI bằng Go Bubble Tea (`backend/internal/tui/`) & subcommand `jml tui` đầy đủ 4 màn hình (Dashboard/Trends, Job Explorer + Detail, CV Matching, Ops Control Center) | `@go-specialist` | `backend/internal/tui/`, `backend/cmd/jml/main.go`, `backend/go.mod` | `[ ]` Pending |
-| 34 | Phase 9 | Viết & chạy kiểm thử TUI + hồi quy toàn bộ Backend (`go test -race ./...`) & Frontend (`tsc --noEmit`, `npm run build`) | `@go-specialist`, `@reviewer` | `backend/internal/tui/*_test.go`, kết quả verify toàn bộ | `[ ]` Pending |
-| 35 | Phase 9 | Build Docker image, khởi chạy service thực tế (`docker compose up -d --build`), verify health/API/Web Dashboard & kết nối `jml tui` thực tế | `@fixer` | Stack `db` + `app` healthy, bằng chứng kiểm thử E2E & TUI | `[ ]` Pending |
-| 36 | Phase 9 | Cập nhật `README.md` (hướng dẫn vận hành, `.env`, Web Dashboard, CLI & phím tắt `jml tui`) và nghiệm thu hoàn tất | `@fixer` | `README.md` hoàn chỉnh | `[ ]` Pending |
+| 33 | Phase 9 | Xây dựng Terminal UI bằng Go Bubble Tea (`backend/internal/tui/`) & subcommand `jml tui` đầy đủ 4 màn hình (Dashboard/Trends, Job Explorer + Detail, CV Matching, Ops Control Center) | `@go-specialist` | `backend/internal/tui/`, `backend/cmd/jml/main.go`, `backend/go.mod` (`bubbletea`, `bubbles`, `lipgloss`) | `[x]` Done |
+| 34 | Phase 9 | Viết & chạy kiểm thử TUI + hồi quy toàn bộ Backend (`go test -race ./...`) & Frontend (`tsc --noEmit`, `npm run build`) | `@go-specialist`, `@reviewer` | `backend/internal/tui/tui_test.go`; verify độc lập: gofmt/vet/build sạch, `go test -race` 17/17 PASS, `tsc`+`vite build` PASS, `AGENTS.md` PASS | `[x]` Done |
+| 35 | Phase 9 | Build Docker image, khởi chạy service thực tế (`docker compose up -d --build`), verify health/API/Web Dashboard & kết nối `jml tui` thực tế | `@fixer` | Stack `db`+`app` healthy (`127.0.0.1:5432`/`8080`), migrations 00001–00003 Applied, `./bin/jml` built, E2E HTTP 200/403/401 verified | `[x]` Done |
+| 36 | Phase 9 | Cập nhật `README.md` (hướng dẫn vận hành, `.env`, Web Dashboard, CLI & phím tắt `jml tui`) và nghiệm thu hoàn tất | `@fixer` | `README.md` hoàn chỉnh | `[x]` Done |

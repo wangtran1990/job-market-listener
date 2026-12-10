@@ -7,7 +7,9 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +27,7 @@ import (
 	"job-market-listener/backend/internal/runner"
 	"job-market-listener/backend/internal/scheduler"
 	"job-market-listener/backend/internal/store"
+	"job-market-listener/backend/internal/tui"
 	"job-market-listener/backend/migrations"
 )
 
@@ -47,6 +50,8 @@ func run(ctx context.Context, args []string) error {
 	switch args[0] {
 	case "serve":
 		return runServe(ctx)
+	case "tui":
+		return runTUI(ctx, args[1:])
 	case "crawl":
 		return runCrawl(ctx, args[1:])
 	case "reprocess":
@@ -54,7 +59,7 @@ func run(ctx context.Context, args []string) error {
 	case "migrate":
 		return runMigrate(ctx, args[1:])
 	case "-h", "--help", "help":
-		fmt.Println("Usage: jml <serve|crawl|reprocess|migrate> [args]")
+		fmt.Println("Usage: jml <serve|tui|crawl|reprocess|migrate> [args]")
 		return nil
 	default:
 		return fmt.Errorf("unknown subcommand %q\n%w", args[0], usageError())
@@ -62,7 +67,39 @@ func run(ctx context.Context, args []string) error {
 }
 
 func usageError() error {
-	return errors.New("usage: jml <serve|crawl|reprocess|migrate> [args]")
+	return errors.New("usage: jml <serve|tui|crawl|reprocess|migrate> [args]")
+}
+
+func runTUI(ctx context.Context, args []string) error {
+	defaultAPI := strings.TrimSpace(os.Getenv("JML_API_URL"))
+	if defaultAPI == "" {
+		port := "8080"
+		if rawPort := strings.TrimSpace(os.Getenv("PORT")); rawPort != "" {
+			if p, err := strconv.Atoi(rawPort); err == nil && p >= 1 && p <= 65535 {
+				port = strconv.Itoa(p)
+			}
+		}
+		defaultAPI = "http://127.0.0.1:" + port
+	}
+	defaultToken := strings.TrimSpace(os.Getenv("ADMIN_TOKEN"))
+
+	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
+	apiFlag := fs.String("api", defaultAPI, "JML API base URL (default JML_API_URL or http://127.0.0.1:<PORT>)")
+	tokenFlag := fs.String("token", defaultToken, "Admin bearer token (default ADMIN_TOKEN)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	apiURL := strings.TrimRight(strings.TrimSpace(*apiFlag), "/")
+	u, err := url.Parse(apiURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid --api URL %q (must be http:// or https://)", *apiFlag)
+	}
+
+	return tui.Run(ctx, tui.Options{
+		APIURL: apiURL,
+		Token:  strings.TrimSpace(*tokenFlag),
+	})
 }
 
 func runServe(ctx context.Context) error {
