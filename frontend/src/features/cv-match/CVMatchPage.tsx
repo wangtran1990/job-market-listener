@@ -19,15 +19,6 @@ const POSTED_WITHIN_OPTIONS: Array<{ label: string; value: PostedWithinDays }> =
   { label: "30 ngày", value: 30 },
 ];
 
-const EMPTY_FACETS: FacetsResponse = {
-  cities: [],
-  roles: [],
-  levels: [],
-  sources: [],
-  work_modes: [],
-  skills: [],
-};
-
 export function CVMatchPage() {
   const facets = useFacets();
   const cvMatch = useCVMatch();
@@ -46,7 +37,14 @@ export function CVMatchPage() {
     };
   }, []);
 
-  const facetsData = facets.data ?? EMPTY_FACETS;
+  const facetsData: FacetsResponse = {
+    cities: facets.data?.cities ?? [],
+    roles: facets.data?.roles ?? [],
+    levels: facets.data?.levels ?? [],
+    sources: facets.data?.sources ?? [],
+    work_modes: facets.data?.work_modes ?? [],
+    skills: facets.data?.skills ?? [],
+  };
 
   const handleRun = async () => {
     if (!file) {
@@ -99,9 +97,10 @@ export function CVMatchPage() {
     [cvMatch],
   );
 
-  const items: CVMatchItemDTO[] = data?.items.slice(0, 10) ?? [];
+  const rawItems = data?.items ?? [];
+  const items: CVMatchItemDTO[] = rawItems.slice(0, 10);
   const isSubmitting = cvMatch.isPending;
-  const isEmptyResult = cvMatch.isSuccess && data !== null && data.items.length === 0;
+  const isEmptyResult = cvMatch.isSuccess && data !== null && rawItems.length === 0;
 
   return (
     <div className="page">
@@ -135,7 +134,7 @@ export function CVMatchPage() {
                 <select
                   id="cv-posted-within"
                   className="filter-select"
-                  value={String(filters.posted_within)}
+                  value={String(filters.posted_within ?? 7)}
                   onChange={(e) =>
                     setFilters((prev) => ({
                       ...prev,
@@ -191,7 +190,7 @@ export function CVMatchPage() {
                   <option value="">Tất cả</option>
                   {facetsData.work_modes.map((wm) => (
                     <option key={wm} value={wm}>
-                      {WORK_MODE_LABELS[wm]}
+                      {WORK_MODE_LABELS[wm] ?? wm}
                     </option>
                   ))}
                 </select>

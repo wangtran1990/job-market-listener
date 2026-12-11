@@ -43,12 +43,8 @@ func (a *App) handleTrendsSummary(w http.ResponseWriter, r *http.Request) {
 		v := float64(b.JobCount-*b.PrevJobCount) / float64(*b.PrevJobCount) * 100
 		pct = &v
 	}
-	periodStr := ""
-	if !b.Period.IsZero() {
-		periodStr = b.Period.Format("2006-01-02")
-	}
 	respondJSON(w, http.StatusOK, TrendsSummaryResponse{
-		Period:           periodStr,
+		Period:           period,
 		CurrentJobs:      b.JobCount,
 		PrevJobs:         orInt64(b.PrevJobCount),
 		PctChange:        pct,
@@ -115,7 +111,7 @@ func (a *App) handleTrendsSeries(w http.ResponseWriter, r *http.Request) {
 	if period == "" {
 		period = "week"
 	}
-	from := time.Now().AddDate(0, -1, 0) // default 1 month back
+	from := defaultSeriesFrom(period, time.Now())
 	if v := r.URL.Query().Get("from"); v != "" {
 		if t, err := time.Parse("2006-01-02", v); err == nil {
 			from = t
@@ -150,6 +146,17 @@ func (a *App) handleTrendsSeries(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	respondJSON(w, http.StatusOK, TrendsSeriesResponse{Period: period, Points: out})
+}
+
+func defaultSeriesFrom(period string, now time.Time) time.Time {
+	switch period {
+	case "month":
+		return now.AddDate(0, -6, 0)
+	case "year":
+		return now.AddDate(-3, 0, 0)
+	default:
+		return now.AddDate(0, 0, -84)
+	}
 }
 
 func orInt64(p *int64) int64 {

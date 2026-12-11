@@ -20,6 +20,7 @@ export function JobTable({
   onPageChange,
   onJobClick,
 }: JobTableProps) {
+  const safeItems = items ?? [];
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
   return (
@@ -38,40 +39,54 @@ export function JobTable({
           </tr>
         </thead>
         <tbody>
-          {isLoading && items.length === 0 ? (
+          {isLoading && safeItems.length === 0 ? (
             <tr>
               <td colSpan={6} className="job-table__empty">
                 Đang tải danh sách công việc…
               </td>
             </tr>
-          ) : items.length === 0 ? (
+          ) : safeItems.length === 0 ? (
             <tr>
               <td colSpan={6} className="job-table__empty">
                 Không tìm thấy tin tuyển dụng phù hợp.
               </td>
             </tr>
           ) : (
-            items.map((job) => (
-              <tr
-                key={job.id}
-                className="job-table__row"
-                onClick={() => onJobClick(job.id)}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    onJobClick(job.id);
-                  }
-                }}
-              >
-                <td className="job-table__title-cell">
-                  <div className="job-table__title">{job.title}</div>
-                  <div className="job-table__meta">
-                    {job.role ?? ""}
-                    {job.level && job.role ? ` · ${job.level}` : (job.level ?? "")}
-                  </div>
-                </td>
+            safeItems.map((job) => {
+              const sources = job.sources ?? [];
+              const skills = job.skills ?? [];
+              const metaParts = [
+                job.role,
+                job.level,
+                sources.length > 0 ? sources.join(", ") : null,
+              ].filter(Boolean);
+
+              return (
+                <tr
+                  key={job.id}
+                  className="job-table__row"
+                  onClick={() => onJobClick(job.id)}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onJobClick(job.id);
+                    }
+                  }}
+                >
+                  <td className="job-table__title-cell">
+                    <div className="job-table__title">{job.title}</div>
+                    {metaParts.length > 0 && (
+                      <div className="job-table__meta">{metaParts.join(" · ")}</div>
+                    )}
+                    {skills.length > 0 && (
+                      <div className="job-table__meta">
+                        {skills.slice(0, 4).join(" · ")}
+                        {skills.length > 4 ? ` +${skills.length - 4}` : ""}
+                      </div>
+                    )}
+                  </td>
                 <td className="job-table__cell">{job.company}</td>
                 <td className="job-table__cell">{job.city ?? "—"}</td>
                 <td className="job-table__cell">
@@ -102,7 +117,8 @@ export function JobTable({
                   </button>
                 </td>
               </tr>
-            ))
+              );
+            })
           )}
         </tbody>
       </table>

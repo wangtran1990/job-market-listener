@@ -65,7 +65,7 @@ func TestCrawlRunnerStartBeforeCrawlAndFinishDefer(t *testing.T) {
 	r.listSrcFn = func(ctx context.Context) ([]store.SourceConfig, error) {
 		return []store.SourceConfig{
 			{Source: "itviec", Enabled: true},
-			{Source: "topcv", Enabled: false},
+			{Source: "topdev", Enabled: false},
 		}, nil
 	}
 	r.startRunFn = func(ctx context.Context, source string) (int64, error) {

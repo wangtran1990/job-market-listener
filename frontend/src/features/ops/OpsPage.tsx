@@ -30,9 +30,10 @@ export function OpsPage() {
   const triggerCrawl = useTriggerCrawl();
   const retryDead = useRetryDead();
 
-  const runs = runsQuery.data;
+  const runs = runsQuery.data ?? [];
   const pipeline = pipelineQuery.data;
-  const sources = sourcesQuery.data;
+  const sources = sourcesQuery.data ?? [];
+  const llmUsage = pipelineQuery.data?.llm_usage ?? [];
 
   const adminError = runsQuery.error ?? pipelineQuery.error ?? sourcesQuery.error;
   const isUnauthorized = adminError instanceof APIError && adminError.status === 401;
@@ -258,10 +259,10 @@ export function OpsPage() {
             </div>
           ) : sourcesQuery.isLoading ? (
             <div className="ops-runs__empty">Đang tải danh sách nguồn…</div>
-          ) : (sources ?? []).length === 0 ? (
+          ) : sources.length === 0 ? (
             <div className="ops-runs__empty">Chưa có cấu hình nguồn dữ liệu.</div>
           ) : (
-            (sources ?? []).map((s) => <SourceToggle key={s.source} source={s} />)
+            sources.map((s) => <SourceToggle key={s.source} source={s} />)
           )}
         </div>
       </div>
@@ -288,7 +289,7 @@ export function OpsPage() {
               </tr>
             </thead>
             <tbody>
-              {(runs ?? []).map((r) => (
+              {runs.map((r) => (
                 <tr key={r.id} className="ops-runs__row">
                   <td data-label="#" className="ops-runs__id">
                     #{r.id}
@@ -302,7 +303,7 @@ export function OpsPage() {
                     </span>
                   </td>
                   <td data-label="Bắt đầu" className="ops-runs__cell">
-                    {r.started_at.slice(0, 16)}
+                    {r.started_at?.slice(0, 16) ?? "—"}
                   </td>
                   <td data-label="Đã lấy" className="ops-runs__cell">
                     {r.fetched_count}
@@ -340,7 +341,7 @@ export function OpsPage() {
                     Đang tải lịch sử crawl…
                   </td>
                 </tr>
-              ) : (runs?.length ?? 0) === 0 ? (
+              ) : runs.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="ops-runs__empty">
                     Chưa có lịch sử crawl.
@@ -376,7 +377,7 @@ export function OpsPage() {
               </tr>
             </thead>
             <tbody>
-              {(pipeline?.llm_usage ?? []).map((u) => (
+              {llmUsage.map((u) => (
                 <tr
                   key={`${u.day}-${u.purpose}-${u.model}`}
                   className="ops-llm__row"
@@ -419,7 +420,7 @@ export function OpsPage() {
                     Đang tải dữ liệu sử dụng LLM…
                   </td>
                 </tr>
-              ) : (pipeline?.llm_usage?.length ?? 0) === 0 ? (
+              ) : llmUsage.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="ops-llm__empty">
                     Chưa có dữ liệu sử dụng LLM.

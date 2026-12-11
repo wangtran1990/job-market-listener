@@ -100,7 +100,7 @@ func TestCrawlRunsAndSources(t *testing.T) {
 	}
 
 	srcs, err := st.ListSources(ctx)
-	if err != nil || len(srcs) < 4 {
+	if err != nil || len(srcs) < 3 {
 		t.Fatalf("list sources: %d %v", len(srcs), err)
 	}
 	if err := st.SetSourceEnabled(ctx, "topdev", false); err != nil {
@@ -271,7 +271,7 @@ func TestCanonicalCRUDAndQueries(t *testing.T) {
 	}
 
 	id1 := mk("Senior Go Developer", "TechCorp", "backend", "senior", "Hanoi", "onsite", 20_000_000, 30_000_000, []string{"go", "sql"}, []string{"itviec"})
-	mk("Frontend React Dev", "WebCo", "frontend", "mid", "HCMC", "remote", 15_000_000, 25_000_000, []string{"react"}, []string{"topcv"})
+	mk("Frontend React Dev", "WebCo", "frontend", "mid", "HCMC", "remote", 15_000_000, 25_000_000, []string{"react"}, []string{"vietnamworks"})
 	mk("Data Engineer", "DataCo", "data", "junior", "Hanoi", "hybrid", 10_000_000, 18_000_000, []string{"python", "sql"}, []string{"topdev"})
 
 	det, links, err := st.GetJobDetail(ctx, id1)
@@ -318,7 +318,7 @@ func TestCanonicalCRUDAndQueries(t *testing.T) {
 		{Level: "mid"},
 		{City: "Hanoi"},
 		{WorkMode: "remote"},
-		{Source: "topcv"},
+		{Source: "vietnamworks"},
 		{Skill: "sql"},
 		{SalaryMinVND: int64ptr(25_000_000)},
 		{PostedWithinDays: 7},
@@ -337,7 +337,7 @@ func TestCanonicalCRUDAndQueries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("facets: %v", err)
 	}
-	if len(facets.Cities) == 0 || len(facets.Roles) == 0 || len(facets.Skills) == 0 || len(facets.Sources) < 4 {
+	if len(facets.Cities) == 0 || len(facets.Roles) == 0 || len(facets.Skills) == 0 || len(facets.Sources) < 3 {
 		t.Fatalf("facets incomplete: %+v", facets)
 	}
 

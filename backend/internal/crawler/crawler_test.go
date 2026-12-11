@@ -33,8 +33,8 @@ func TestNormalizeURL(t *testing.T) {
 		},
 		{
 			name: "strip all utm params",
-			in:   "https://topcv.vn/tim-viec-lam/x?utm_medium=email&utm_source=newsletter&utm_campaign=x&id=5",
-			want: "https://topcv.vn/tim-viec-lam/x?id=5",
+			in:   "https://vietnamworks.com/tim-viec-lam/x?utm_medium=email&utm_source=newsletter&utm_campaign=x&id=5",
+			want: "https://vietnamworks.com/tim-viec-lam/x?id=5",
 		},
 		{
 			name: "preserve root path slash",

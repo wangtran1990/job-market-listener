@@ -208,17 +208,20 @@ type CVMatchFilter struct {
 }
 
 type CVMatchCandidate struct {
-	ID           int64
-	Title        string
-	CompanyRaw   string
-	City         *string
-	WorkMode     *string
-	Level        *string
-	Role         *string
-	Skills       []string
-	SalaryMinVND *int64
-	SalaryMaxVND *int64
-	PostedAt     *time.Time
-	VectorSim    float32
-	SourceLinks  []SourceLink
+	ID               int64
+	Title            string
+	CompanyRaw       string
+	City             *string
+	WorkMode         *string
+	Level            *string
+	Role             *string
+	Skills           []string
+	SalaryNegotiable bool
+	SalaryMinVND     *int64
+	SalaryMaxVND     *int64
+	Sources          []string
+	PostedAt         *time.Time
+	LastSeenAt       time.Time
+	VectorSim        float32
+	SourceLinks      []SourceLink
 }

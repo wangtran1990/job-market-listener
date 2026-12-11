@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/bubbles/key"
@@ -69,6 +70,7 @@ const (
 
 	healthPollInterval = 30 * time.Second
 	toastDuration      = 4 * time.Second
+	clipboardTimeout   = 2 * time.Second
 )
 
 // Options configures the TUI session.
@@ -94,13 +96,17 @@ type cvElapsedTickMsg struct{}
 
 type opsPollTickMsg struct{}
 
-// Run starts the Bubble Tea program on the alternate screen with mouse support.
+type clipboardResultMsg struct {
+	url    string
+	copied bool
+}
+
+// Run starts the Bubble Tea program on the alternate screen.
 func Run(ctx context.Context, opts Options) error {
 	m := NewApp(opts)
 	p := tea.NewProgram(
 		m,
 		tea.WithAltScreen(),
-		tea.WithMouseCellMotion(),
 		tea.WithContext(ctx),
 	)
 	_, err := p.Run()
@@ -128,12 +134,13 @@ type AppModel struct {
 	adminStatus   adminState
 
 	// Global background activity indicators
-	cvMatching     bool
-	cvMatchStart   time.Time
-	cvElapsedSec   int
-	crawlActive    bool
-	opsAutoPoll    bool
-	opsPollPending bool
+	cvMatching      bool
+	cvMatchStart    time.Time
+	cvElapsedSec    int
+	crawlActive     bool
+	opsAutoPoll     bool
+	opsAutoPollAuto bool
+	opsPollPending  bool
 
 	// Toast notification
 	toastID   int64
@@ -185,7 +192,7 @@ func NewAppWithClient(client *Client, opts Options) *AppModel {
 		help:               hm,
 		spin:               sp,
 		width:              120,
-		height:             36,
+		height:             35,
 		activeTab:          TabDashboard,
 		mode:               ModeNormal,
 		modal:              ModalNone,
@@ -199,6 +206,7 @@ func NewAppWithClient(client *Client, opts Options) *AppModel {
 		ops:                newOpsState(),
 	}
 	m.syncKeyMapContext()
+	m.resizeComponents()
 	return m
 }
 
@@ -239,42 +247,62 @@ func (m *AppModel) setToast(level toastLevel, msg string) tea.Cmd {
 	m.toastID++
 	id := m.toastID
 	m.toastKind = level
-	m.toastText = msg
+	m.toastText = strings.ReplaceAll(strings.ReplaceAll(msg, "\r", ""), "\n", " ")
 	return tea.Tick(toastDuration, func(time.Time) tea.Msg {
 		return toastClearMsg{id: id}
 	})
 }
 
+func sanitizeControlChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' || r == '\x1b' || unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 func (m *AppModel) openURL(raw string) tea.Cmd {
-	if !IsSafeExternalURL(raw) {
+	clean := sanitizeControlChars(strings.TrimSpace(raw))
+	if !IsSafeExternalURL(clean) {
 		return m.setToast(toastWarn, "URL không hợp lệ hoặc không an toàn (chỉ hỗ trợ http/https)")
 	}
-	cmd := exec.Command("xdg-open", raw)
+	cmd := exec.Command("xdg-open", clean)
 	if err := cmd.Start(); err != nil {
-		return m.setToast(toastInfo, "Mở thủ công: "+Truncate(raw, max(20, m.width-20)))
+		return m.setToast(toastInfo, "Mở thủ công: "+TruncateANSI(clean, max(20, m.width-20)))
 	}
 	go func() { _ = cmd.Wait() }()
-	return m.setToast(toastSuccess, "Đã mở liên kết: "+Truncate(raw, max(20, m.width-24)))
+	return m.setToast(toastSuccess, "Đã mở liên kết: "+TruncateANSI(clean, max(20, m.width-24)))
 }
 
 func (m *AppModel) copyOrShowURL(raw string) tea.Cmd {
-	if !IsSafeExternalURL(raw) {
+	clean := sanitizeControlChars(strings.TrimSpace(raw))
+	if !IsSafeExternalURL(clean) {
 		return m.setToast(toastWarn, "Không có URL hợp lệ để sao chép")
 	}
-	for _, tool := range [][]string{
-		{"wl-copy"},
-		{"xclip", "-selection", "clipboard"},
-		{"xsel", "--clipboard", "--input"},
-	} {
-		if path, err := exec.LookPath(tool[0]); err == nil {
-			cmd := exec.Command(path, tool[1:]...)
-			cmd.Stdin = strings.NewReader(raw)
-			if err := cmd.Run(); err == nil {
-				return m.setToast(toastSuccess, "Đã chép URL: "+Truncate(raw, max(20, m.width-20)))
+	return func() tea.Msg {
+		for _, tool := range [][]string{
+			{"wl-copy"},
+			{"xclip", "-selection", "clipboard"},
+			{"xsel", "--clipboard", "--input"},
+		} {
+			path, err := exec.LookPath(tool[0])
+			if err != nil {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), clipboardTimeout)
+			cmd := exec.CommandContext(ctx, path, tool[1:]...)
+			cmd.Stdin = strings.NewReader(clean)
+			cmd.Stdout = nil
+			cmd.Stderr = nil
+			err = cmd.Run()
+			cancel()
+			if err == nil {
+				return clipboardResultMsg{url: clean, copied: true}
 			}
 		}
+		return clipboardResultMsg{url: clean, copied: false}
 	}
-	return m.setToast(toastInfo, "URL: "+raw)
 }
 
 func (m *AppModel) switchTab(tab TabID) tea.Cmd {
@@ -291,17 +319,25 @@ func (m *AppModel) switchTab(tab TabID) tea.Cmd {
 			return m.dashboard.loadAllCmd(m.client)
 		}
 	case TabJobs:
+		m.jobs.resize(m.contentWidth(), m.contentHeight())
 		if !m.jobs.loaded && !m.jobs.loading {
 			return m.jobs.fetchCmd(m.client)
 		}
 	case TabCVMatch:
+		m.cvMatch.resize(m.contentWidth(), m.contentHeight())
 		if len(m.cvMatch.suggestions) == 0 {
 			return m.cvMatch.discoverRecentCmd()
 		}
 	case TabOps:
-		if !m.ops.loaded && !m.ops.loading {
-			return m.ops.loadAllCmd(m.client)
+		m.ops.syncLayout(m.adminStatus, m.client.HasToken())
+		var cmds []tea.Cmd
+		if m.client.HasToken() && !m.ops.loaded && !m.ops.loading {
+			cmds = append(cmds, m.ops.loadAllCmd(m.client))
 		}
+		if m.opsAutoPoll || m.crawlActive {
+			cmds = append(cmds, m.ensureOpsPoll())
+		}
+		return tea.Batch(cmds...)
 	}
 	return nil
 }
@@ -311,26 +347,30 @@ func (m *AppModel) contentWidth() int {
 }
 
 func (m *AppModel) contentHeight() int {
-	// Header(1) + TabBar(2) + Toast(1) + Footer(1) = 5 lines chrome
-	return max(8, m.height-5)
+	// Line 1: Header + Line 2: TabBar + Line 3: Divider + Line H-1: Toast + Line H: Footer = 5 chrome lines
+	return max(1, m.height-5)
 }
 
 func (m *AppModel) resizeComponents() {
 	cw := m.contentWidth()
 	ch := m.contentHeight()
-	m.help.Width = max(20, m.width-2)
 
-	modalW := max(44, min(cw-4, 96))
-	modalH := max(10, ch-4)
-	m.helpViewport.Width = modalW - 6
-	m.helpViewport.Height = modalH - 4
-	m.jobDetailViewport.Width = modalW - 6
-	m.jobDetailViewport.Height = modalH - 5
-	m.crawlErrorViewport.Width = modalW - 6
-	m.crawlErrorViewport.Height = modalH - 5
+	modalW := min(max(40, m.width-2), max(44, min(cw-4, 96)))
+	modalH := min(max(8, m.height-2), max(10, ch))
+	modalInnerW := max(20, modalW-6)
+
+	m.help.Width = modalInnerW
+	m.helpViewport.Width = modalInnerW
+	m.helpViewport.Height = max(4, modalH-5)
+	m.jobDetailViewport.Width = modalInnerW
+	m.jobDetailViewport.Height = max(4, modalH-5)
+	m.crawlErrorViewport.Width = modalInnerW
+	m.crawlErrorViewport.Height = max(4, modalH-5)
 
 	m.jobs.resize(cw, ch)
 	m.cvMatch.resize(cw, ch)
+	m.ops.lastAdm = m.adminStatus
+	m.ops.lastHasToken = m.client.HasToken()
 	m.ops.resize(cw, ch)
 }
 
@@ -355,6 +395,12 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.toastText = ""
 		}
 		return m, nil
+
+	case clipboardResultMsg:
+		if msg.copied {
+			return m, m.setToast(toastSuccess, "Đã chép URL: "+TruncateANSI(msg.url, max(20, m.width-20)))
+		}
+		return m, m.setToast(toastInfo, "URL: "+msg.url)
 
 	case healthTickMsg:
 		return m, tea.Batch(m.fetchHealthCmd(), m.scheduleHealthPoll())
@@ -437,6 +483,10 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.cvMatch.result = &msg.resp
 		m.cvMatch.selectedIdx = 0
+		m.cvMatch.clampSelectedIdx()
+		if len(msg.resp.Items) > 0 {
+			m.cvMatch.focus = cvFocusList
+		}
 		m.cvMatch.syncDetailViewport()
 		return m, m.setToast(toastSuccess, fmt.Sprintf("Đối chiếu xong: %d job phù hợp nhất", len(msg.resp.Items)))
 
@@ -448,9 +498,11 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sourcePatchedMsg:
 		if msg.err != nil {
 			m.classifyAdminErr(msg.err)
+			m.ops.syncLayout(m.adminStatus, m.client.HasToken())
 			return m, m.setToast(toastError, "Cập nhật nguồn thất bại: "+msg.err.Error())
 		}
 		m.adminStatus = adminOK
+		m.ops.syncLayout(m.adminStatus, m.client.HasToken())
 		for i := range m.ops.sources {
 			if m.ops.sources[i].Source == msg.updated.Source {
 				m.ops.sources[i] = msg.updated
@@ -465,6 +517,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case crawlTriggeredMsg:
 		if msg.err != nil {
 			m.classifyAdminErr(msg.err)
+			m.ops.syncLayout(m.adminStatus, m.client.HasToken())
 			if IsConflict(msg.err) {
 				m.crawlActive = true
 				return m, tea.Batch(
@@ -477,6 +530,8 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.adminStatus = adminOK
 		m.crawlActive = true
 		m.opsAutoPoll = true
+		m.opsAutoPollAuto = true
+		m.ops.syncLayout(m.adminStatus, m.client.HasToken())
 		return m, tea.Batch(
 			m.setToast(toastSuccess, fmt.Sprintf("Đã khởi chạy crawl (%s)", strings.Join(msg.resp.Sources, ", "))),
 			m.ops.loadAllCmd(m.client),
@@ -486,9 +541,11 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case retryDeadDoneMsg:
 		if msg.err != nil {
 			m.classifyAdminErr(msg.err)
+			m.ops.syncLayout(m.adminStatus, m.client.HasToken())
 			return m, m.setToast(toastError, "Retry dead thất bại: "+msg.err.Error())
 		}
 		m.adminStatus = adminOK
+		m.ops.syncLayout(m.adminStatus, m.client.HasToken())
 		return m, tea.Batch(
 			m.setToast(toastSuccess, fmt.Sprintf("Đã đưa %d tin dead về pending", msg.retried)),
 			m.ops.loadAllCmd(m.client),
@@ -534,9 +591,19 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.updateActiveTab(msg)
 	}
 
-	// Non-key messages (e.g. filepicker readDirMsg) must reach active tab when needed
+	// Non-key messages (e.g. cursor.BlinkMsg, filepicker readDirMsg) must reach active inputs.
+	if m.mode == ModeInput {
+		switch m.activeTab {
+		case TabJobs:
+			return m, m.jobs.updateNonKey(msg)
+		case TabCVMatch:
+			return m, m.cvMatch.updateNonKey(msg)
+		case TabOps:
+			return m, m.ops.updateNonKey(msg)
+		}
+	}
 	if m.activeTab == TabCVMatch && m.cvMatch.pickingFile {
-		return m, m.cvMatch.updateFilePickerMsg(msg, m)
+		return m, m.cvMatch.updateNonKey(msg)
 	}
 	return m, nil
 }
@@ -593,15 +660,16 @@ func (m *AppModel) openHelpModal() {
 	m.mode = ModeModal
 	m.syncKeyMapContext()
 	m.help.ShowAll = true
+	modalInnerW := max(20, m.helpViewport.Width)
+	m.help.Width = modalInnerW
 	content := strings.Join([]string{
 		StyleTitle.Render("HƯỚNG DẪN PHÍM TẮT JML TUI"),
 		"",
 		m.help.FullHelpView(m.keys.FullHelp()),
 		"",
 		StyleMuted.Render("Ghi chú chế độ nhập liệu:"),
-		"  • Khi gõ tìm kiếm (/), đường dẫn CV (e), token (t) hoặc chọn file (Ctrl+O),",
-		"    tất cả phím ký tự đi thẳng vào ô nhập; nhấn Esc để quay lại điều hướng.",
-		"  • Ctrl+C luôn thoát an toàn ở mọi màn hình.",
+		WrapText("  • Khi gõ tìm kiếm (/), đường dẫn CV (e), token (t) hoặc chọn file (Ctrl+O), tất cả phím ký tự đi thẳng vào ô nhập; nhấn Esc để quay lại điều hướng.", modalInnerW),
+		WrapText("  • Ctrl+C luôn thoát an toàn ở mọi màn hình.", modalInnerW),
 	}, "\n")
 	m.helpViewport.SetContent(content)
 	m.helpViewport.GotoTop()
@@ -635,7 +703,7 @@ func (m *AppModel) openCrawlErrorModal(run CrawlRunDTO) {
 	header := fmt.Sprintf("Crawl Run #%d · %s · %s\nBắt đầu: %s\nFetched: %d | New: %d | Updated: %d | Skipped: %d | Failed: %d\n\n",
 		run.ID, run.Source, run.Status, run.StartedAt.Format("2006-01-02 15:04:05"),
 		run.FetchedCount, run.NewCount, run.UpdatedCount, run.SkippedCount, run.FailedCount)
-	m.crawlErrorViewport.SetContent(header + WrapText(errText, max(30, m.crawlErrorViewport.Width)))
+	m.crawlErrorViewport.SetContent(header + WrapText(errText, max(24, m.crawlErrorViewport.Width)))
 	m.crawlErrorViewport.GotoTop()
 }
 
@@ -727,6 +795,10 @@ func (m *AppModel) handleOpsLoaded(msg opsLoadedMsg) tea.Cmd {
 	if msg.err != nil {
 		m.ops.lastErr = msg.err.Error()
 		m.classifyAdminErr(msg.err)
+		m.ops.syncLayout(m.adminStatus, m.client.HasToken())
+		if IsUnauthorized(msg.err) && !m.client.HasToken() {
+			return nil
+		}
 		return m.setToast(toastError, "Lỗi Ops: "+msg.err.Error())
 	}
 	m.ops.lastErr = ""
@@ -735,6 +807,7 @@ func (m *AppModel) handleOpsLoaded(msg opsLoadedMsg) tea.Cmd {
 	m.ops.pipeline = msg.pipeline
 	m.ops.sources = msg.sources
 	m.ops.runs = msg.runs
+	m.ops.syncLayout(m.adminStatus, m.client.HasToken())
 	m.ops.syncTables()
 
 	running := false
@@ -750,51 +823,98 @@ func (m *AppModel) handleOpsLoaded(msg opsLoadedMsg) tea.Cmd {
 	m.crawlActive = running
 	if running && !m.opsAutoPoll {
 		m.opsAutoPoll = true
+		m.opsAutoPollAuto = true
+	} else if !running && msg.pipeline.Pending == 0 && msg.pipeline.Processing == 0 && m.opsAutoPoll && m.opsAutoPollAuto {
+		m.opsAutoPoll = false
+		m.opsAutoPollAuto = false
 	}
 	return m.ensureOpsPoll()
 }
 
-// View renders the full terminal UI.
+// View renders the full terminal UI while strictly enforcing frame width & height budgets.
 func (m *AppModel) View() string {
-	if m.width < minTermWidth || m.height < minTermHeight {
-		warn := StyleModal.Render(
+	w := max(1, m.width)
+	h := max(1, m.height)
+
+	if w < minTermWidth || h < minTermHeight {
+		warn := StyleModal.MaxWidth(w).Render(
 			StyleWarning.Render("⚠ Cửa sổ terminal quá nhỏ") + "\n\n" +
-				fmt.Sprintf("Kích thước hiện tại: %dx%d\nYêu cầu tối thiểu:   %dx%d\n\nVui lòng phóng to terminal để sử dụng JML TUI.\n(Nhấn Ctrl+C hoặc q để thoát)",
+				fmt.Sprintf("Hiện tại: %dx%d\nTối thiểu: %dx%d\n\nPhóng to terminal để dùng JML TUI.\n(Ctrl+C hoặc q thoát)",
 					m.width, m.height, minTermWidth, minTermHeight),
 		)
-		return lipgloss.Place(max(1, m.width), max(1, m.height), lipgloss.Center, lipgloss.Center, warn)
+		placed := lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, warn)
+		return fitFrame(placed, w, h)
 	}
 
 	if m.mode == ModeModal && m.modal != ModalNone {
-		return m.renderModalOverlay()
+		return fitFrame(m.renderModalOverlay(), w, h)
 	}
 
-	header := m.renderHeader()
-	tabs := m.renderTabBar()
-	body := m.renderBody()
-	toast := m.renderToastBar()
-	footer := m.renderFooter()
+	header := TruncateANSI(m.renderHeader(), w)
+	tabs := TruncateANSI(m.renderTabBar(), w)
+	divider := lipgloss.NewStyle().Foreground(ColorBorder).Render(strings.Repeat("─", w))
 
-	return lipgloss.JoinVertical(lipgloss.Left, header, tabs, body, toast, footer)
+	bodyH := m.contentHeight()
+	bodyLines := m.renderBodyLines(bodyH)
+
+	toast := TruncateANSI(m.renderToastBar(), w)
+	footer := TruncateANSI(m.renderFooter(), w)
+
+	frame := make([]string, 0, h)
+	frame = append(frame, header, tabs, divider)
+	frame = append(frame, bodyLines...)
+	frame = append(frame, toast, footer)
+	return fitFrame(strings.Join(frame, "\n"), w, h)
+}
+
+func fitFrame(rendered string, width, height int) string {
+	lines := strings.Split(rendered, "\n")
+	out := make([]string, height)
+	for i := 0; i < height; i++ {
+		if i < len(lines) {
+			out[i] = TruncateANSI(strings.ReplaceAll(lines[i], "\r", ""), width)
+		} else {
+			out[i] = ""
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func (m *AppModel) renderHeader() string {
-	brand := StyleBrand.Render("◆ JML") + StyleDim.Render(" · Vietnam IT Job Market")
+	brand := StyleBrand.Render("◆ JML")
+	if m.width >= 96 {
+		brand += StyleDim.Render(" · Vietnam IT Job Market")
+	}
 
 	var bgParts []string
 	if m.cvMatching {
-		bgParts = append(bgParts, RenderBadge(fmt.Sprintf("%s CV Match %ds", m.spin.View(), m.cvElapsedSec), ColorBg, ColorCyan))
+		bgParts = append(bgParts, RenderBadge(fmt.Sprintf("%s CV %ds", m.spin.View(), m.cvElapsedSec), ColorBg, ColorCyan))
 	}
 	if m.crawlActive {
-		bgParts = append(bgParts, RenderBadge(fmt.Sprintf("%s Đang Crawl/Xử lý", m.spin.View()), ColorBg, ColorPrimary))
+		lbl := "Đang Crawl/Xử lý"
+		if m.width < 90 {
+			lbl = "Crawling"
+		}
+		bgParts = append(bgParts, RenderBadge(fmt.Sprintf("%s %s", m.spin.View(), lbl), ColorBg, ColorPrimary))
 	}
 
-	healthBadge := RenderBadge("● Đang kiểm tra", ColorTextMuted, ColorSurfaceElev)
+	healthBadge := RenderBadge("● Check", ColorTextMuted, ColorSurfaceElev)
+	if m.width >= 90 && !m.healthChecked {
+		healthBadge = RenderBadge("● Đang kiểm tra", ColorTextMuted, ColorSurfaceElev)
+	}
 	if m.healthChecked {
 		if m.healthy {
-			healthBadge = RenderBadge("● API Online", ColorBg, ColorSuccess)
+			if m.width < 90 {
+				healthBadge = RenderBadge("● Online", ColorBg, ColorSuccess)
+			} else {
+				healthBadge = RenderBadge("● API Online", ColorBg, ColorSuccess)
+			}
 		} else {
-			healthBadge = RenderBadge("● API Offline", ColorBg, ColorDanger)
+			if m.width < 90 {
+				healthBadge = RenderBadge("● Offline", ColorBg, ColorDanger)
+			} else {
+				healthBadge = RenderBadge("● API Offline", ColorBg, ColorDanger)
+			}
 		}
 	}
 
@@ -803,76 +923,118 @@ func (m *AppModel) renderHeader() string {
 	case adminOK:
 		admBadge = RenderBadge("🔒 Admin", ColorSuccess, ColorSurfaceElev)
 	case adminUnauthorized:
-		admBadge = RenderBadge("🔑 Token sai (401)", ColorBg, ColorWarning)
+		if m.width < 90 {
+			admBadge = RenderBadge("🔑 401", ColorBg, ColorWarning)
+		} else {
+			admBadge = RenderBadge("🔑 Token sai (401)", ColorBg, ColorWarning)
+		}
 	case adminDisabled:
-		admBadge = RenderBadge("⊘ Admin Disabled 503", ColorBg, ColorDanger)
+		if m.width < 90 {
+			admBadge = RenderBadge("⊘ 503", ColorBg, ColorDanger)
+		} else {
+			admBadge = RenderBadge("⊘ Admin Disabled 503", ColorBg, ColorDanger)
+		}
 	default:
-		admBadge = RenderBadge("🔑 Chưa nhập Token", ColorTextMuted, ColorSurfaceElev)
+		if m.width < 90 {
+			admBadge = RenderBadge("🔑 No Token", ColorTextMuted, ColorSurfaceElev)
+		} else {
+			admBadge = RenderBadge("🔑 Chưa nhập Token", ColorTextMuted, ColorSurfaceElev)
+		}
 	}
 
 	right := strings.Join(append(bgParts, healthBadge, admBadge), " ")
-	gap := max(1, m.width-lipgloss.Width(brand)-lipgloss.Width(right)-2)
-	line := brand + strings.Repeat(" ", gap) + right
-	return StyleHeader.Width(m.width).Render(line)
+	left := " " + brand
+	rightPadded := right + " "
+	gap := m.width - lipgloss.Width(left) - lipgloss.Width(rightPadded)
+	if gap < 1 {
+		// Drop subtitle / compact right side if still too wide
+		return TruncateANSI(left+" "+rightPadded, m.width)
+	}
+	return left + strings.Repeat(" ", gap) + rightPadded
 }
 
 func (m *AppModel) renderTabBar() string {
-	labels := []struct {
-		id    TabID
-		label string
-	}{
-		{TabDashboard, "[1] Tổng quan"},
-		{TabJobs, "[2] Khám phá Job"},
-		{TabCVMatch, "[3] Đối chiếu CV"},
-		{TabOps, "[4] Vận hành (Ops)"},
+	type tabDef struct {
+		id      TabID
+		full    string
+		compact string
 	}
-	parts := make([]string, len(labels))
-	for i, t := range labels {
+	defs := []tabDef{
+		{TabDashboard, "[1] Tổng quan", "[1] Tổng quan"},
+		{TabJobs, "[2] Khám phá Job", "[2] Jobs"},
+		{TabCVMatch, "[3] Đối chiếu CV", "[3] CV Match"},
+		{TabOps, "[4] Vận hành (Ops)", "[4] Ops"},
+	}
+
+	compact := m.width < 95
+	parts := make([]string, len(defs))
+	for i, t := range defs {
+		lbl := t.full
+		if compact {
+			lbl = t.compact
+		}
 		if t.id == m.activeTab {
-			parts[i] = StyleTabActive.Render(t.label)
+			parts[i] = StyleTabActive.Render(lbl)
 		} else {
-			parts[i] = StyleTabInactive.Render(t.label)
+			parts[i] = StyleTabInactive.Render(lbl)
 		}
 	}
-	row := strings.Join(parts, " ")
+	row := " " + strings.Join(parts, " ")
 	modeTag := ""
 	switch m.mode {
 	case ModeInput:
-		modeTag = RenderBadge("INPUT (Esc thoát)", ColorBg, ColorWarning)
+		if m.width < 88 {
+			modeTag = RenderBadge("INPUT", ColorBg, ColorWarning)
+		} else {
+			modeTag = RenderBadge("INPUT (Esc thoát)", ColorBg, ColorWarning)
+		}
 	case ModeModal:
-		modeTag = RenderBadge("MODAL (Esc đóng)", ColorBg, ColorCyan)
+		if m.width < 88 {
+			modeTag = RenderBadge("MODAL", ColorBg, ColorCyan)
+		} else {
+			modeTag = RenderBadge("MODAL (Esc đóng)", ColorBg, ColorCyan)
+		}
 	}
 	if modeTag != "" {
-		gap := max(1, m.width-lipgloss.Width(row)-lipgloss.Width(modeTag)-2)
+		gap := m.width - lipgloss.Width(row) - lipgloss.Width(modeTag) - 1
+		if gap < 1 {
+			gap = 1
+		}
 		row = row + strings.Repeat(" ", gap) + modeTag
 	}
-	return StyleTabBar.Width(m.width).Render(row)
+	return StyleTabBar.Render(row)
 }
 
-func (m *AppModel) renderBody() string {
+func (m *AppModel) renderBodyLines(bodyH int) []string {
 	cw := m.contentWidth()
-	ch := m.contentHeight()
 	var content string
 	switch m.activeTab {
 	case TabDashboard:
-		content = m.dashboard.view(cw, ch)
+		content = m.dashboard.view(cw, bodyH)
 	case TabJobs:
-		content = m.jobs.view(cw, ch)
+		content = m.jobs.view(cw, bodyH)
 	case TabCVMatch:
-		content = m.cvMatch.view(cw, ch, m.cvMatching, m.cvElapsedSec)
+		content = m.cvMatch.view(cw, bodyH, m.cvMatching, m.cvElapsedSec)
 	case TabOps:
-		content = m.ops.view(cw, ch, m.adminStatus, m.crawlActive, m.opsAutoPoll, m.client.HasToken())
+		content = m.ops.view(cw, bodyH, m.adminStatus, m.crawlActive, m.opsAutoPoll, m.client.HasToken())
 	}
-	return lipgloss.NewStyle().
-		Width(m.width).
-		Height(ch).
-		Padding(0, 1).
-		Render(content)
+
+	rawLines := strings.Split(content, "\n")
+	out := make([]string, bodyH)
+	for i := 0; i < bodyH; i++ {
+		if i < len(rawLines) {
+			line := " " + TruncateANSI(strings.ReplaceAll(rawLines[i], "\r", ""), cw)
+			out[i] = TruncateANSI(line, m.width)
+		} else {
+			out[i] = ""
+		}
+	}
+	return out
 }
 
 func (m *AppModel) renderToastBar() string {
 	if m.toastText == "" {
-		return StyleDim.Width(m.width).Padding(0, 1).Render("API: " + m.client.BaseURL())
+		return " " + StyleDim.Render("API: "+m.client.BaseURL())
 	}
 	var st lipgloss.Style
 	prefix := "ℹ "
@@ -889,19 +1051,24 @@ func (m *AppModel) renderToastBar() string {
 	default:
 		st = StyleSubtitle
 	}
-	return st.Width(m.width).Padding(0, 1).Render(Truncate(prefix+m.toastText, max(10, m.width-2)))
+	return " " + st.Render(TruncateANSI(prefix+m.toastText, max(10, m.width-2)))
 }
 
 func (m *AppModel) renderFooter() string {
 	m.syncKeyMapContext()
 	m.help.ShowAll = false
-	return StyleFooter.Width(m.width).Render(m.help.View(m.keys))
+	m.help.Width = max(20, m.width-2)
+	rendered := m.help.View(m.keys)
+	firstLine := strings.Split(rendered, "\n")[0]
+	return " " + StyleFooter.Render(firstLine)
 }
 
 func (m *AppModel) renderModalOverlay() string {
 	cw := m.contentWidth()
 	ch := m.contentHeight()
-	modalW := max(44, min(cw-4, 96))
+	modalW := min(max(40, m.width-2), max(44, min(cw-4, 96)))
+	modalH := min(max(8, m.height-2), max(10, ch))
+	innerW := max(20, modalW-6)
 
 	var title string
 	var body string
@@ -924,11 +1091,18 @@ func (m *AppModel) renderModalOverlay() string {
 		body = "\nHệ thống sẽ gọi POST /api/crawl/trigger cho tất cả nguồn đang bật.\n" +
 			"Tiến trình chạy nền bất đồng bộ (202 Accepted).\n\n" +
 			StyleSuccess.Render("[y / Enter]") + " Bắt đầu crawl    " + StyleDanger.Render("[n / Esc]") + " Hủy"
-		box := StyleModal.Width(min(72, modalW)).Render(title + "\n" + body)
+		boxW := min(72, modalW)
+		box := StyleModal.Width(boxW - 2).MaxWidth(boxW).MaxHeight(modalH).Render(TruncateANSI(title, boxW-6) + "\n" + body)
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
 	}
 
-	box := StyleModal.Width(modalW).Height(min(m.height-4, ch)).Render(title + "\n" + strings.Repeat("─", max(10, modalW-6)) + "\n" + body)
+	content := TruncateANSI(title, innerW) + "\n" + strings.Repeat("─", innerW) + "\n" + body
+	box := StyleModal.
+		Width(modalW - 2).
+		MaxWidth(modalW).
+		Height(modalH - 2).
+		MaxHeight(modalH).
+		Render(content)
 	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
 }
 

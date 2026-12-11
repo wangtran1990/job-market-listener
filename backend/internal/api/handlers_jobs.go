@@ -121,7 +121,7 @@ func (a *App) handleJobDetail(w http.ResponseWriter, r *http.Request) {
 		District:       c.District,
 		ExpYearsMin:    c.ExpYearsMin,
 		ExpYearsMax:    c.ExpYearsMax,
-		LanguageReq:    c.LanguageReq,
+		LanguageReq:    nonNilStrings(c.LanguageReq),
 		Domain:         c.Domain,
 		Summary:        c.Summary,
 		FirstSeenAt:    c.FirstSeenAt,
@@ -147,13 +147,20 @@ func (a *App) handleFacets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respondJSON(w, http.StatusOK, FacetsResponse{
-		Cities:    f.Cities,
-		Roles:     f.Roles,
-		Levels:    f.Levels,
-		Sources:   f.Sources,
-		WorkModes: f.WorkModes,
-		Skills:    f.Skills,
+		Cities:    nonNilStrings(f.Cities),
+		Roles:     nonNilStrings(f.Roles),
+		Levels:    nonNilStrings(f.Levels),
+		Sources:   nonNilStrings(f.Sources),
+		WorkModes: nonNilStrings(f.WorkModes),
+		Skills:    nonNilStrings(f.Skills),
 	})
+}
+
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }
 
 func jobSummaryDTO(c store.CanonicalJob) JobSummaryDTO {
@@ -163,13 +170,13 @@ func jobSummaryDTO(c store.CanonicalJob) JobSummaryDTO {
 		Company:          c.CompanyRaw,
 		Role:             c.Role,
 		Level:            c.Level,
-		Skills:           c.Skills,
+		Skills:           nonNilStrings(c.Skills),
 		SalaryMinVND:     c.SalaryMinVND,
 		SalaryMaxVND:     c.SalaryMaxVND,
 		SalaryNegotiable: c.SalaryNegotiable,
 		City:             c.City,
 		WorkMode:         c.WorkMode,
-		Sources:          c.Sources,
+		Sources:          nonNilStrings(c.Sources),
 		PostedAt:         c.PostedAt,
 		LastSeenAt:       c.LastSeenAt,
 	}
@@ -177,17 +184,20 @@ func jobSummaryDTO(c store.CanonicalJob) JobSummaryDTO {
 
 func cvCandidateToSummary(c store.CVMatchCandidate) JobSummaryDTO {
 	return JobSummaryDTO{
-		ID:           c.ID,
-		Title:        c.Title,
-		Company:      c.CompanyRaw,
-		Role:         c.Role,
-		Level:        c.Level,
-		Skills:       c.Skills,
-		SalaryMinVND: c.SalaryMinVND,
-		SalaryMaxVND: c.SalaryMaxVND,
-		City:         c.City,
-		WorkMode:     c.WorkMode,
-		PostedAt:     c.PostedAt,
+		ID:               c.ID,
+		Title:            c.Title,
+		Company:          c.CompanyRaw,
+		Role:             c.Role,
+		Level:            c.Level,
+		Skills:           nonNilStrings(c.Skills),
+		SalaryMinVND:     c.SalaryMinVND,
+		SalaryMaxVND:     c.SalaryMaxVND,
+		SalaryNegotiable: c.SalaryNegotiable,
+		City:             c.City,
+		WorkMode:         c.WorkMode,
+		Sources:          nonNilStrings(c.Sources),
+		PostedAt:         c.PostedAt,
+		LastSeenAt:       c.LastSeenAt,
 	}
 }
 

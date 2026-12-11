@@ -6,11 +6,11 @@
 
 ## 2. Nguồn dữ liệu & Lịch thu thập
 - **Phạm vi**: Chỉ thu thập các tin tuyển dụng thuộc mảng IT tại Việt Nam.
-- **4 nguồn mục tiêu**:
+- **3 nguồn mục tiêu đang hoạt động**:
   1. VietnamWorks
   2. TopDev
-  3. TopCV (mảng IT)
-  4. ITViec
+  3. ITViec
+  *(Ghi chú: Đã loại bỏ nguồn TopCV do bị Cloudflare anti-bot chặn triệt để.)*
 - **Tần suất thu thập**: 2 lần/ngày.
 
 ## 3. Metrics & Phân tích xu hướng (Trending)

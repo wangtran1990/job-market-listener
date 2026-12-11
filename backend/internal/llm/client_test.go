@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -290,4 +291,121 @@ func TestTrimJSONFence(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEmbedDimensionsAndMRL(t *testing.T) {
+	t.Run("sends dimensions and truncates with L2 normalization", func(t *testing.T) {
+		var gotDims int
+		srv := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+			var req embedRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			gotDims = req.Dimensions
+			vec := make([]float32, 2048)
+			for i := range vec {
+				vec[i] = float32(i%7 + 1)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(embedResponse{
+				Data: []struct {
+					Embedding []float32 `json:"embedding"`
+				}{{Embedding: vec}},
+			})
+		})
+		defer srv.Close()
+
+		c := New(srv.URL, "sk-test", 10*time.Second).WithEmbeddingDims(1536)
+		vecs, _, err := c.Embed(context.Background(), "embed-m", []string{"hello"})
+		if err != nil {
+			t.Fatalf("Embed: %v", err)
+		}
+		if gotDims != 1536 {
+			t.Fatalf("request dimensions = %d, want 1536", gotDims)
+		}
+		if len(vecs) != 1 || len(vecs[0]) != 1536 {
+			t.Fatalf("len(vecs[0]) = %d, want 1536", len(vecs[0]))
+		}
+		var sumSq float64
+		for _, v := range vecs[0] {
+			sumSq += float64(v) * float64(v)
+		}
+		norm := math.Sqrt(sumSq)
+		if math.Abs(norm-1.0) > 1e-5 {
+			t.Fatalf("L2 norm = %v, want ~1.0", norm)
+		}
+	})
+
+	t.Run("error when fewer dims returned", func(t *testing.T) {
+		srv := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(embedResponse{
+				Data: []struct {
+					Embedding []float32 `json:"embedding"`
+				}{{Embedding: make([]float32, 512)}},
+			})
+		})
+		defer srv.Close()
+
+		c := New(srv.URL, "sk-test", 10*time.Second).WithEmbeddingDims(1536)
+		_, _, err := c.Embed(context.Background(), "embed-m", []string{"hello"})
+		if err == nil || !strings.Contains(err.Error(), "returned 512 dims, expected 1536") {
+			t.Fatalf("err = %v, want dims mismatch error", err)
+		}
+	})
+
+	t.Run("fallback without dimensions on 400 and MRL truncate", func(t *testing.T) {
+		var calls int
+		var sawDims []bool
+		srv := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			raw, _ := io.ReadAll(r.Body)
+			var m map[string]any
+			if err := json.Unmarshal(raw, &m); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_, hasDims := m["dimensions"]
+			sawDims = append(sawDims, hasDims)
+			w.Header().Set("Content-Type", "application/json")
+			if hasDims {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"message":"dimensions unsupported","type":"invalid_request_error"}}`)
+				return
+			}
+			vec := make([]float32, 2048)
+			for i := range vec {
+				vec[i] = 2.0
+			}
+			_ = json.NewEncoder(w).Encode(embedResponse{
+				Data: []struct {
+					Embedding []float32 `json:"embedding"`
+				}{{Embedding: vec}},
+			})
+		})
+		defer srv.Close()
+
+		c := New(srv.URL, "sk-test", 10*time.Second).WithEmbeddingDims(1536)
+		vecs, _, err := c.Embed(context.Background(), "embed-m", []string{"hello"})
+		if err != nil {
+			t.Fatalf("Embed fallback failed: %v", err)
+		}
+		if calls != 2 {
+			t.Fatalf("calls = %d, want 2", calls)
+		}
+		if len(sawDims) != 2 || !sawDims[0] || sawDims[1] {
+			t.Fatalf("sawDims = %v, want [true false]", sawDims)
+		}
+		if len(vecs) != 1 || len(vecs[0]) != 1536 {
+			t.Fatalf("len(vecs[0]) = %d, want 1536", len(vecs[0]))
+		}
+		var sumSq float64
+		for _, v := range vecs[0] {
+			sumSq += float64(v) * float64(v)
+		}
+		if math.Abs(math.Sqrt(sumSq)-1.0) > 1e-5 {
+			t.Fatalf("L2 norm = %v, want ~1.0", math.Sqrt(sumSq))
+		}
+	})
 }

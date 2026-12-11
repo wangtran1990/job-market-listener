@@ -207,6 +207,7 @@ func (d *dashboardState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 			app.activeTab = TabJobs
 			app.mode = ModeNormal
 			app.syncKeyMapContext()
+			app.jobs.resize(app.contentWidth(), app.contentHeight())
 			return tea.Batch(
 				app.jobs.fetchCmd(app.client),
 				app.setToast(toastInfo, fmt.Sprintf("Đã lọc Khám phá Job theo skill: %s", chosen)),
@@ -225,46 +226,62 @@ func (d *dashboardState) view(width, height int) string {
 		periodLabel = "Năm (YoY)"
 	}
 
-	toolbar := StyleSubtitle.Render("Kỳ phân tích: "+periodLabel) +
-		StyleMuted.Render("  [w] Tuần  [m] Tháng  [y] Năm  [v] Job/Lương  [s] Xếp hạng Skill  [Enter] Xem Job theo Skill")
+	hints := "  [w] Tuần  [m] Tháng  [y] Năm  [v] Job/Lương  [s] Xếp hạng Skill  [Enter] Xem Job"
+	if width < 96 {
+		hints = "  [w/m/y] Kỳ  [v] Job/Lương  [s] Skill  [Enter] Lọc"
+	}
+	toolbar := StyleSubtitle.Render("Kỳ: "+periodLabel) + StyleMuted.Render(hints)
 	if d.loading {
 		toolbar += "  " + RenderBadge("Đang tải...", ColorBg, ColorCyan)
 	}
+	toolbar = TruncateANSI(strings.ReplaceAll(toolbar, "\n", " "), width)
+
 	if d.lastErr != "" {
-		return lipgloss.JoinVertical(lipgloss.Left,
-			toolbar,
-			"",
-			StyleDanger.Render("Lỗi tải Tổng quan: "+d.lastErr),
-			StyleMuted.Render("Nhấn [r] để thử lại sau khi khởi động `jml serve`."),
+		errBox := RenderCard(
+			StyleDanger.Render("Lỗi tải Tổng quan"),
+			[]string{
+				d.lastErr,
+				"",
+				StyleMuted.Render("Nhấn [r] để thử lại sau khi khởi động `jml serve`."),
+			},
+			width,
+			max(5, height-1),
+			false,
 		)
+		return lipgloss.JoinVertical(lipgloss.Left, toolbar, errBox)
 	}
 
-	kpis := d.renderKPIs(width)
+	kpis, totalKPIH := d.renderKPIs(width, height)
 
-	bodyH := max(8, height-lipgloss.Height(toolbar)-lipgloss.Height(kpis)-2)
-	leftW := max(28, (width*48)/100)
-	rightW := max(28, width-leftW-1)
+	remH := max(6, height-1-totalKPIH)
+	leftW := min(width-22, max(24, (width*52)/100))
+	if leftW < 20 {
+		leftW = width / 2
+	}
+	rightW := max(18, width-leftW-1)
+
+	seriesH := max(3, (remH*56)/100)
+	distH := max(3, remH-seriesH)
+	if seriesH+distH > remH {
+		seriesH = max(3, remH-3)
+		distH = max(3, remH-seriesH)
+	}
 
 	leftCol := lipgloss.JoinVertical(lipgloss.Left,
-		d.renderSeriesCard(leftW, max(6, (bodyH*55)/100)),
-		d.renderDistCard(leftW, max(5, bodyH-max(6, (bodyH*55)/100))),
+		d.renderSeriesCard(leftW, seriesH),
+		d.renderDistCard(leftW, distH),
 	)
-	rightCol := d.renderSkillsCard(rightW, bodyH)
+	rightCol := d.renderSkillsCard(rightW, remH)
 
 	row := lipgloss.JoinHorizontal(lipgloss.Top, leftCol, " ", rightCol)
 	return lipgloss.JoinVertical(lipgloss.Left, toolbar, kpis, row)
 }
 
-func (d *dashboardState) renderKPIs(width int) string {
-	cardW := max(15, (width-3)/4)
-	innerW := max(10, cardW-4)
-
+func (d *dashboardState) renderKPIs(width, totalHeight int) (string, int) {
 	// Card 1: Total jobs + delta
-	c1 := lipgloss.JoinVertical(lipgloss.Left,
-		StyleMuted.Render(Truncate("Tổng tin tuyển dụng", innerW)),
-		StyleTitle.Render(fmt.Sprintf("%d", d.summary.CurrentJobs)),
-		formatDeltaPct(d.summary.PctChange)+StyleDim.Render(fmt.Sprintf(" (kỳ trước: %d)", d.summary.PrevJobs)),
-	)
+	t1 := StyleMuted.Render("Tổng tin tuyển dụng")
+	v1 := StyleTitle.Render(fmt.Sprintf("%d", d.summary.CurrentJobs))
+	d1 := formatDeltaPct(d.summary.PctChange) + StyleDim.Render(fmt.Sprintf(" (trước: %d)", d.summary.PrevJobs))
 
 	// Card 2: Avg Salary VND
 	avgSal := "–"
@@ -276,56 +293,87 @@ func (d *dashboardState) renderKPIs(width int) string {
 		pct := float64(*d.summary.AvgSalaryVND-*d.summary.PrevAvgSalaryVND) / float64(*d.summary.PrevAvgSalaryVND) * 100
 		salDelta = formatDeltaPct(&pct)
 	}
-	c2 := lipgloss.JoinVertical(lipgloss.Left,
-		StyleMuted.Render(Truncate("Lương TB chuẩn hóa", innerW)),
-		lipgloss.NewStyle().Foreground(ColorSuccess).Bold(true).Render(Truncate(avgSal, innerW)),
-		salDelta,
-	)
+	t2 := StyleMuted.Render("Lương TB chuẩn hóa")
+	v2 := lipgloss.NewStyle().Foreground(ColorSuccess).Bold(true).Render(avgSal)
+	d2 := salDelta
 
 	// Card 3: Remote / Hybrid / Onsite
 	modeLine := fmt.Sprintf("R %.0f%% · H %.0f%% · O %.0f%%", d.summary.RemoteRatio, d.summary.HybridRatio, d.summary.OnsiteRatio)
-	c3 := lipgloss.JoinVertical(lipgloss.Left,
-		StyleMuted.Render(Truncate("Cơ cấu hình thức", innerW)),
-		lipgloss.NewStyle().Foreground(ColorCyan).Bold(true).Render(Truncate(modeLine, innerW)),
-		StyleDim.Render("Remote / Hybrid / Onsite"),
-	)
+	t3 := StyleMuted.Render("Cơ cấu hình thức")
+	v3 := lipgloss.NewStyle().Foreground(ColorCyan).Bold(true).Render(modeLine)
+	d3 := StyleDim.Render("Remote / Hybrid / Onsite")
 
 	// Card 4: Active sources
 	srcCount := len(d.facets.Sources)
-	srcText := "4 sàn mặc định"
+	srcText := "3 sàn mặc định"
 	if srcCount > 0 {
 		srcText = fmt.Sprintf("%d nguồn (%s)", srcCount, ShortSources(d.facets.Sources))
 	}
-	c4 := lipgloss.JoinVertical(lipgloss.Left,
-		StyleMuted.Render(Truncate("Nguồn dữ liệu", innerW)),
-		lipgloss.NewStyle().Foreground(ColorPrimary).Bold(true).Render(fmt.Sprintf("%d nguồn", max(srcCount, 4))),
-		StyleDim.Render(Truncate(srcText, innerW)),
-	)
+	t4 := StyleMuted.Render("Nguồn dữ liệu")
+	v4 := lipgloss.NewStyle().Foreground(ColorPrimary).Bold(true).Render(fmt.Sprintf("%d nguồn", max(srcCount, 3)))
+	d4 := StyleDim.Render(srcText)
 
-	return lipgloss.JoinHorizontal(lipgloss.Top,
-		StyleCard.Width(cardW).Render(c1),
+	if width >= 90 {
+		kpiH := 5
+		if totalHeight < 16 {
+			kpiH = 4
+		}
+		cardW := max(15, (width-3)/4)
+		lastW := max(15, width-3*(cardW+1))
+		makeBody := func(v, dl string) []string {
+			if kpiH == 4 {
+				return []string{v + " " + dl}
+			}
+			return []string{v, dl}
+		}
+		row := lipgloss.JoinHorizontal(lipgloss.Top,
+			RenderCard(t1, makeBody(v1, d1), cardW, kpiH, false),
+			" ",
+			RenderCard(t2, makeBody(v2, d2), cardW, kpiH, false),
+			" ",
+			RenderCard(t3, makeBody(v3, d3), cardW, kpiH, false),
+			" ",
+			RenderCard(t4, makeBody(v4, d4), lastW, kpiH, false),
+		)
+		return row, kpiH
+	}
+
+	// Narrow terminal (< 90 cols): 2x2 grid
+	kpiH := 5
+	if totalHeight < 22 {
+		kpiH = 4
+	}
+	leftW := max(16, (width-1)/2)
+	rightW := max(16, width-1-leftW)
+	makeBody := func(v, dl string) []string {
+		if kpiH == 4 {
+			return []string{v + " " + dl}
+		}
+		return []string{v, dl}
+	}
+	row1 := lipgloss.JoinHorizontal(lipgloss.Top,
+		RenderCard(t1, makeBody(v1, d1), leftW, kpiH, false),
 		" ",
-		StyleCard.Width(cardW).Render(c2),
-		" ",
-		StyleCard.Width(cardW).Render(c3),
-		" ",
-		StyleCard.Width(max(15, width-3*(cardW+1))).Render(c4),
+		RenderCard(t2, makeBody(v2, d2), rightW, kpiH, false),
 	)
+	row2 := lipgloss.JoinHorizontal(lipgloss.Top,
+		RenderCard(t3, makeBody(v3, d3), leftW, kpiH, false),
+		" ",
+		RenderCard(t4, makeBody(v4, d4), rightW, kpiH, false),
+	)
+	return lipgloss.JoinVertical(lipgloss.Left, row1, row2), kpiH * 2
 }
 
 func (d *dashboardState) renderSeriesCard(width, height int) string {
-	innerW := max(16, width-4)
-	title := "Chuỗi thời gian: Số tin tuyển dụng"
+	innerW := max(12, width-4)
+	titleText := "Chuỗi thời gian: Số tin tuyển dụng"
 	if d.metric == metricAvgSalary {
-		title = "Chuỗi thời gian: Lương trung bình (VND)"
+		titleText = "Chuỗi thời gian: Lương TB (VND)"
 	}
-
-	var lines []string
-	lines = append(lines, StyleSubtitle.Render(Truncate(title, innerW)))
+	title := StyleSubtitle.Render(titleText)
 
 	if len(d.series) == 0 {
-		lines = append(lines, StyleMuted.Render("Chưa có dữ liệu chuỗi thời gian."))
-		return StyleCard.Width(width).Height(height).Render(strings.Join(lines, "\n"))
+		return RenderCard(title, []string{StyleMuted.Render("Chưa có dữ liệu chuỗi thời gian.")}, width, height, false)
 	}
 
 	vals := make([]float64, len(d.series))
@@ -343,50 +391,55 @@ func (d *dashboardState) renderSeriesCard(width, height int) string {
 		}
 	}
 
-	lines = append(lines, "Trend: "+RenderSparkline(vals, max(8, innerW-8)))
+	var body []string
+	body = append(body, "Trend: "+RenderSparkline(vals, max(6, innerW-8)))
 
-	maxBars := max(2, height-4)
-	start := max(0, len(d.series)-maxBars)
-	barW := max(6, innerW-22)
-	for i := start; i < len(d.series); i++ {
-		pt := d.series[i]
-		valStr := fmt.Sprintf("%4d", pt.JobCount)
-		col := ColorPrimary
-		if d.metric == metricAvgSalary {
-			col = ColorSuccess
-			if pt.AvgSalaryVND != nil {
-				valStr = fmt.Sprintf("%5s", FormatVND(*pt.AvgSalaryVND))
-			} else {
-				valStr = "    –"
+	innerH := max(1, height-2)
+	// 1 line for card title + 1 line for Trend sparkline = 2 lines used
+	maxBars := max(0, innerH-2)
+	if maxBars > 0 {
+		start := max(0, len(d.series)-maxBars)
+		barW := max(4, innerW-18)
+		for i := start; i < len(d.series); i++ {
+			pt := d.series[i]
+			valStr := fmt.Sprintf("%4d", pt.JobCount)
+			col := ColorPrimary
+			if d.metric == metricAvgSalary {
+				col = ColorSuccess
+				if pt.AvgSalaryVND != nil {
+					valStr = fmt.Sprintf("%5s", FormatVND(*pt.AvgSalaryVND))
+				} else {
+					valStr = "    –"
+				}
 			}
+			bar := RenderHBar(vals[i], maxVal, barW, col)
+			body = append(body, fmt.Sprintf("%s %s %s", StyleDim.Render(PadRightANSI(pt.Period, 10)), bar, valStr))
 		}
-		bar := RenderHBar(vals[i], maxVal, barW, col)
-		lines = append(lines, fmt.Sprintf("%s %s %s", StyleDim.Render(Truncate(pt.Period, 10)), bar, valStr))
 	}
 
-	return StyleCard.Width(width).Height(height).Render(strings.Join(lines, "\n"))
+	return RenderCard(title, body, width, height, false)
 }
 
 func (d *dashboardState) renderDistCard(width, height int) string {
-	innerW := max(16, width-4)
-	barW := max(6, innerW-20)
-	lines := []string{
-		StyleSubtitle.Render("Phân bố hình thức & Facets"),
+	innerW := max(12, width-4)
+	barW := max(4, innerW-16)
+	title := StyleSubtitle.Render("Phân bố hình thức & Facets")
+	body := []string{
 		fmt.Sprintf("Remote  %s %5.1f%%", RenderHBar(d.summary.RemoteRatio, 100, barW, ColorSuccess), d.summary.RemoteRatio),
 		fmt.Sprintf("Hybrid  %s %5.1f%%", RenderHBar(d.summary.HybridRatio, 100, barW, ColorCyan), d.summary.HybridRatio),
 		fmt.Sprintf("Onsite  %s %5.1f%%", RenderHBar(d.summary.OnsiteRatio, 100, barW, ColorPrimary), d.summary.OnsiteRatio),
 	}
 	if len(d.facets.Cities) > 0 {
-		lines = append(lines, StyleDim.Render("Cities: "+Truncate(strings.Join(d.facets.Cities, ", "), innerW-8)))
+		body = append(body, StyleDim.Render("Cities: "+strings.Join(d.facets.Cities, ", ")))
 	}
 	if len(d.facets.Levels) > 0 {
-		lines = append(lines, StyleDim.Render("Levels: "+Truncate(strings.Join(d.facets.Levels, ", "), innerW-8)))
+		body = append(body, StyleDim.Render("Levels: "+strings.Join(d.facets.Levels, ", ")))
 	}
-	return StyleCard.Width(width).Height(height).Render(strings.Join(lines, "\n"))
+	return RenderCard(title, body, width, height, false)
 }
 
 func (d *dashboardState) renderSkillsCard(width, height int) string {
-	innerW := max(18, width-4)
+	innerW := max(16, width-4)
 	sortTitle := "Phổ biến nhất"
 	switch d.skillSort {
 	case skillSortHottest:
@@ -394,24 +447,39 @@ func (d *dashboardState) renderSkillsCard(width, height int) string {
 	case skillSortCooling:
 		sortTitle = "Giảm mạnh nhất"
 	}
+	title := StyleSubtitle.Render("Top Skills") + StyleMuted.Render(" · "+sortTitle)
 
-	lines := []string{
-		StyleSubtitle.Render("Top Skills") + StyleMuted.Render(" · "+sortTitle),
-		StyleDim.Render(fmt.Sprintf("%-16s %6s %6s %9s", "Skill", "Hiện", "Trước", "Biến động")),
-	}
 	if len(d.sortedSkills) == 0 {
-		lines = append(lines, StyleMuted.Render("Chưa có dữ liệu kỹ năng."))
-		return StyleCard.Width(width).Height(height).Render(strings.Join(lines, "\n"))
+		return RenderCard(title, []string{StyleMuted.Render("Chưa có dữ liệu kỹ năng.")}, width, height, false)
 	}
 
-	maxRows := max(3, height-4)
+	const (
+		prefixW = 2
+		curW    = 5
+		prevW   = 5
+	)
+	deltaW := 9
+	if innerW < 34 {
+		deltaW = 8
+	}
+	rightFixedW := 1 + curW + 1 + prevW + 1 + deltaW
+	skillColW := max(6, innerW-prefixW-rightFixedW)
+
+	header := StyleDim.Render(
+		"  " + PadRightANSI("Skill", skillColW) + " " +
+			fmt.Sprintf("%*s %*s %-*s", curW, "Hiện", prevW, "Trước", deltaW, "Biến động"),
+	)
+	body := []string{header}
+
+	innerH := max(1, height-2)
+	// 1 line card title + 1 line column header = 2 lines overhead
+	maxRows := max(1, innerH-2)
 	start := 0
 	if d.skillCursor >= maxRows {
 		start = d.skillCursor - maxRows + 1
 	}
 	end := min(len(d.sortedSkills), start+maxRows)
 
-	skillColW := max(10, innerW-25)
 	for i := start; i < end; i++ {
 		sk := d.sortedSkills[i]
 		prefix := "  "
@@ -420,10 +488,10 @@ func (d *dashboardState) renderSkillsCard(width, height int) string {
 			prefix = "▸ "
 			nameStyle = lipgloss.NewStyle().Foreground(ColorCyan).Bold(true)
 		}
-		name := nameStyle.Render(fmt.Sprintf("%-*s", skillColW, Truncate(sk.Skill, skillColW)))
-		delta := formatDeltaPct(sk.PctChange)
-		row := fmt.Sprintf("%s%s %5d %5d  %s", prefix, name, sk.CurrentCount, sk.PrevCount, delta)
-		lines = append(lines, row)
+		name := nameStyle.Render(PadRightANSI(sk.Skill, skillColW))
+		delta := PadRightANSI(formatDeltaPct(sk.PctChange), deltaW)
+		row := fmt.Sprintf("%s%s %*d %*d %s", prefix, name, curW, sk.CurrentCount, prevW, sk.PrevCount, delta)
+		body = append(body, row)
 	}
-	return StyleCard.Width(width).Height(height).Render(strings.Join(lines, "\n"))
+	return RenderCard(title, body, width, height, false)
 }

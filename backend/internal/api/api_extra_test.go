@@ -249,7 +249,7 @@ func TestTrendsBranchesAndEmptyDB(t *testing.T) {
 	srv := app.testServer()
 	defer srv.Close()
 
-	// Empty DB -> 200 OK with empty period and zero counters.
+	// Empty DB -> 200 OK with requested period ("week" default) and zero counters.
 	st.summary = store.TrendBucket{}
 	res, _ := srv.Client().Get(srv.URL + "/api/trends/summary")
 	if res.StatusCode != http.StatusOK {
@@ -257,8 +257,18 @@ func TestTrendsBranchesAndEmptyDB(t *testing.T) {
 	}
 	var sum TrendsSummaryResponse
 	decodeBody(t, res.Body, &sum)
-	if sum.Period != "" || sum.CurrentJobs != 0 || sum.PctChange != nil {
+	if sum.Period != "week" || sum.CurrentJobs != 0 || sum.PctChange != nil {
 		t.Fatalf("empty summary resp = %+v", sum)
+	}
+
+	// Explicit period on empty DB echoes requested period.
+	res, _ = srv.Client().Get(srv.URL + "/api/trends/summary?period=month")
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("empty month summary status = %d, want 200", res.StatusCode)
+	}
+	decodeBody(t, res.Body, &sum)
+	if sum.Period != "month" {
+		t.Fatalf("empty month summary period = %q, want month", sum.Period)
 	}
 
 	// ErrInvalidPeriod -> 400 Bad Request.

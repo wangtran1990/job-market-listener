@@ -35,6 +35,7 @@ export function DistributionChart({ summary, isLoading, error }: DistributionCha
           <ResponsiveContainer width="100%" height={280}>
             <PieChart>
               <Tooltip
+                formatter={(value) => `${Number(value ?? 0).toFixed(1)}%`}
                 contentStyle={{
                   backgroundColor: "#1c2740",
                   border: "1px solid #27324a",
@@ -55,7 +56,9 @@ export function DistributionChart({ summary, isLoading, error }: DistributionCha
                 outerRadius={90}
                 fill="#888"
                 labelLine={false}
-                label={{ fill: "#e8eaf2", fontSize: 12, fontWeight: 600 }}
+                label={({ value }) =>
+                  Number(value ?? 0) > 0 ? `${Number(value ?? 0).toFixed(1)}%` : ""
+                }
               >
                 {pieData.map((entry, i) => (
                   <Cell key={entry.name} fill={COLORS[i % COLORS.length] ?? "#8b5cf6"} />

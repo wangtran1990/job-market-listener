@@ -77,6 +77,12 @@ export function JobFilters({ facets, onChange }: JobFiltersProps) {
   const hasActiveFilters =
     searchParams.toString().length > 0 || searchInput.trim().length > 0;
 
+  const cities = facets?.cities ?? [];
+  const roles = facets?.roles ?? [];
+  const levels = facets?.levels ?? [];
+  const workModes = facets?.work_modes ?? [];
+  const sources = facets?.sources ?? [];
+
   return (
     <div className="job-filters">
       <div className="job-filters__row">
@@ -89,7 +95,7 @@ export function JobFilters({ facets, onChange }: JobFiltersProps) {
             className="filter-input"
             type="search"
             placeholder="Tên công ty, vị trí, kỹ năng…"
-            value={searchInput}
+            value={searchInput ?? ""}
             onChange={(e) => setSearchInput(e.target.value)}
           />
         </div>
@@ -104,7 +110,7 @@ export function JobFilters({ facets, onChange }: JobFiltersProps) {
             onChange={(e) => setParam("city", e.target.value)}
           >
             <option value="">Tất cả</option>
-            {facets.cities.map((c) => (
+            {cities.map((c) => (
               <option key={c} value={c}>
                 {c}
               </option>
@@ -122,7 +128,7 @@ export function JobFilters({ facets, onChange }: JobFiltersProps) {
             onChange={(e) => setParam("role", e.target.value)}
           >
             <option value="">Tất cả</option>
-            {facets.roles.map((r) => (
+            {roles.map((r) => (
               <option key={r} value={r}>
                 {r}
               </option>
@@ -140,7 +146,7 @@ export function JobFilters({ facets, onChange }: JobFiltersProps) {
             onChange={(e) => setParam("level", e.target.value)}
           >
             <option value="">Tất cả</option>
-            {facets.levels.map((l) => (
+            {levels.map((l) => (
               <option key={l} value={l}>
                 {l}
               </option>
@@ -158,9 +164,27 @@ export function JobFilters({ facets, onChange }: JobFiltersProps) {
             onChange={(e) => setParam("work_mode", e.target.value as WorkMode)}
           >
             <option value="">Tất cả</option>
-            {facets.work_modes.map((wm) => (
+            {workModes.map((wm) => (
               <option key={wm} value={wm}>
-                {WORK_MODE_LABELS[wm]}
+                {WORK_MODE_LABELS[wm] ?? wm}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="filter-group">
+          <label className="filter-label" htmlFor="filter-source">
+            Nguồn
+          </label>
+          <select
+            id="filter-source"
+            className="filter-select"
+            value={searchParams.get("source") ?? ""}
+            onChange={(e) => setParam("source", e.target.value)}
+          >
+            <option value="">Tất cả</option>
+            {sources.map((s) => (
+              <option key={s} value={s}>
+                {s}
               </option>
             ))}
           </select>

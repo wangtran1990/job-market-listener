@@ -78,9 +78,22 @@ func TestSkipLockedAndRetryDead(t *testing.T) {
 	if err := st.MarkExtractFailed(ctx, id, "boom", 1); err != nil {
 		t.Fatalf("mark failed: %v", err)
 	}
+
+	// Also seed a posting with extraction_status='done' and dedup_status='failed'.
+	id2, _, _, err := st.UpsertPosting(ctx, JobPosting{Source: "s", SourceJobID: "sk2", URL: "u2", URLNorm: "u2", ContentHash: "h2", RawTitle: "t2"})
+	if err != nil {
+		t.Fatalf("seed 2: %v", err)
+	}
+	if err := st.MarkExtracted(ctx, id2, ExtractedMetrics{Skills: []string{"go"}}, 1); err != nil {
+		t.Fatalf("mark extracted 2: %v", err)
+	}
+	if err := st.MarkDedupResult(ctx, id2, nil, "failed"); err != nil {
+		t.Fatalf("mark dedup failed 2: %v", err)
+	}
+
 	n, err := st.RetryDead(ctx)
-	if err != nil || n != 1 {
-		t.Fatalf("retry dead: %d %v", n, err)
+	if err != nil || n != 2 {
+		t.Fatalf("retry dead: %d %v, want 2", n, err)
 	}
 }
 

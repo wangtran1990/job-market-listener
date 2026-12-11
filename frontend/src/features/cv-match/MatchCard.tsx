@@ -8,10 +8,15 @@ interface MatchCardProps {
 }
 
 export function MatchCard({ item, index }: MatchCardProps) {
-  const { job, match_score, match_reasons, skill_gaps, cv_suggestions, source_links } = item;
-  const scorePct = Math.round(Math.max(0, Math.min(100, match_score)));
+  const { job, match_score } = item;
+  const matchReasons = item.match_reasons ?? [];
+  const skillGaps = item.skill_gaps ?? [];
+  const cvSuggestions = item.cv_suggestions ?? [];
+  const sourceLinks = item.source_links ?? [];
+  const jobSkills = job?.skills ?? [];
+  const scorePct = Math.round(Math.max(0, Math.min(100, match_score ?? 0)));
 
-  const safeLinks = source_links.flatMap((sl, i) => {
+  const safeLinks = sourceLinks.flatMap((sl, i) => {
     const href = getSafeExternalUrl(sl.url);
     return href ? [{ key: `${sl.source}-${i}`, source: sl.source, href }] : [];
   });
@@ -40,11 +45,24 @@ export function MatchCard({ item, index }: MatchCardProps) {
           {formatSalaryVND(job.salary_min_vnd, job.salary_max_vnd, job.salary_negotiable)}
         </div>
 
-        {match_reasons.length > 0 && (
+        {jobSkills.length > 0 && (
+          <div className="match-card__section">
+            <h4 className="match-card__section-title">Kỹ năng</h4>
+            <div className="skill-tags">
+              {jobSkills.map((s) => (
+                <span key={s} className="skill-tag">
+                  {s}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {matchReasons.length > 0 && (
           <div className="match-card__section">
             <h4 className="match-card__section-title">Lý do khớp</h4>
             <ul className="reason-list">
-              {match_reasons.map((r, i) => (
+              {matchReasons.map((r, i) => (
                 <li key={i} className="reason-item">
                   <span className="reason-dot" /> {r}
                 </li>
@@ -53,11 +71,11 @@ export function MatchCard({ item, index }: MatchCardProps) {
           </div>
         )}
 
-        {skill_gaps.length > 0 && (
+        {skillGaps.length > 0 && (
           <div className="match-card__section">
             <h4 className="match-card__section-title">Kỹ năng cần bổ sung</h4>
             <div className="gap-tags">
-              {skill_gaps.map((g) => (
+              {skillGaps.map((g) => (
                 <span key={g} className="gap-tag">
                   {g}
                 </span>
@@ -66,11 +84,11 @@ export function MatchCard({ item, index }: MatchCardProps) {
           </div>
         )}
 
-        {cv_suggestions.length > 0 && (
+        {cvSuggestions.length > 0 && (
           <div className="match-card__section">
             <h4 className="match-card__section-title">Gợi ý cho CV</h4>
             <ul className="suggestion-list">
-              {cv_suggestions.map((s, i) => (
+              {cvSuggestions.map((s, i) => (
                 <li key={i} className="suggestion-item">
                   {s}
                 </li>

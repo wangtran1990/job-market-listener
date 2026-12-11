@@ -53,7 +53,7 @@ job-market-listener/
 │   └── tracking.md
 ├── backend/
 │   ├── cmd/jml/                 # Entrypoint CLI (serve, tui, crawl, reprocess, migrate)
-│   ├── migrations/              # SQL migrations (goose: 00001_init, 00002_perf_and_recovery, 00003_effective_posted_idx)
+│   ├── migrations/              # SQL migrations (goose: 00001_init, 00002_perf_and_recovery, 00003_effective_posted_idx, 00004_remove_topcv_source)
 │   ├── prompts/                 # System/user prompt templates cho Extract, Dedup, CV Match
 │   └── internal/
 │       ├── config/              # Đọc & validate env (BIND_ADDR, PORT, JML_API_URL, ADMIN_TOKEN, ...)
@@ -63,7 +63,6 @@ job-market-listener/
 │       │   ├── crawler.go       # Duy nhất 1 custom interface Source & shared HTTP/Rod/SSRF-safe helpers
 │       │   ├── vietnamworks/
 │       │   ├── topdev/
-│       │   ├── topcv/
 │       │   └── itviec/
 │       ├── runner/              # CrawlRunner tách khỏi cmd/jml (điều phối crawl, advisory lock, cô lập lỗi nguồn)
 │       ├── pipeline/            # Worker pool (extract -> embed -> dedup + stale 'processing' recovery)
@@ -89,7 +88,7 @@ job-market-listener/
 
 - **Quy tắc phụ thuộc (Dependency Rules)**:
   - `store` và `llm` là các **leaf packages** (không import ngược các package nghiệp vụ khác).
-  - Loại bỏ toàn bộ interface/adapter dư thừa: chỉ định nghĩa duy nhất **1 custom interface là `crawler.Source`** cho 4 adapter nguồn tuyển dụng; các module còn lại (`runner`, `pipeline`, `dedup`, `analytics`, `cv`, `api`, `scheduler`, `tui`) dùng struct/function cụ thể.
+  - Loại bỏ toàn bộ interface/adapter dư thừa: chỉ định nghĩa duy nhất **1 custom interface là `crawler.Source`** cho 3 adapter nguồn tuyển dụng (`vietnamworks`, `topdev`, `itviec`); các module còn lại (`runner`, `pipeline`, `dedup`, `analytics`, `cv`, `api`, `scheduler`, `tui`) dùng struct/function cụ thể.
   - `internal/tui` là **thin REST client**: chỉ gọi HTTP API của `jml serve` qua `JML_API_URL`, không kết nối trực tiếp DB hay import `store`/`pipeline`/`crawler`.
 
 ---
@@ -247,10 +246,11 @@ CREATE TABLE llm_usage (
 );
 ```
 
-- **Ghi chú Embedding Dimension**: Mặc định dùng `vector(1536)` (tương thích `text-embedding-3-small` và đa số model phổ biến). Nếu cấu hình `EMBEDDING_MODEL` có số chiều > 2000 (ví dụ `3072`), dùng kiểu `halfvec(3072)` với `halfvec_cosine_ops` cho HNSW index (pgvector giới hạn `vector` HNSW tối đa 2000 chiều).
+- **Ghi chú Embedding Dimension & Tương thích**: Schema chuẩn sử dụng `vector(1536)` + HNSW index (`vector_cosine_ops`). Client LLM luôn gửi `"dimensions": EMBEDDING_DIMS` khi provider/model hỗ trợ (ví dụ `text-embedding-3-*`, Gemini/Qwen Matryoshka), đồng thời áp dụng cắt gọn prefix + chuẩn hóa L2 (**MRL prefix truncation + L2-norm**) nếu model trả về `> 1536` chiều để luôn khớp `vector(1536)` + HNSW.
 - **Migrations mở rộng an toàn (giữ nguyên đúng 6 bảng cốt lõi)**:
   - `00002_perf_and_recovery.sql` (`SET lock_timeout = '3s';`): bổ sung cột nullable `claimed_at TIMESTAMPTZ` trên `job_postings` (cùng partial index cho trạng thái `'processing'`) để worker pool phát hiện và tự thu hồi các bản ghi bị treo (`stale 'processing'`) khi tiến trình bị dừng đột ngột.
   - `00003_effective_posted_idx.sql` (`-- +goose NO TRANSACTION`, `SET lock_timeout = '3s';`): tạo `CREATE INDEX CONCURRENTLY idx_canonical_effective_posted ON canonical_jobs (COALESCE(posted_at, first_seen_at) DESC)` nhằm tối ưu hóa các truy vấn lọc theo cửa sổ thời gian (WoW/MoM/YoY trending & `posted_within` của CV matching) mà không chặn ghi.
+  - `00004_remove_topcv_source.sql` (`SET lock_timeout = '3s';`): xóa bản ghi `'topcv'` khỏi `source_configs` sau khi gỡ bỏ adapter TopCV do bị Cloudflare anti-bot chặn triệt để.
 
 ### 3.2. 4 Key Query Patterns
 
@@ -361,10 +361,10 @@ CREATE TABLE llm_usage (
 
 ### 4.1. Scheduler & Crawler Adapters
 - **Scheduler**: Chạy 2 lần/ngày tại `07:00` và `19:00` (`Asia/Ho_Chi_Minh`) kèm jitter ngẫu nhiên `±20 phút`. Dùng PostgreSQL `pg_try_advisory_lock` để đảm bảo tại một thời điểm chỉ có 1 tiến trình crawl chạy (kể cả khi trigger tay qua Ops UI hoặc CLI).
-- **4 Adapters (`vietnamworks`, `topdev`, `topcv`, `itviec`)**:
+- **3 Adapters (`vietnamworks`, `topdev`, `itviec`)**: *(Đã loại bỏ `topcv` do bị Cloudflare anti-bot chặn triệt để).*
   - Chiến lược **HTTP/API-first**: ưu tiên gọi JSON API hoặc parse HTML trực tiếp bằng `net/http`.
   - **Browser fallback lazy**: chỉ khởi tạo `go-rod` + `go-rod/stealth` khi gặp challenge Cloudflare/anti-bot.
-  - **Rate limit & An toàn**: khoảng nghỉ 3–6 giây có jitter giữa các request; dừng phân trang sớm (early stop) khi toàn bộ tin trên trang đã tồn tại và không đổi `content_hash`; cô lập lỗi theo từng nguồn (1 nguồn lỗi không làm dừng 3 nguồn còn lại).
+  - **Rate limit & An toàn**: khoảng nghỉ 3–6 giây có jitter giữa các request; dừng phân trang sớm (early stop) khi toàn bộ tin trên trang đã tồn tại và không đổi `content_hash`; cô lập lỗi theo từng nguồn (1 nguồn lỗi không làm dừng các nguồn còn lại).
 
 ### 4.2. Worker Pool & Deduplication 3 tầng
 - **Worker pool (`N = 4`)**: Lấy batch từ `job_postings` với `FOR UPDATE SKIP LOCKED` (`extraction_status = 'pending'`).
@@ -372,7 +372,7 @@ CREATE TABLE llm_usage (
   - Bỏ qua nếu `content_hash` không đổi.
   - Kiểm tra ngân sách ngày trong `llm_usage` so với `LLM_DAILY_TOKEN_BUDGET`; nếu vượt ngưỡng thì tạm dừng xử lý LLM và ghi log cảnh báo.
   - Trích xuất JSON có cấu trúc: `role`, `level`, `skills`, `salary_min/max/currency/negotiable`, quy đổi `salary_min_vnd/max_vnd` theo `USD_TO_VND_RATE`, `city`, `district`, `work_mode`, `exp_years_min/max`, `language_req`, `domain`, `summary`.
-- **Bước 2 — Embed (`EMBEDDING_MODEL`)**: Tạo vector biểu diễn từ `title + role + level + skills + summary`.
+- **Bước 2 — Embed (`EMBEDDING_MODEL`)**: Tạo vector biểu diễn từ `title + role + level + skills + summary`. Request embedding gửi kèm `"dimensions": EMBEDDING_DIMS` khi model hỗ trợ; nếu response trả về vector có số chiều `> 1536`, thực hiện cắt gọn prefix và chuẩn hóa L2 (**MRL prefix truncation + L2-norm**) về `1536` chiều để khớp `vector(1536)` + HNSW index.
 - **Bước 3 — Dedup 3 tầng**:
   - **Tầng 1 (Deterministic)**: Khớp `(source, source_job_id)` khi upsert (hoặc `url_norm` nếu đã tồn tại từ nguồn) → cập nhật `last_seen_at`.
   - **Tầng 2 (Candidate Blocking)**: Tìm tối đa 5 ứng viên từ `canonical_jobs` cùng `company_norm`, `city`, `posted_at ±21 ngày`, `pg_trgm >= 0.45` hoặc `cosine >= 0.82`.
@@ -438,7 +438,9 @@ CREATE TABLE llm_usage (
   2. **Job Explorer + Detail**: Tìm kiếm, lọc (`q`, `city`, `work_mode`, `role`, `level`, `min_salary`, `source`), phân trang danh sách `canonical_jobs` và mở pane/modal chi tiết xem metrics + `source_links`.
   3. **CV Matching tức thời**: Nhập đường dẫn file PDF/DOCX cục bộ + cấu hình bộ lọc (`posted_within`, `city`, `work_mode`, `level`, `role`, `min_salary`, `source`), gửi `multipart/form-data` lên `POST /api/cv/match` và hiển thị Top 10 kết quả gồm `match_score`, `match_reasons`, `skill_gaps`, `cv_suggestions`, `source_links`.
   4. **Ops Control Center**: Xem `crawl_runs`, trạng thái pipeline (`pending`/`processing`/`done`/`failed`/`dead`), `llm_usage`, bật/tắt `sources`, kích hoạt `POST /api/crawl/trigger` (`202`/`409`) và `POST /api/pipeline/retry-dead`.
-- **Trải nghiệm điều hướng**: Phím tắt nhất quán (`1`–`4` hoặc `Tab`/`Shift+Tab` chuyển tab, `j`/`k`/mũi tên di chuyển, `Enter` xem chi tiết/xác nhận, `/` tìm kiếm, `r` refresh, `?` trợ giúp, `q`/`Ctrl+C` thoát).
+- **Trải nghiệm điều hướng & Thiết kế Layout Box-Model chuẩn**:
+  - **Box-Model & Rendering an toàn**: Tách rõ `Border`/`Padding` khỏi inner content width bằng phép đo hiển thị `lipgloss.Width` và hàm cắt chuỗi ANSI-safe (`Truncate`); tránh gán `Background` xung đột giữa outer/inner style để không vỡ màu trên các terminal emulator; đảm bảo Tab 1–4 quản lý focus nhất quán, table padding chuẩn và keybindings không xung đột.
+  - Phím tắt nhất quán (`1`–`4` hoặc `Tab`/`Shift+Tab` chuyển tab, `j`/`k`/mũi tên di chuyển, `Enter` xem chi tiết/xác nhận, `/` tìm kiếm, `r` refresh, `?` trợ giúp, `q`/`Ctrl+C` thoát).
 
 ---
 
@@ -446,7 +448,7 @@ CREATE TABLE llm_usage (
 
 ### 7.1. Biến môi trường chính
 - **Database**: `DATABASE_URL`
-- **LLM & Embedding**: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL_EXTRACT`, `LLM_MODEL_MATCH`, `EMBEDDING_MODEL`, `EMBEDDING_DIMS` (mặc định `1536`), `LLM_DAILY_TOKEN_BUDGET`
+- **LLM & Embedding**: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL_EXTRACT`, `LLM_MODEL_MATCH`, `EMBEDDING_MODEL`, `EMBEDDING_DIMS` (mặc định `1536`; gửi `"dimensions": EMBEDDING_DIMS` trong request khi model hỗ trợ và tự động áp dụng MRL prefix truncation + L2-norm xuống `1536` chiều nếu model trả về > `1536` để khớp `vector(1536)` + HNSW), `LLM_DAILY_TOKEN_BUDGET`
 - **Nghiệp vụ & Lịch**: `USD_TO_VND_RATE`, `CRAWL_SCHEDULE` (mặc định `0 7,19 * * *`), `CRAWL_JITTER_MINUTES` (mặc định `20`)
 - **Bảo mật, Server & TUI**:
   - `BIND_ADDR`: mặc định `127.0.0.1` khi chạy cục bộ; đặt `0.0.0.0` trong container Docker kết hợp bind `127.0.0.1:8080:8080` trên host.

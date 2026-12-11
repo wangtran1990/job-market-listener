@@ -58,12 +58,14 @@ type jobsState struct {
 	query  JobsQuery
 	facets FacetsResponse
 
-	table   table.Model
-	items   []JobSummaryDTO
-	total   int64
-	loading bool
-	loaded  bool
-	lastErr string
+	table      table.Model
+	items      []JobSummaryDTO
+	total      int64
+	loading    bool
+	loaded     bool
+	lastErr    string
+	lastWidth  int
+	lastHeight int
 }
 
 func newJobsState() jobsState {
@@ -114,20 +116,27 @@ func newJobsState() jobsState {
 	}
 }
 
-func buildJobColumns(width int) []table.Column {
-	// Keep widths strictly positive regardless of terminal width.
-	usable := max(54, width-4)
-	titleW := max(16, (usable*28)/100)
-	compW := max(12, (usable*18)/100)
-	lvlW := 8
-	salW := 14
-	cityW := 11
-	modeW := 7
-	srcW := 10
-	used := titleW + compW + lvlW + salW + cityW + modeW + srcW
-	if used < usable {
-		titleW += usable - used
+// buildJobColumns computes 7 column widths for a card of outer width `cardWidth`.
+// It explicitly subtracts len(cols)*2 for bubbles/table's default Padding(0, 1).
+func buildJobColumns(cardWidth int) []table.Column {
+	const numCols = 7
+	innerW := max(20, cardWidth-4)
+	usable := max(numCols*2, innerW-numCols*2)
+
+	lvlW := min(8, max(4, usable/12))
+	salW := min(14, max(6, usable/7))
+	cityW := min(11, max(5, usable/10))
+	modeW := min(7, max(4, usable/14))
+	srcW := min(10, max(4, usable/11))
+
+	rem := usable - (lvlW + salW + cityW + modeW + srcW)
+	if rem < 8 {
+		lvlW, salW, cityW, modeW, srcW = 4, 6, 5, 4, 4
+		rem = max(4, usable-(lvlW+salW+cityW+modeW+srcW))
 	}
+	titleW := max(2, (rem*60)/100)
+	compW := max(2, rem-titleW)
+
 	return []table.Column{
 		{Title: "Chức danh", Width: titleW},
 		{Title: "Công ty", Width: compW},
@@ -139,15 +148,64 @@ func buildJobColumns(width int) []table.Column {
 	}
 }
 
-func (j *jobsState) resize(width, height int) {
-	j.searchInput.Width = max(20, width-28)
-	j.filterInput.Width = max(16, width-32)
-	j.table.SetColumns(buildJobColumns(width))
-	extra := 6
-	if j.filterOpen {
-		extra += 4
+func (j *jobsState) metaText() string {
+	sortLabel := "Mới cập nhật"
+	switch j.query.Sort {
+	case "posted_at_desc":
+		sortLabel = "Ngày đăng mới"
+	case "salary_desc":
+		sortLabel = "Lương cao nhất"
 	}
-	j.table.SetHeight(max(5, height-extra))
+	totalPages := max(1, int((j.total+int64(max(1, j.query.PageSize))-1)/int64(max(1, j.query.PageSize))))
+	meta := fmt.Sprintf("Tổng: %d · Trang %d/%d · %s", j.total, j.query.Page, totalPages, sortLabel)
+	if j.loading {
+		meta += " · Đang tải..."
+	}
+	return meta
+}
+
+func (j *jobsState) searchLayout(width int) (searchCardW, metaW int) {
+	meta := j.metaText()
+	mw := lipgloss.Width(meta)
+	minSearch := min(width-12, max(24, (width*42)/100))
+	searchCardW = max(minSearch, width-mw-1)
+	if searchCardW > width-10 {
+		searchCardW = max(20, width-10)
+	}
+	metaW = max(8, width-searchCardW-1)
+	return searchCardW, metaW
+}
+
+func (j *jobsState) filterCardHeight(width int) int {
+	if width >= 120 {
+		return 4
+	}
+	return 5
+}
+
+func (j *jobsState) layoutHeights(width, height int) (tblCardH int) {
+	usedH := 3 // search card height = 3
+	if j.filterOpen {
+		usedH += j.filterCardHeight(width)
+	} else if j.hasActiveFilters() {
+		usedH++
+	}
+	if j.lastErr != "" {
+		usedH++
+	}
+	// Reserve 1 line for bottom pagination/hints bar.
+	return max(4, height-usedH-1)
+}
+
+func (j *jobsState) resize(width, height int) {
+	j.lastWidth = width
+	j.lastHeight = height
+	searchCardW, _ := j.searchLayout(width)
+	j.searchInput.Width = max(12, searchCardW-8)
+	j.filterInput.Width = max(14, width-32)
+	j.table.SetColumns(buildJobColumns(width))
+	tblCardH := j.layoutHeights(width, height)
+	j.table.SetHeight(max(3, tblCardH-2))
 	j.syncRows()
 }
 
@@ -184,6 +242,9 @@ func (j *jobsState) handleLoaded(msg jobsLoadedMsg) tea.Cmd {
 	j.loading = false
 	if msg.err != nil {
 		j.lastErr = msg.err.Error()
+		if j.lastWidth > 0 && j.lastHeight > 0 {
+			j.resize(j.lastWidth, j.lastHeight)
+		}
 		return nil
 	}
 	j.lastErr = ""
@@ -197,6 +258,14 @@ func (j *jobsState) handleLoaded(msg jobsLoadedMsg) tea.Cmd {
 		j.query.PageSize = msg.resp.PageSize
 	}
 	j.syncRows()
+	if len(j.items) == 0 {
+		j.table.SetCursor(0)
+	} else if j.table.Cursor() >= len(j.items) {
+		j.table.SetCursor(len(j.items) - 1)
+	}
+	if j.lastWidth > 0 && j.lastHeight > 0 {
+		j.resize(j.lastWidth, j.lastHeight)
+	}
 	return nil
 }
 
@@ -211,16 +280,34 @@ func (j *jobsState) syncRows() {
 	rows := make([]table.Row, len(j.items))
 	for i, it := range j.items {
 		rows[i] = table.Row{
-			Truncate(it.Title, colW(0, 20)),
-			Truncate(it.Company, colW(1, 14)),
-			Truncate(derefStr(it.Level, "-"), colW(2, 8)),
-			Truncate(FormatSalaryRange(it.SalaryMinVND, it.SalaryMaxVND, it.SalaryNegotiable), colW(3, 14)),
-			Truncate(derefStr(it.City, "-"), colW(4, 11)),
-			Truncate(derefStr(it.WorkMode, "-"), colW(5, 7)),
-			Truncate(ShortSources(it.Sources), colW(6, 10)),
+			TruncateANSI(it.Title, colW(0, 20)),
+			TruncateANSI(it.Company, colW(1, 14)),
+			TruncateANSI(derefStr(it.Level, "-"), colW(2, 8)),
+			TruncateANSI(FormatSalaryRange(it.SalaryMinVND, it.SalaryMaxVND, it.SalaryNegotiable), colW(3, 14)),
+			TruncateANSI(derefStr(it.City, "-"), colW(4, 11)),
+			TruncateANSI(derefStr(it.WorkMode, "-"), colW(5, 7)),
+			TruncateANSI(ShortSources(it.Sources), colW(6, 10)),
 		}
 	}
 	j.table.SetRows(rows)
+	if len(rows) > 0 {
+		if j.table.Cursor() < 0 {
+			j.table.SetCursor(0)
+		} else if j.table.Cursor() >= len(rows) {
+			j.table.SetCursor(len(rows) - 1)
+		}
+	}
+}
+
+func (j *jobsState) updateNonKey(msg tea.Msg) tea.Cmd {
+	var cmd tea.Cmd
+	switch j.inputTarget {
+	case jobInputSearch:
+		j.searchInput, cmd = j.searchInput.Update(msg)
+	case jobInputSkill, jobInputMinSalary:
+		j.filterInput, cmd = j.filterInput.Update(msg)
+	}
+	return cmd
 }
 
 func (j *jobsState) updateInput(msg tea.KeyMsg, app *AppModel) tea.Cmd {
@@ -256,6 +343,7 @@ func (j *jobsState) updateInput(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 		j.inputTarget = jobInputNone
 		app.mode = ModeNormal
 		app.syncKeyMapContext()
+		j.table.SetCursor(0)
 		return j.fetchCmd(app.client)
 	}
 
@@ -293,16 +381,20 @@ func (j *jobsState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 			j.query.Sort = "last_seen_at"
 		}
 		j.query.Page = 1
+		j.table.SetCursor(0)
 		return j.fetchCmd(app.client)
 
 	case key.Matches(msg, app.keys.ClearFilt):
 		j.resetFilters()
+		j.table.SetCursor(0)
+		j.resize(app.contentWidth(), app.contentHeight())
 		return tea.Batch(j.fetchCmd(app.client), app.setToast(toastInfo, "Đã xóa toàn bộ bộ lọc"))
 
 	case key.Matches(msg, app.keys.PageNext):
-		totalPages := max(1, int((j.total+int64(j.query.PageSize)-1)/int64(max(1, j.query.PageSize))))
+		totalPages := max(1, int((j.total+int64(max(1, j.query.PageSize))-1)/int64(max(1, j.query.PageSize))))
 		if j.query.Page < totalPages {
 			j.query.Page++
+			j.table.SetCursor(0)
 			return j.fetchCmd(app.client)
 		}
 		return nil
@@ -310,6 +402,7 @@ func (j *jobsState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 	case key.Matches(msg, app.keys.PagePrev):
 		if j.query.Page > 1 {
 			j.query.Page--
+			j.table.SetCursor(0)
 			return j.fetchCmd(app.client)
 		}
 		return nil
@@ -333,6 +426,9 @@ func (j *jobsState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 		return nil
 
 	case key.Matches(msg, app.keys.Enter):
+		if j.filterOpen {
+			return j.activateFilterChip(app)
+		}
 		idx := j.table.Cursor()
 		if idx >= 0 && idx < len(j.items) {
 			return app.openJobDetailModal(j.items[idx].ID)
@@ -362,7 +458,7 @@ func (j *jobsState) activateFilterChip(app *AppModel) tea.Cmd {
 	case 4: // Source
 		opts := j.facets.Sources
 		if len(opts) == 0 {
-			opts = []string{"vietnamworks", "topdev", "topcv", "itviec"}
+			opts = []string{"vietnamworks", "topdev", "itviec"}
 		}
 		j.query.Source = cycleStringOption(j.query.Source, opts)
 	case 5: // Skill inline textinput
@@ -398,6 +494,7 @@ func (j *jobsState) activateFilterChip(app *AppModel) tea.Cmd {
 		return textinput.Blink
 	}
 	j.query.Page = 1
+	j.table.SetCursor(0)
 	return j.fetchCmd(app.client)
 }
 
@@ -420,40 +517,51 @@ func cycleStringOption(cur string, opts []string) string {
 }
 
 func (j *jobsState) view(width, height int) string {
-	sortLabel := "Mới cập nhật"
-	switch j.query.Sort {
-	case "posted_at_desc":
-		sortLabel = "Ngày đăng mới"
-	case "salary_desc":
-		sortLabel = "Lương cao nhất"
-	}
+	searchCardW, metaW := j.searchLayout(width)
+	searchCard := RenderCard("", []string{j.searchInput.View()}, searchCardW, 3, j.inputTarget == jobInputSearch)
+	metaRendered := StyleMuted.Render(TruncateANSI(j.metaText(), metaW))
+	searchLine := lipgloss.JoinHorizontal(lipgloss.Center, searchCard, " ", metaRendered)
 
-	totalPages := max(1, int((j.total+int64(max(1, j.query.PageSize))-1)/int64(max(1, j.query.PageSize))))
-	meta := fmt.Sprintf("Tổng: %d · Trang %d/%d · Sắp xếp: %s", j.total, j.query.Page, totalPages, sortLabel)
-	if j.loading {
-		meta += " · Đang tải..."
-	}
-
-	searchLine := lipgloss.JoinHorizontal(lipgloss.Center,
-		StyleCard.Width(max(24, width-len(meta)-6)).Render(j.searchInput.View()),
-		" ",
-		StyleMuted.Render(meta),
-	)
-
-	var parts []string
-	parts = append(parts, searchLine)
+	parts := []string{searchLine}
 
 	if j.filterOpen {
 		parts = append(parts, j.renderFilterStrip(width))
 	} else if j.hasActiveFilters() {
-		parts = append(parts, StyleMuted.Render("Đang lọc: "+j.activeFiltersSummary()+"  (nhấn [f] sửa, [c] xóa)"))
+		summary := TruncateANSI("Đang lọc: "+j.activeFiltersSummary()+"  (nhấn [f] sửa, [c] xóa)", width)
+		parts = append(parts, StyleMuted.Render(summary))
 	}
 
 	if j.lastErr != "" {
-		parts = append(parts, StyleDanger.Render("Lỗi: "+j.lastErr))
+		parts = append(parts, StyleDanger.Render(TruncateANSI("Lỗi: "+strings.ReplaceAll(j.lastErr, "\n", " "), width)))
 	}
 
-	parts = append(parts, StyleCard.Width(width).Render(j.table.View()))
+	tblCardH := j.layoutHeights(width, height)
+	var tblLines []string
+	if len(j.items) == 0 {
+		emptyMsg := "Không có công việc nào phù hợp với bộ lọc hiện tại. Nhấn [f] để chỉnh bộ lọc hoặc [c] để xóa lọc."
+		if j.loading {
+			emptyMsg = "Đang tải danh sách công việc..."
+		} else if !j.loaded {
+			emptyMsg = "Chưa có dữ liệu. Nhấn [r] để tải danh sách công việc."
+		}
+		tblLines = []string{
+			"",
+			StyleMuted.Render(WrapText(emptyMsg, max(20, width-6))),
+		}
+	} else {
+		tblLines = strings.Split(j.table.View(), "\n")
+	}
+	parts = append(parts, RenderCard("", tblLines, width, tblCardH, !j.filterOpen && j.inputTarget != jobInputSearch))
+
+	totalPages := max(1, int((j.total+int64(max(1, j.query.PageSize))-1)/int64(max(1, j.query.PageSize))))
+	pagHint := fmt.Sprintf("Trang %d/%d (%d tin) · [n/p] Đổi trang · [↑/↓] Chọn · [Enter] Chi tiết · [/] Tìm · [f] Bộ lọc",
+		j.query.Page, totalPages, j.total)
+	if j.filterOpen {
+		pagHint = fmt.Sprintf("Trang %d/%d · Đang mở bộ lọc: [←/→] Chọn · [Enter/Space] Đổi giá trị · [f] Đóng bộ lọc",
+			j.query.Page, totalPages)
+	}
+	parts = append(parts, StyleDim.Render(TruncateANSI(pagHint, width)))
+
 	return lipgloss.JoinVertical(lipgloss.Left, parts...)
 }
 
@@ -505,8 +613,12 @@ func (j *jobsState) renderFilterStrip(width int) string {
 	}
 
 	chips := make([]string, len(jobFilterLabels))
+	maxValW := 10
+	if width < 95 {
+		maxValW = 7
+	}
 	for i, lbl := range jobFilterLabels {
-		txt := lbl + ": " + Truncate(vals[i], 12)
+		txt := lbl + ":" + TruncateANSI(vals[i], maxValW)
 		if i == j.filterIdx {
 			chips[i] = RenderBadge(txt, ColorBg, ColorCyan)
 		} else {
@@ -514,12 +626,21 @@ func (j *jobsState) renderFilterStrip(width int) string {
 		}
 	}
 
-	line1 := strings.Join(chips, " ")
-	line2 := StyleDim.Render("←/→ chọn bộ lọc · Space đổi giá trị / nhập Skill & MinSal · o đổi sắp xếp · c xóa lọc")
-	if j.inputTarget == jobInputSkill || j.inputTarget == jobInputMinSalary {
-		line2 = j.filterInput.View() + StyleDim.Render("  (Enter áp dụng · Esc hủy)")
+	var lines []string
+	if width >= 120 {
+		lines = append(lines, strings.Join(chips, " "))
+	} else {
+		lines = append(lines, strings.Join(chips[:4], " "))
+		lines = append(lines, strings.Join(chips[4:], " "))
 	}
-	return StyleCardActive.Width(width).Render(line1 + "\n" + line2)
+
+	hint := StyleDim.Render("←/→ chọn bộ lọc · Enter/Space đổi giá trị · o sắp xếp · c xóa lọc · f đóng")
+	if j.inputTarget == jobInputSkill || j.inputTarget == jobInputMinSalary {
+		hint = j.filterInput.View() + StyleDim.Render("  (Enter áp dụng · Esc hủy)")
+	}
+	lines = append(lines, hint)
+
+	return RenderCard("", lines, width, j.filterCardHeight(width), true)
 }
 
 func orAll(s string) string {
@@ -571,12 +692,12 @@ func renderJobDetailContent(d JobDetailDTO, width int) string {
 		exp = fmt.Sprintf("%d–%d năm", derefInt16(d.ExpYearsMin), derefInt16(d.ExpYearsMax))
 	}
 
-	lines = append(lines, fmt.Sprintf("Vai trò: %-16s  Level: %-12s  Hình thức: %s",
-		derefStr(d.Role, "-"), derefStr(d.Level, "-"), derefStr(d.WorkMode, "-")))
-	lines = append(lines, fmt.Sprintf("Mức lương: %-20s  Địa điểm: %s", sal, loc))
-	lines = append(lines, fmt.Sprintf("Kinh nghiệm: %-14s  Domain: %s", exp, derefStr(d.Domain, "-")))
+	lines = append(lines, WrapText(fmt.Sprintf("Vai trò: %-16s  Level: %-12s  Hình thức: %s",
+		derefStr(d.Role, "-"), derefStr(d.Level, "-"), derefStr(d.WorkMode, "-")), w))
+	lines = append(lines, WrapText(fmt.Sprintf("Mức lương: %-20s  Địa điểm: %s", sal, loc), w))
+	lines = append(lines, WrapText(fmt.Sprintf("Kinh nghiệm: %-14s  Domain: %s", exp, derefStr(d.Domain, "-")), w))
 	if len(d.LanguageReq) > 0 {
-		lines = append(lines, "Ngôn ngữ: "+strings.Join(d.LanguageReq, ", "))
+		lines = append(lines, WrapText("Ngôn ngữ: "+strings.Join(d.LanguageReq, ", "), w))
 	}
 	if len(d.Skills) > 0 {
 		lines = append(lines, "")
@@ -600,7 +721,7 @@ func renderJobDetailContent(d JobDetailDTO, width int) string {
 		lines = append(lines, StyleMuted.Render("  (Không có liên kết hợp lệ)"))
 	} else {
 		for i, l := range links {
-			lines = append(lines, fmt.Sprintf("  [%d] %s: %s", i+1, ShortSource(l.Source), l.URL))
+			lines = append(lines, WrapText(fmt.Sprintf("  [%d] %s: %s", i+1, ShortSource(l.Source), l.URL), w))
 		}
 		lines = append(lines, StyleDim.Render("  Nhấn [x] hoặc [1-9] mở trình duyệt, [y] chép/hiển thị URL"))
 	}

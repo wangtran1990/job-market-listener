@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Link } from "react-router";
 import { useTrendsSeries, useTrendsSkills, useTrendsSummary } from "../../api/queries";
 import type { TrendPeriod } from "../../api/types";
 import { KpiCard } from "../../components/ui/KpiCard";
@@ -60,6 +61,18 @@ export function DashboardPage() {
           <button type="button" className="error-banner__retry" onClick={handleRetryAll}>
             Thử lại
           </button>
+        </div>
+      )}
+
+      {!hasError && summary.data && summary.data.current_jobs === 0 && (
+        <div className="info-banner" role="status">
+          <span>
+            Chưa có dữ liệu công việc trong kỳ này. Hãy kích hoạt hoặc kiểm tra tiến trình
+            crawl &amp; xử lý pipeline trong mục Vận hành (Ops).
+          </span>
+          <Link to="/ops" className="info-banner__link">
+            Mở Vận hành (Ops) →
+          </Link>
         </div>
       )}
 

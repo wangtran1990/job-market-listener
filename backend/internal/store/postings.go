@@ -241,12 +241,13 @@ WHERE id = $1
 func (s *Store) RetryDead(ctx context.Context) (int64, error) {
 	const q = `
 UPDATE job_postings
-SET extraction_status = 'pending',
-    extraction_attempts = 0,
-    extraction_error = NULL,
-    claimed_at = NULL,
-    dedup_status = 'pending'
+SET extraction_status   = CASE WHEN extraction_status = 'dead' THEN 'pending' ELSE extraction_status END,
+    extraction_attempts = CASE WHEN extraction_status = 'dead' THEN 0 ELSE extraction_attempts END,
+    extraction_error    = NULL,
+    claimed_at          = CASE WHEN extraction_status = 'dead' THEN NULL ELSE claimed_at END,
+    dedup_status        = 'pending'
 WHERE extraction_status = 'dead'
+   OR (extraction_status = 'done' AND dedup_status = 'failed')
 `
 	cmd, err := s.pool.Exec(ctx, q)
 	if err != nil {

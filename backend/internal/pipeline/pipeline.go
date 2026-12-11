@@ -26,7 +26,10 @@ const (
 	defaultWorkerN = 4
 	// defaultLoopInterval is how often RunLoop polls when idle.
 	defaultLoopInterval = 1 * time.Minute
-	// defaultStaleAfter is the age after which a 'processing' posting is recovered.
+	// startupStaleAfter is the shorter age threshold used on startup to quickly recover
+	// postings left in 'processing' after an abrupt crash/restart.
+	startupStaleAfter = 5 * time.Minute
+	// defaultStaleAfter is the age after which a 'processing' posting is recovered periodically.
 	defaultStaleAfter = 15 * time.Minute
 	// releaseTimeout bounds ReleaseToPending on shutdown/budget-stop.
 	releaseTimeout = 5 * time.Second
@@ -138,7 +141,11 @@ func (p *Pipeline) RunDrain(ctx context.Context) error {
 // recovers stale 'processing' rows on startup, drains immediately, and re-runs
 // whenever woken via Wake() or on each periodic tick until ctx is cancelled.
 func (p *Pipeline) RunLoop(ctx context.Context) error {
-	if n, err := p.ops.recoverStaleProcessing(ctx, p.staleAfter); err != nil {
+	startupStale := startupStaleAfter
+	if p.staleAfter > 0 && p.staleAfter < startupStale {
+		startupStale = p.staleAfter
+	}
+	if n, err := p.ops.recoverStaleProcessing(ctx, startupStale); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -396,8 +403,12 @@ func (p *Pipeline) processItem(ctx context.Context, j store.JobPosting) error {
 		return p.fail(ctx, j.ID, "empty embedding")
 	}
 
-	// --- Mark extracted ---
+	// --- Mark extracted (only after embed succeeds so 'done' postings never lack embeddings) ---
 	if err := p.ops.markExtracted(ctx, j.ID, metrics, p.version); err != nil {
+		if ctx.Err() != nil {
+			p.releaseToPending(ctx, j.ID)
+			return ctx.Err()
+		}
 		return fmt.Errorf("mark extracted: %w", err)
 	}
 	j.ExtractedMetrics = &metrics

@@ -1,13 +1,13 @@
 # Vietnam IT Job Market Listener (`jml`)
 
-Hệ thống thu thập, chuẩn hóa và phân tích thị trường việc làm IT tại Việt Nam phục vụ nhu cầu cá nhân (không repost nguyên văn JD, không thương mại hóa). Dữ liệu được thu thập tự động từ 4 sàn tuyển dụng: **VietnamWorks**, **TopDev**, **TopCV (mảng IT)** và **ITViec**, qua pipeline trích xuất AI + khử trùng lặp 3 tầng, hiển thị đồng bộ trên **Web Dashboard** và **Terminal UI (`jml tui`)**.
+Hệ thống thu thập, chuẩn hóa và phân tích thị trường việc làm IT tại Việt Nam phục vụ nhu cầu cá nhân (không repost nguyên văn JD, không thương mại hóa). Dữ liệu được thu thập tự động từ 3 sàn tuyển dụng: **VietnamWorks**, **TopDev** và **ITViec**, qua pipeline trích xuất AI + khử trùng lặp 3 tầng, hiển thị đồng bộ trên **Web Dashboard** và **Terminal UI (`jml tui`)**.
 
 ---
 
 ## 1. Tổng quan & Tính năng chính
 
-- **Thu thập dữ liệu 4 nguồn tự động (2 lần/ngày)**:
-  - Hỗ trợ `vietnamworks`, `topdev`, `topcv`, `itviec` theo chiến lược **HTTP/API-first**, chỉ khởi tạo lazy headless browser (`go-rod` + `go-rod/stealth`) khi gặp anti-bot/Cloudflare.
+- **Thu thập dữ liệu 3 nguồn tự động (2 lần/ngày)**:
+  - Hỗ trợ `vietnamworks`, `topdev`, `itviec` theo chiến lược **HTTP/API-first**, chỉ khởi tạo lazy headless browser (`go-rod` + `go-rod/stealth`) khi gặp anti-bot/Cloudflare.
   - Rate limit `3–6s` kèm jitter, dừng phân trang sớm khi dữ liệu không đổi `content_hash`, cô lập lỗi từng nguồn và lưu trữ raw data lake (`job_postings.raw_payload`) lâu dài để dễ tái xử lý.
   - Scheduler cron mặc định `0 7,19 * * *` (giờ Việt Nam, kèm jitter) và dùng PostgreSQL advisory lock (`pg_try_advisory_lock`) tránh chạy chồng chéo.
 - **Trích xuất Metrics & Embedding bằng AI/LLM**:
@@ -53,7 +53,7 @@ job-market-listener/
 │       ├── analytics/               # Tổng hợp xu hướng WoW/MoM/YoY, work_mode, facets
 │       ├── api/                     # REST handlers, security/CSRF/ADMIN_TOKEN middleware, SPA
 │       ├── config/                  # Đọc & validate biến môi trường
-│       ├── crawler/                 # Interface Source, HTTP/Rod/SSRF-safe helpers & 4 nguồn
+│       ├── crawler/                 # Interface Source, HTTP/Rod/SSRF-safe helpers & 3 nguồn
 │       ├── cv/                      # Parse PDF/DOCX hardened, hybrid filter & LLM match
 │       ├── dedup/                   # Dedup 3 tầng (deterministic, blocking, LLM)
 │       ├── llm/                     # Leaf package: OpenAI-compatible HTTP client

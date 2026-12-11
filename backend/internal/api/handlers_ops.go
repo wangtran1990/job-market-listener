@@ -106,7 +106,29 @@ func (a *App) handleCrawlTrigger(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to trigger crawl", Code: "crawl_failed"})
 		return
 	}
-	respondJSON(w, http.StatusAccepted, CrawlTriggerResponse{Started: true, Sources: sources, Message: "crawl accepted"})
+	if len(sources) == 0 && len(req.Sources) == 0 {
+		var (
+			cfgs    []store.SourceConfig
+			listErr error
+		)
+		if a.ops != nil && a.ops.listSources != nil {
+			cfgs, listErr = a.ops.listSources(r.Context())
+		} else if a.Store != nil {
+			cfgs, listErr = a.Store.ListSources(r.Context())
+		}
+		if listErr == nil {
+			for _, sc := range cfgs {
+				if sc.Enabled {
+					sources = append(sources, sc.Source)
+				}
+			}
+		}
+	}
+	respondJSON(w, http.StatusAccepted, CrawlTriggerResponse{
+		Started: true,
+		Sources: nonNilStrings(sources),
+		Message: "crawl accepted",
+	})
 }
 
 // handlePipelineStatus GET /api/pipeline/status

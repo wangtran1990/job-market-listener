@@ -63,6 +63,9 @@ export function JobDetailDrawer({
 
   if (!isOpen) return null;
 
+  const skills = job?.skills ?? [];
+  const languageReq = job?.language_req ?? [];
+  const sources = job?.sources ?? [];
   const safeLinks = (job?.source_links ?? []).flatMap((sl, index) => {
     const href = getSafeExternalUrl(sl.url);
     return href ? [{ key: `${sl.source}-${index}`, source: sl.source, href }] : [];
@@ -140,15 +143,34 @@ export function JobDetailDrawer({
                     {formatExperience(job.exp_years_min, job.exp_years_max)}
                   </span>
                 </div>
+                {sources.length > 0 && (
+                  <div className="meta-item">
+                    <span className="meta__label">Nguồn</span>
+                    <span className="meta__value">{sources.join(", ")}</span>
+                  </div>
+                )}
               </div>
 
-              {job.skills.length > 0 && (
+              {skills.length > 0 && (
                 <div className="drawer__section">
                   <h3 className="drawer__section-title">Kỹ năng</h3>
                   <div className="skill-tags">
-                    {job.skills.map((s) => (
+                    {skills.map((s) => (
                       <span key={s} className="skill-tag">
                         {s}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {languageReq.length > 0 && (
+                <div className="drawer__section">
+                  <h3 className="drawer__section-title">Yêu cầu ngôn ngữ</h3>
+                  <div className="skill-tags">
+                    {languageReq.map((lang) => (
+                      <span key={lang} className="skill-tag">
+                        {lang}
                       </span>
                     ))}
                   </div>

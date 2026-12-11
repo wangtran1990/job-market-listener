@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -35,6 +36,7 @@ type Client struct {
 	apiKey      string
 	httpClient  *http.Client
 	baseBackoff time.Duration
+	embedDims   int
 }
 
 // New constructs an OpenAI-compatible LLM client with pooled HTTP transport.
@@ -59,6 +61,21 @@ func New(baseURL, apiKey string, timeout time.Duration) *Client {
 		},
 		baseBackoff: defaultBaseBackoff,
 	}
+}
+
+// WithEmbeddingDims configures the target embedding dimensionality. When positive,
+// Embed sends "dimensions" (falling back once without it on HTTP 400) and applies
+// MRL truncation + L2 normalization when the provider returns more dimensions.
+func (c *Client) WithEmbeddingDims(dims int) *Client {
+	if c == nil {
+		return nil
+	}
+	if dims > 0 {
+		c.embedDims = dims
+	} else {
+		c.embedDims = 0
+	}
+	return c
 }
 
 // Chat sends a chat completion request. jsonMode requests a JSON object response.
@@ -99,22 +116,69 @@ func (c *Client) Embed(ctx context.Context, model string, texts []string) ([][]f
 	if len(texts) == 0 {
 		return nil, Usage{}, nil
 	}
-	data, err := json.Marshal(embedRequest{Model: model, Input: texts})
+	data, err := json.Marshal(embedRequest{Model: model, Input: texts, Dimensions: c.embedDims})
 	if err != nil {
 		return nil, Usage{}, fmt.Errorf("marshal embed request: %w", err)
 	}
 
 	var result embedResponse
 	usage, err := c.postJSON(ctx, "/embeddings", data, &result)
+	if err != nil && c.embedDims > 0 {
+		var se *statusError
+		if errors.As(err, &se) && se.status == http.StatusBadRequest {
+			// Some OpenAI-compatible providers reject the optional "dimensions" field with HTTP 400;
+			// retry once without it and apply MRL truncation below.
+			fallbackData, merr := json.Marshal(embedRequest{Model: model, Input: texts})
+			if merr != nil {
+				return nil, Usage{}, fmt.Errorf("marshal embed fallback request: %w", merr)
+			}
+			result = embedResponse{}
+			usage, err = c.postJSON(ctx, "/embeddings", fallbackData, &result)
+		}
+	}
 	if err != nil {
 		return nil, usage, err
 	}
 	vecs := make([][]float32, 0, len(result.Data))
 	for _, d := range result.Data {
-		vecs = append(vecs, d.Embedding)
+		vec := d.Embedding
+		if c.embedDims > 0 {
+			if len(vec) < c.embedDims {
+				return nil, usage, fmt.Errorf("llm: embedding returned %d dims, expected %d", len(vec), c.embedDims)
+			}
+			if len(vec) > c.embedDims {
+				vec = truncateAndNormalize(vec, c.embedDims)
+			}
+		}
+		vecs = append(vecs, vec)
 	}
 	return vecs, usage, nil
 }
+
+func truncateAndNormalize(vec []float32, dims int) []float32 {
+	out := make([]float32, dims)
+	copy(out, vec[:dims])
+	var sumSq float64
+	for _, v := range out {
+		fv := float64(v)
+		sumSq += fv * fv
+	}
+	if sumSq > 0 {
+		norm := math.Sqrt(sumSq)
+		for i, v := range out {
+			out[i] = float32(float64(v) / norm)
+		}
+	}
+	return out
+}
+
+type statusError struct {
+	status int
+	err    error
+}
+
+func (e *statusError) Error() string { return e.err.Error() }
+func (e *statusError) Unwrap() error { return e.err }
 
 func (c *Client) postJSON(ctx context.Context, path string, data []byte, v any) (Usage, error) {
 	resp, err := c.doWithRetry(ctx, path, data)
@@ -129,7 +193,7 @@ func (c *Client) postJSON(ctx context.Context, path string, data []byte, v any) 
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return Usage{}, c.handleError(resp.StatusCode, raw)
+		return Usage{}, &statusError{status: resp.StatusCode, err: c.handleError(resp.StatusCode, raw)}
 	}
 
 	if err := json.Unmarshal(raw, v); err != nil {
@@ -356,8 +420,9 @@ type chatResponse struct {
 }
 
 type embedRequest struct {
-	Model string   `json:"model"`
-	Input []string `json:"input"`
+	Model      string   `json:"model"`
+	Input      []string `json:"input"`
+	Dimensions int      `json:"dimensions,omitempty"`
 }
 
 type embedResponse struct {

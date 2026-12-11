@@ -15,6 +15,7 @@
 - [x] Phase 7: Refactor Cấu trúc, Hiệu năng, Chống Race Condition & Tối ưu DB
 - [x] Phase 8: Audit & Vá Lỗi An Ninh Bảo Mật Toàn Diện
 - [x] Phase 9: Xây dựng Bubble Tea TUI, Kiểm định, Khởi chạy Service & Hướng dẫn
+- [x] Phase 10: Sửa lỗi thực tế (Embedding 1536 dims, API null slices/Web crashes, gỡ bỏ TopCV & sửa triệt để Bubble Tea TUI)
 
 ## Nhật ký hành động (Step-by-step Action Log)
 
@@ -56,3 +57,8 @@
 | 34 | Phase 9 | Viết & chạy kiểm thử TUI + hồi quy toàn bộ Backend (`go test -race ./...`) & Frontend (`tsc --noEmit`, `npm run build`) | `@go-specialist`, `@reviewer` | `backend/internal/tui/tui_test.go`; verify độc lập: gofmt/vet/build sạch, `go test -race` 17/17 PASS, `tsc`+`vite build` PASS, `AGENTS.md` PASS | `[x]` Done |
 | 35 | Phase 9 | Build Docker image, khởi chạy service thực tế (`docker compose up -d --build`), verify health/API/Web Dashboard & kết nối `jml tui` thực tế | `@fixer` | Stack `db`+`app` healthy (`127.0.0.1:5432`/`8080`), migrations 00001–00003 Applied, `./bin/jml` built, E2E HTTP 200/403/401 verified | `[x]` Done |
 | 36 | Phase 9 | Cập nhật `README.md` (hướng dẫn vận hành, `.env`, Web Dashboard, CLI & phím tắt `jml tui`) và nghiệm thu hoàn tất | `@fixer` | `README.md` hoàn chỉnh | `[x]` Done |
+| 37 | Phase 10 | Cập nhật tài liệu & tracking log (3 nguồn active, embedding 1536 dims, TUI layout overhaul) | `@fixer` | `document/*.md`, `README.md` | `[x]` Done |
+| 38 | Phase 10 | Backend fixes: embedding 1536 dims + MRL L2-norm, pipeline markExtracted/RetryDead, non-null JSON slices, trends series window, gỡ bỏ hoàn toàn TopCV + migration 00004 | `@go-specialist` | `backend/internal/{llm,pipeline,store,api,runner}/`, `backend/migrations/00004_*.sql`; verify: gofmt/vet/build/test -race PASS, 0 `topcv` | `[x]` Done |
+| 39 | Phase 10 | Frontend fixes: null-safety guards (`?? []`), bộ lọc source ở `JobFilters`, label % ở `DistributionChart`, empty-state Dashboard | `@ts-specialist` | `frontend/src/features/`; verify: `tsc --noEmit` & `vite build` PASS | `[x]` Done |
+| 40 | Phase 10 | Overhaul toàn diện Bubble Tea TUI (box-model, ANSI-safe Truncate/Width, bỏ Background conflict, fix Tab 1–4 focus/table padding/keybindings & geometry tests) | `@go-specialist` | `backend/internal/tui/`; verify: `TestFrameGeometryAllTabsAndStates` + `-race` PASS | `[x]` Done |
+| 41 | Phase 10 | Audit độc lập, rebuild container + `./bin/jml`, migrate 00004, reprocess 574 tin thật, kiểm chứng Web Dashboard/Jobs/CVMatch/Ops qua browser & TUI live | `@reviewer`, `@fixer`, `@browser` | Stack `db`+`app` healthy, 0 console/network error, `canonical_jobs` populated (`86+` jobs), live TUI `120x35` PASS | `[x]` Done |

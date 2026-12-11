@@ -32,6 +32,14 @@ const (
 	cvInputMinSalary
 )
 
+type cvFocus int
+
+const (
+	cvFocusPanel cvFocus = iota
+	cvFocusList
+	cvFocusDetail
+)
+
 var cvFilterLabels = []string{
 	"Posted",
 	"City",
@@ -46,6 +54,7 @@ type cvMatchState struct {
 	pathInput   textinput.Model
 	salaryInput textinput.Model
 	inputTarget cvInputTarget
+	focus       cvFocus
 
 	filePicker  filepicker.Model
 	pickingFile bool
@@ -96,6 +105,7 @@ func newCVMatchState() cvMatchState {
 		pathInput:   pi,
 		salaryInput: si,
 		filePicker:  fp,
+		focus:       cvFocusPanel,
 		filter: CVMatchFilterDTO{
 			PostedWithin: 30,
 		},
@@ -103,18 +113,60 @@ func newCVMatchState() cvMatchState {
 	}
 }
 
+func (c *cvMatchState) filterCardHeight(width int) int {
+	if width >= 116 {
+		return 4
+	}
+	return 5
+}
+
+func (c *cvMatchState) layoutMetrics(width, height int) (inputCardH, filterAreaH, resH, leftW, rightW int) {
+	inputCardH = 4
+	if c.filterOpen {
+		filterAreaH = c.filterCardHeight(width)
+	} else {
+		filterAreaH = 1
+	}
+	resH = max(5, height-inputCardH-filterAreaH)
+	leftW = min(max(24, width-24), max(24, (width*40)/100))
+	if leftW < 20 {
+		leftW = width / 2
+	}
+	rightW = max(18, width-leftW-1)
+	return inputCardH, filterAreaH, resH, leftW, rightW
+}
+
 func (c *cvMatchState) resize(width, height int) {
 	c.lastWidth = width
 	c.lastHeight = height
-	c.pathInput.Width = max(24, width-32)
-	c.salaryInput.Width = max(18, width-32)
-	c.filePicker.Height = max(6, height-10)
+	c.pathInput.Width = max(16, width-38)
+	c.salaryInput.Width = max(16, width-36)
+	c.filePicker.Height = max(4, height-6)
 
-	leftW := max(26, (width*40)/100)
-	rightW := max(28, width-leftW-1)
-	c.detailVP.Width = max(20, rightW-4)
-	c.detailVP.Height = max(6, height-12)
+	_, _, resH, _, rightW := c.layoutMetrics(width, height)
+	c.detailVP.Width = max(16, rightW-4)
+	c.detailVP.Height = max(3, resH-3)
 	c.syncDetailViewport()
+}
+
+func (c *cvMatchState) maxSelectableIdx() int {
+	if c.result == nil || len(c.result.Items) == 0 {
+		return -1
+	}
+	return min(10, len(c.result.Items)) - 1
+}
+
+func (c *cvMatchState) clampSelectedIdx() {
+	maxIdx := c.maxSelectableIdx()
+	if maxIdx < 0 {
+		c.selectedIdx = 0
+		return
+	}
+	if c.selectedIdx < 0 {
+		c.selectedIdx = 0
+	} else if c.selectedIdx > maxIdx {
+		c.selectedIdx = maxIdx
+	}
 }
 
 func (c *cvMatchState) discoverRecentCmd() tea.Cmd {
@@ -158,9 +210,18 @@ func (c *cvMatchState) runMatchCmd(client *Client) tea.Cmd {
 	}
 }
 
-func (c *cvMatchState) updateFilePickerMsg(msg tea.Msg, _ *AppModel) tea.Cmd {
+func (c *cvMatchState) updateNonKey(msg tea.Msg) tea.Cmd {
 	var cmd tea.Cmd
-	c.filePicker, cmd = c.filePicker.Update(msg)
+	if c.pickingFile {
+		c.filePicker, cmd = c.filePicker.Update(msg)
+		return cmd
+	}
+	switch c.inputTarget {
+	case cvInputPath:
+		c.pathInput, cmd = c.pathInput.Update(msg)
+	case cvInputMinSalary:
+		c.salaryInput, cmd = c.salaryInput.Update(msg)
+	}
 	return cmd
 }
 
@@ -235,7 +296,16 @@ func (c *cvMatchState) updateInput(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 
 func (c *cvMatchState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 	switch {
+	case msg.Type == tea.KeyTab || msg.String() == "tab":
+		if c.result != nil && len(c.result.Items) > 0 {
+			c.focus = (c.focus + 1) % 3
+		} else {
+			c.focus = cvFocusPanel
+		}
+		return nil
+
 	case key.Matches(msg, app.keys.EditCVPath):
+		c.focus = cvFocusPanel
 		c.inputTarget = cvInputPath
 		c.pathInput.Focus()
 		app.mode = ModeInput
@@ -243,8 +313,10 @@ func (c *cvMatchState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 		return textinput.Blink
 
 	case key.Matches(msg, app.keys.OpenPicker):
+		c.focus = cvFocusPanel
 		c.pickingFile = true
 		c.inputTarget = cvInputNone
+		c.resize(app.contentWidth(), app.contentHeight())
 		app.mode = ModeInput
 		app.syncKeyMapContext()
 		return c.filePicker.Init()
@@ -261,22 +333,26 @@ func (c *cvMatchState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 
 	case key.Matches(msg, app.keys.ToggleFilt):
 		c.filterOpen = !c.filterOpen
+		if c.filterOpen {
+			c.focus = cvFocusPanel
+		}
+		c.resize(app.contentWidth(), app.contentHeight())
 		return nil
 
 	case key.Matches(msg, app.keys.Left):
-		if c.filterOpen {
+		if c.filterOpen && c.focus == cvFocusPanel {
 			c.filterIdx = (c.filterIdx + len(cvFilterLabels) - 1) % len(cvFilterLabels)
 		}
 		return nil
 
 	case key.Matches(msg, app.keys.Right):
-		if c.filterOpen {
+		if c.filterOpen && c.focus == cvFocusPanel {
 			c.filterIdx = (c.filterIdx + 1) % len(cvFilterLabels)
 		}
 		return nil
 
-	case msg.String() == " ":
-		if c.filterOpen {
+	case msg.String() == " " || key.Matches(msg, app.keys.Enter):
+		if c.filterOpen && c.focus == cvFocusPanel {
 			return c.activateFilterChip(app)
 		}
 		return nil
@@ -302,6 +378,11 @@ func (c *cvMatchState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 		)
 
 	case key.Matches(msg, app.keys.Up):
+		if c.focus == cvFocusDetail {
+			var cmd tea.Cmd
+			c.detailVP, cmd = c.detailVP.Update(msg)
+			return cmd
+		}
 		if c.result != nil && c.selectedIdx > 0 {
 			c.selectedIdx--
 			c.syncDetailViewport()
@@ -309,24 +390,26 @@ func (c *cvMatchState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 		return nil
 
 	case key.Matches(msg, app.keys.Down):
-		if c.result != nil && c.selectedIdx < len(c.result.Items)-1 {
+		if c.focus == cvFocusDetail {
+			var cmd tea.Cmd
+			c.detailVP, cmd = c.detailVP.Update(msg)
+			return cmd
+		}
+		maxIdx := c.maxSelectableIdx()
+		if maxIdx >= 0 && c.selectedIdx < maxIdx {
 			c.selectedIdx++
 			c.syncDetailViewport()
 		}
 		return nil
 
-	case msg.String() == "pgdown":
-		var cmd tea.Cmd
-		c.detailVP, cmd = c.detailVP.Update(msg)
-		return cmd
-
-	case msg.String() == "pgup":
+	case msg.String() == "pgdown", msg.String() == "pgup":
 		var cmd tea.Cmd
 		c.detailVP, cmd = c.detailVP.Update(msg)
 		return cmd
 	}
 
 	// Open / copy source link of selected CV match item
+	c.clampSelectedIdx()
 	if c.result != nil && c.selectedIdx >= 0 && c.selectedIdx < len(c.result.Items) {
 		links := safeLinks(c.result.Items[c.selectedIdx].SourceLinks)
 		s := msg.String()
@@ -335,12 +418,6 @@ func (c *cvMatchState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 		}
 		if s == "y" && len(links) > 0 {
 			return app.copyOrShowURL(links[0].URL)
-		}
-		if len(s) == 1 && s[0] >= '1' && s[0] <= '9' {
-			idx := int(s[0] - '1')
-			if idx < len(links) {
-				return app.openURL(links[idx].URL)
-			}
 		}
 	}
 	return nil
@@ -374,7 +451,7 @@ func (c *cvMatchState) activateFilterChip(app *AppModel) tea.Cmd {
 	case 5: // Source
 		opts := c.facets.Sources
 		if len(opts) == 0 {
-			opts = []string{"vietnamworks", "topdev", "topcv", "itviec"}
+			opts = []string{"vietnamworks", "topdev", "itviec"}
 		}
 		c.filter.Source = cyclePtrOption(c.filter.Source, opts)
 	case 6: // MinSalary
@@ -405,20 +482,21 @@ func cyclePtrOption(cur *string, opts []string) *string {
 }
 
 func (c *cvMatchState) syncDetailViewport() {
+	c.clampSelectedIdx()
 	if c.result == nil || len(c.result.Items) == 0 || c.selectedIdx < 0 || c.selectedIdx >= len(c.result.Items) {
 		c.detailVP.SetContent(StyleMuted.Render("Chọn một kết quả ở danh sách bên trái để xem lý do khớp, skill gaps và gợi ý chỉnh CV."))
 		return
 	}
 	it := c.result.Items[c.selectedIdx]
-	w := max(24, c.detailVP.Width)
+	w := max(20, c.detailVP.Width)
 	var lines []string
 	lines = append(lines, StyleTitle.Render(fmt.Sprintf("#%d · %s", c.selectedIdx+1, it.Job.Title)))
 	lines = append(lines, StyleSubtitle.Render(it.Job.Company))
-	lines = append(lines, "Điểm phù hợp: "+RenderScoreBar(it.MatchScore, min(20, max(10, w-24))))
-	lines = append(lines, StyleDim.Render(fmt.Sprintf("Lương: %s · %s · %s",
+	lines = append(lines, "Điểm phù hợp: "+RenderScoreBar(it.MatchScore, min(20, max(8, w-24))))
+	lines = append(lines, WrapText(StyleDim.Render(fmt.Sprintf("Lương: %s · %s · %s",
 		FormatSalaryRange(it.Job.SalaryMinVND, it.Job.SalaryMaxVND, it.Job.SalaryNegotiable),
 		derefStr(it.Job.City, "-"),
-		derefStr(it.Job.WorkMode, "-"))))
+		derefStr(it.Job.WorkMode, "-"))), w))
 
 	lines = append(lines, "")
 	lines = append(lines, StyleSuccess.Render("✓ Lý do phù hợp:"))
@@ -449,12 +527,12 @@ func (c *cvMatchState) syncDetailViewport() {
 
 	links := safeLinks(it.SourceLinks)
 	lines = append(lines, "")
-	lines = append(lines, StyleSubtitle.Render("🔗 Liên kết tin gốc (x/1-9 mở, y chép):"))
+	lines = append(lines, StyleSubtitle.Render("🔗 Liên kết tin gốc (x mở link · y chép):"))
 	if len(links) == 0 {
 		lines = append(lines, StyleMuted.Render("  (Không có liên kết hợp lệ)"))
 	}
 	for i, l := range links {
-		lines = append(lines, fmt.Sprintf("  [%d] %s: %s", i+1, ShortSource(l.Source), l.URL))
+		lines = append(lines, WrapText(fmt.Sprintf("  [%d] %s: %s", i+1, ShortSource(l.Source), l.URL), w))
 	}
 
 	c.detailVP.SetContent(strings.Join(lines, "\n"))
@@ -463,64 +541,61 @@ func (c *cvMatchState) syncDetailViewport() {
 
 func (c *cvMatchState) view(width, height int, matching bool, elapsed int) string {
 	if c.pickingFile {
-		box := StyleCardActive.Width(width).Height(height).Render(
-			StyleSubtitle.Render("Chọn file CV (.pdf / .docx <= 5MB)") +
-				StyleMuted.Render("  (Enter chọn · Backspace lên thư mục · Esc hủy)\n\n") +
-				c.filePicker.View(),
-		)
-		return box
+		title := StyleSubtitle.Render("Chọn file CV (.pdf / .docx <= 5MB)") +
+			StyleMuted.Render("  (Enter chọn · Backspace lên thư mục · Esc hủy)")
+		fpLines := append([]string{""}, strings.Split(c.filePicker.View(), "\n")...)
+		return RenderCard(title, fpLines, width, height, true)
 	}
 
-	// File selection & status row
+	inputCardH, _, resH, leftW, rightW := c.layoutMetrics(width, height)
+
 	statusBadge := StyleMuted.Render("Chưa chọn file")
 	if c.cvValid {
 		statusBadge = RenderBadge(fmt.Sprintf("✓ %s · %s", c.cvKind, FormatBytes(c.cvSize)), ColorBg, ColorSuccess)
 	} else if c.cvErr != "" {
-		statusBadge = RenderBadge("✗ "+Truncate(c.cvErr, 28), ColorBg, ColorDanger)
+		statusBadge = RenderBadge("✗ "+TruncateANSI(c.cvErr, 26), ColorBg, ColorDanger)
 	}
 
-	inputCard := StyleCard.Width(width).Render(
-		lipgloss.JoinHorizontal(lipgloss.Center,
-			lipgloss.NewStyle().Width(max(24, width-36)).Render(c.pathInput.View()),
-			" ",
-			statusBadge,
-		) + "\n" +
-			c.renderSuggestionsLine(width-4),
+	innerInputW := max(16, width-4)
+	badgeW := lipgloss.Width(statusBadge)
+	pathSlotW := max(12, innerInputW-badgeW-1)
+	row1 := lipgloss.JoinHorizontal(lipgloss.Center,
+		PadRightANSI(c.pathInput.View(), pathSlotW),
+		" ",
+		statusBadge,
 	)
+	row2 := c.renderSuggestionsLine(innerInputW)
+	panelActive := c.focus == cvFocusPanel || c.inputTarget == cvInputPath
+	inputCard := RenderCard("", []string{row1, row2}, width, inputCardH, panelActive && !c.filterOpen)
 
-	var parts []string
-	parts = append(parts, inputCard)
+	parts := []string{inputCard}
 
 	if c.filterOpen {
 		parts = append(parts, c.renderFilterStrip(width))
 	} else {
-		actionLine := fmt.Sprintf("Bộ lọc: %s  |  [e] Nhập path  [Ctrl+O] Duyệt file  [g] Gợi ý  [f] Bộ lọc  [Ctrl+R] Đối chiếu CV",
+		actionLine := fmt.Sprintf("Bộ lọc: %s  |  [e] Nhập path  [Ctrl+O] Duyệt  [g] Gợi ý  [f] Lọc  [Ctrl+R] Đối chiếu  [Tab] Đổi vùng",
 			c.filterSummary())
 		if matching {
 			actionLine = StyleWarning.Render(fmt.Sprintf("⏳ Đang đối chiếu CV qua AI (%ds)... Bạn vẫn có thể chuyển sang tab khác.", elapsed))
+		} else {
+			actionLine = StyleMuted.Render(actionLine)
 		}
-		parts = append(parts, StyleMuted.Render(Truncate(actionLine, width)))
+		parts = append(parts, TruncateANSI(actionLine, width))
 	}
 
-	usedH := 0
-	for _, p := range parts {
-		usedH += lipgloss.Height(p)
-	}
-	resH := max(6, height-usedH-1)
-	parts = append(parts, c.renderResultsArea(width, resH))
-
+	parts = append(parts, c.renderResultsArea(width, resH, leftW, rightW))
 	return lipgloss.JoinVertical(lipgloss.Left, parts...)
 }
 
 func (c *cvMatchState) renderSuggestionsLine(maxW int) string {
 	if len(c.suggestions) == 0 {
-		return StyleDim.Render("Gợi ý nhanh: Không thấy file PDF/DOCX <= 5MB ở ., ~/Downloads, ~/Documents (nhấn Ctrl+O để duyệt)")
+		return StyleDim.Render(TruncateANSI("Gợi ý nhanh: Không thấy file PDF/DOCX <= 5MB ở ., ~/Downloads, ~/Documents (nhấn Ctrl+O để duyệt)", maxW))
 	}
 	var names []string
 	for i, s := range c.suggestions {
-		names = append(names, fmt.Sprintf("%d:%s(%s)", i+1, Truncate(s.Name, 18), s.Kind))
+		names = append(names, fmt.Sprintf("%d:%s(%s)", i+1, TruncateANSI(s.Name, 18), s.Kind))
 	}
-	return StyleDim.Render("Gợi ý [g]: " + Truncate(strings.Join(names, " · "), max(16, maxW-12)))
+	return StyleDim.Render(TruncateANSI("Gợi ý [g]: "+strings.Join(names, " · "), maxW))
 }
 
 func (c *cvMatchState) filterSummary() string {
@@ -562,19 +637,32 @@ func (c *cvMatchState) renderFilterStrip(width int) string {
 		minSalPtrLabel(c.filter.MinSalary),
 	}
 	chips := make([]string, len(cvFilterLabels))
+	maxValW := 10
+	if width < 95 {
+		maxValW = 7
+	}
 	for i, lbl := range cvFilterLabels {
-		txt := lbl + ": " + Truncate(vals[i], 12)
+		txt := lbl + ":" + TruncateANSI(vals[i], maxValW)
 		if i == c.filterIdx {
 			chips[i] = RenderBadge(txt, ColorBg, ColorCyan)
 		} else {
 			chips[i] = RenderBadge(txt, ColorText, ColorSurfaceElev)
 		}
 	}
-	line2 := StyleDim.Render("←/→ chọn · Space đổi giá trị · Ctrl+R chạy đối chiếu · f ẩn bộ lọc")
+
+	var lines []string
+	if width >= 116 {
+		lines = append(lines, strings.Join(chips, " "))
+	} else {
+		lines = append(lines, strings.Join(chips[:4], " "))
+		lines = append(lines, strings.Join(chips[4:], " "))
+	}
+	line2 := StyleDim.Render("←/→ chọn · Enter/Space đổi giá trị · Ctrl+R chạy đối chiếu · f ẩn bộ lọc")
 	if c.inputTarget == cvInputMinSalary {
 		line2 = c.salaryInput.View() + StyleDim.Render("  (Enter áp dụng · Esc hủy)")
 	}
-	return StyleCardActive.Width(width).Render(strings.Join(chips, " ") + "\n" + line2)
+	lines = append(lines, line2)
+	return RenderCard("", lines, width, c.filterCardHeight(width), true)
 }
 
 func minSalPtrLabel(p *int64) string {
@@ -584,43 +672,60 @@ func minSalPtrLabel(p *int64) string {
 	return FormatVND(*p)
 }
 
-func (c *cvMatchState) renderResultsArea(width, height int) string {
-	leftW := max(26, (width*40)/100)
-	rightW := max(28, width-leftW-1)
-
+func (c *cvMatchState) renderResultsArea(width, height, leftW, rightW int) string {
 	if c.result == nil {
-		msg := "Chọn file CV (.pdf/.docx <= 5MB) rồi nhấn Ctrl+R để đối chiếu với các tin tuyển dụng mới nhất.\n" +
-			"• File CV chỉ được đọc tạm trong RAM khi đối chiếu, không lưu vào cơ sở dữ liệu."
-		return StyleCard.Width(width).Height(height).Render(StyleMuted.Render(msg))
+		lines := []string{
+			StyleMuted.Render("Chọn file CV (.pdf/.docx <= 5MB) rồi nhấn Ctrl+R để đối chiếu với các tin tuyển dụng mới nhất."),
+			StyleMuted.Render("• File CV chỉ được đọc tạm trong RAM khi đối chiếu, không lưu vào cơ sở dữ liệu."),
+		}
+		return RenderCard("", lines, width, height, false)
 	}
 	if len(c.result.Items) == 0 {
-		return StyleCard.Width(width).Height(height).Render(StyleWarning.Render("Không tìm thấy công việc phù hợp với bộ lọc hiện tại."))
+		return RenderCard("", []string{StyleWarning.Render("Không tìm thấy công việc phù hợp với bộ lọc hiện tại.")}, width, height, false)
 	}
 
+	selIdx := c.selectedIdx
+	maxIdx := c.maxSelectableIdx()
+	if selIdx < 0 {
+		selIdx = 0
+	} else if maxIdx >= 0 && selIdx > maxIdx {
+		selIdx = maxIdx
+	}
+
+	topCount := min(10, len(c.result.Items))
+	listTitle := StyleSubtitle.Render(fmt.Sprintf("Top %d kết quả (↑/↓ chọn · Tab đổi vùng)", topCount))
+	if c.focus == cvFocusList {
+		listTitle = StyleSubtitle.Render(fmt.Sprintf("▸ Top %d kết quả (↑/↓ chọn · Tab đổi vùng)", topCount))
+	}
+
+	innerLW := max(14, leftW-4)
 	var listLines []string
-	listLines = append(listLines, StyleSubtitle.Render(fmt.Sprintf("Top %d kết quả (↑/↓ chọn)", len(c.result.Items))))
-	innerLW := max(18, leftW-4)
-	for i, it := range c.result.Items {
-		if i >= 10 {
-			break
-		}
+	for i := 0; i < topCount; i++ {
+		it := c.result.Items[i]
 		prefix := "  "
 		titleStyle := lipgloss.NewStyle().Foreground(ColorText)
-		if i == c.selectedIdx {
+		if i == selIdx {
 			prefix = "▸ "
 			titleStyle = lipgloss.NewStyle().Foreground(ColorCyan).Bold(true)
 		}
-		line := fmt.Sprintf("%s#%d %s %s", prefix, i+1, RenderScoreBar(it.MatchScore, 6), titleStyle.Render(Truncate(it.Job.Title, max(8, innerLW-18))))
+		scorePart := RenderScoreBar(it.MatchScore, 5)
+		idxLabel := fmt.Sprintf("#%-2d", i+1)
+		titleBudget := max(6, innerLW-lipgloss.Width(prefix)-lipgloss.Width(idxLabel)-1-lipgloss.Width(scorePart)-1)
+		line := fmt.Sprintf("%s%s %s %s", prefix, idxLabel, scorePart, titleStyle.Render(TruncateANSI(it.Job.Title, titleBudget)))
 		listLines = append(listLines, line)
-		if i == c.selectedIdx {
-			listLines = append(listLines, StyleDim.Render("    "+Truncate(it.Job.Company+" · "+FormatSalaryRange(it.Job.SalaryMinVND, it.Job.SalaryMaxVND, it.Job.SalaryNegotiable), innerLW-4)))
+		if i == selIdx {
+			sub := "    " + it.Job.Company + " · " + FormatSalaryRange(it.Job.SalaryMinVND, it.Job.SalaryMaxVND, it.Job.SalaryNegotiable)
+			listLines = append(listLines, StyleDim.Render(sub))
 		}
 	}
 
-	leftPane := StyleCard.Width(leftW).Height(height).Render(strings.Join(listLines, "\n"))
-	c.detailVP.Width = max(20, rightW-4)
-	c.detailVP.Height = max(4, height-2)
-	rightPane := StyleCard.Width(rightW).Height(height).Render(c.detailVP.View())
+	leftPane := RenderCard(listTitle, listLines, leftW, height, c.focus == cvFocusList)
+	vpLines := strings.Split(c.detailVP.View(), "\n")
+	rightTitle := StyleSubtitle.Render("Chi tiết phân tích") + StyleDim.Render(" (Tab cuộn · x mở link · y chép)")
+	if c.focus == cvFocusDetail {
+		rightTitle = StyleSubtitle.Render("▸ Chi tiết phân tích") + StyleDim.Render(" (↑/↓ cuộn · x mở link · y chép)")
+	}
+	rightPane := RenderCard(rightTitle, vpLines, rightW, height, c.focus == cvFocusDetail)
 
 	return lipgloss.JoinHorizontal(lipgloss.Top, leftPane, " ", rightPane)
 }

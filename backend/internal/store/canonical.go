@@ -303,7 +303,14 @@ SELECT source, url FROM job_postings WHERE canonical_job_id = $1 ORDER BY id
 
 // GetFacets returns distinct filter values for the UI.
 func (s *Store) GetFacets(ctx context.Context) (Facets, error) {
-	var f Facets
+	f := Facets{
+		Cities:    []string{},
+		Roles:     []string{},
+		Levels:    []string{},
+		Sources:   []string{},
+		WorkModes: []string{},
+		Skills:    []string{},
+	}
 	qs := []struct {
 		dest *[]string
 		q    string
@@ -398,7 +405,8 @@ func (s *Store) MatchCandidates(ctx context.Context, embedding []float32, f CVMa
 	q := `
 WITH top_jobs AS (
     SELECT c.id, c.title, c.company_raw, c.city, c.work_mode, c.level, c.role,
-           c.skills, c.salary_min_vnd, c.salary_max_vnd, c.posted_at,
+           c.skills, c.salary_negotiable, c.salary_min_vnd, c.salary_max_vnd,
+           c.sources, c.posted_at, c.last_seen_at,
            1 - (c.embedding <=> $1) AS vector_sim
     FROM canonical_jobs c
     WHERE ` + where + `
@@ -406,7 +414,8 @@ WITH top_jobs AS (
     LIMIT $` + fmt.Sprint(len(args)+1) + `
 )
 SELECT t.id, t.title, t.company_raw, t.city, t.work_mode, t.level, t.role,
-       t.skills, t.salary_min_vnd, t.salary_max_vnd, t.posted_at,
+       t.skills, t.salary_negotiable, t.salary_min_vnd, t.salary_max_vnd,
+       t.sources, t.posted_at, t.last_seen_at,
        t.vector_sim,
        COALESCE(
            (SELECT jsonb_agg(jsonb_build_object('source', jp.source, 'url', jp.url) ORDER BY jp.id)
@@ -431,7 +440,8 @@ ORDER BY t.vector_sim DESC
 		var linksJSON []byte
 		if err := rows.Scan(
 			&c.ID, &c.Title, &c.CompanyRaw, &c.City, &c.WorkMode, &c.Level, &c.Role,
-			&c.Skills, &c.SalaryMinVND, &c.SalaryMaxVND, &c.PostedAt,
+			&c.Skills, &c.SalaryNegotiable, &c.SalaryMinVND, &c.SalaryMaxVND,
+			&c.Sources, &c.PostedAt, &c.LastSeenAt,
 			&c.VectorSim, &linksJSON,
 		); err != nil {
 			return nil, fmt.Errorf("scan candidate: %w", err)

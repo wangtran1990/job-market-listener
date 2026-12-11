@@ -58,9 +58,13 @@ type opsState struct {
 	sources  []SourceConfigDTO
 	runs     []CrawlRunDTO
 
-	loading bool
-	loaded  bool
-	lastErr string
+	loading      bool
+	loaded       bool
+	lastErr      string
+	lastWidth    int
+	lastHeight   int
+	lastAdm      adminState
+	lastHasToken bool
 }
 
 func newOpsState() opsState {
@@ -73,7 +77,7 @@ func newOpsState() opsState {
 
 	pb := progress.New(
 		progress.WithSolidFill(string(ColorCyan)),
-		progress.WithWidth(32),
+		progress.WithWidth(28),
 	)
 
 	km := table.DefaultKeyMap()
@@ -94,30 +98,43 @@ func newOpsState() opsState {
 		Background(ColorPrimary).
 		Bold(true)
 
-	rt := table.New(table.WithColumns(buildRunsColumns(70)), table.WithFocused(true), table.WithHeight(10))
+	rt := table.New(table.WithColumns(buildRunsColumns(70)), table.WithFocused(false), table.WithHeight(10))
 	rt.KeyMap = km
 	rt.SetStyles(st)
 
-	ut := table.New(table.WithColumns(buildUsageColumns(70)), table.WithFocused(true), table.WithHeight(10))
+	ut := table.New(table.WithColumns(buildUsageColumns(70)), table.WithFocused(false), table.WithHeight(10))
 	ut.KeyMap = km
 	ut.SetStyles(st)
 
-	return opsState{
+	o := opsState{
 		tokenInput: ti,
+		focus:      opsFocusSources,
 		budgetBar:  pb,
 		runsTable:  rt,
 		usageTable: ut,
 	}
+	o.syncFocus()
+	return o
 }
 
-func buildRunsColumns(width int) []table.Column {
-	usable := max(46, width-4)
-	idW := 5
-	srcW := 7
-	stW := 9
-	startW := 11
-	cntW := 16
-	errW := max(8, usable-idW-srcW-stW-startW-cntW)
+// buildRunsColumns computes 6 columns for a card of outer width `cardWidth`,
+// subtracting len(cols)*2 for bubbles/table's default Padding(0, 1).
+func buildRunsColumns(cardWidth int) []table.Column {
+	const numCols = 6
+	innerW := max(20, cardWidth-4)
+	usable := max(numCols*2, innerW-numCols*2)
+
+	var idW, srcW, stW, startW, cntW int
+	switch {
+	case usable >= 48:
+		idW, srcW, stW, startW, cntW = 4, 6, 8, 11, 13
+	case usable >= 38:
+		idW, srcW, stW, startW, cntW = 3, 5, 7, 6, 11
+	default:
+		idW, srcW, stW, startW, cntW = 3, 4, 6, 5, 8
+	}
+	errW := max(2, usable-idW-srcW-stW-startW-cntW)
+
 	return []table.Column{
 		{Title: "ID", Width: idW},
 		{Title: "Nguồn", Width: srcW},
@@ -128,13 +145,21 @@ func buildRunsColumns(width int) []table.Column {
 	}
 }
 
-func buildUsageColumns(width int) []table.Column {
-	usable := max(46, width-4)
-	dayW := 10
-	purpW := 10
-	modW := max(14, usable-dayW-purpW-24)
-	tokW := 15
-	reqW := 6
+// buildUsageColumns computes 5 columns for a card of outer width `cardWidth`,
+// subtracting len(cols)*2 for bubbles/table's default Padding(0, 1).
+func buildUsageColumns(cardWidth int) []table.Column {
+	const numCols = 5
+	innerW := max(20, cardWidth-4)
+	usable := max(numCols*2, innerW-numCols*2)
+
+	var dayW, purpW, tokW, reqW int
+	if usable >= 45 {
+		dayW, purpW, tokW, reqW = 10, 8, 13, 5
+	} else {
+		dayW, purpW, tokW, reqW = 5, 7, 11, 4
+	}
+	modW := max(4, usable-dayW-purpW-tokW-reqW)
+
 	return []table.Column{
 		{Title: "Ngày", Width: dayW},
 		{Title: "Mục đích", Width: purpW},
@@ -144,14 +169,58 @@ func buildUsageColumns(width int) []table.Column {
 	}
 }
 
+func (o *opsState) syncFocus() {
+	if o.focus == opsFocusTable {
+		o.runsTable.Focus()
+		o.usageTable.Focus()
+	} else {
+		o.runsTable.Blur()
+		o.usageTable.Blur()
+	}
+}
+
+func (o *opsState) bannerHeight(adm adminState, hasToken bool) int {
+	switch {
+	case o.editingToken:
+		return 3
+	case adm == adminDisabled:
+		return 4
+	case adm == adminUnauthorized || (!hasToken && !o.loaded):
+		return 3
+	default:
+		return 0
+	}
+}
+
+func (o *opsState) layoutMetrics(width, height int, adm adminState, hasToken bool) (bannerH, pipelineH, bodyH, leftW, rightW int) {
+	bannerH = o.bannerHeight(adm, hasToken)
+	pipelineH = 4
+	bodyH = max(5, height-bannerH-pipelineH)
+	leftW = min(max(24, width-28), max(24, (width*32)/100))
+	if leftW < 20 {
+		leftW = width / 3
+	}
+	rightW = max(20, width-leftW-1)
+	return bannerH, pipelineH, bodyH, leftW, rightW
+}
+
+func (o *opsState) syncLayout(adm adminState, hasToken bool) {
+	o.lastAdm = adm
+	o.lastHasToken = hasToken
+	if o.lastWidth > 0 && o.lastHeight > 0 {
+		o.resize(o.lastWidth, o.lastHeight)
+	}
+}
+
 func (o *opsState) resize(width, height int) {
-	o.tokenInput.Width = max(24, width-28)
-	leftW := max(26, (width*32)/100)
-	rightW := max(30, width-leftW-1)
-	o.budgetBar.Width = max(16, min(42, width-46))
+	o.lastWidth = width
+	o.lastHeight = height
+	o.tokenInput.Width = max(18, width-48)
+	_, _, bodyH, _, rightW := o.layoutMetrics(width, height, o.lastAdm, o.lastHasToken)
+	o.budgetBar.Width = max(12, min(36, width-58))
 	o.runsTable.SetColumns(buildRunsColumns(rightW))
 	o.usageTable.SetColumns(buildUsageColumns(rightW))
-	tblH := max(5, height-12)
+	tblH := max(3, bodyH-3) // 2 card border lines + 1 header line
 	o.runsTable.SetHeight(tblH)
 	o.usageTable.SetHeight(tblH)
 	o.syncTables()
@@ -216,44 +285,83 @@ func (o *opsState) syncTables() {
 	}
 
 	rCols := o.runsTable.Columns()
-	errColW := 14
-	if len(rCols) > 5 && rCols[5].Width > 0 {
-		errColW = rCols[5].Width
+	rColW := func(idx, def int) int {
+		if idx < len(rCols) && rCols[idx].Width > 0 {
+			return rCols[idx].Width
+		}
+		return def
 	}
+	errColW := rColW(5, 10)
+	startW := rColW(3, 11)
 	rRows := make([]table.Row, len(o.runs))
 	for i, r := range o.runs {
 		errPreview := "-"
 		if r.ErrorSummary != nil && strings.TrimSpace(*r.ErrorSummary) != "" {
-			errPreview = Truncate(strings.ReplaceAll(*r.ErrorSummary, "\n", " "), errColW)
+			cleanErr := strings.ReplaceAll(strings.ReplaceAll(*r.ErrorSummary, "\r", ""), "\n", " ")
+			errPreview = TruncateANSI(cleanErr, errColW)
+		}
+		startedStr := r.StartedAt.Format("15:04")
+		if startW >= 11 {
+			startedStr = r.StartedAt.Format("01-02 15:04")
 		}
 		counts := fmt.Sprintf("%d/%d/%d/%d", r.FetchedCount, r.NewCount, r.UpdatedCount, r.FailedCount)
 		rRows[i] = table.Row{
-			fmt.Sprintf("%d", r.ID),
-			ShortSource(r.Source),
-			Truncate(r.Status, 9),
-			r.StartedAt.Format("01-02 15:04"),
-			counts,
+			TruncateANSI(fmt.Sprintf("%d", r.ID), rColW(0, 4)),
+			TruncateANSI(ShortSource(r.Source), rColW(1, 5)),
+			TruncateANSI(r.Status, rColW(2, 7)),
+			TruncateANSI(startedStr, startW),
+			TruncateANSI(counts, rColW(4, 11)),
 			errPreview,
 		}
 	}
 	o.runsTable.SetRows(rRows)
+	if len(rRows) > 0 {
+		if o.runsTable.Cursor() < 0 {
+			o.runsTable.SetCursor(0)
+		} else if o.runsTable.Cursor() >= len(rRows) {
+			o.runsTable.SetCursor(len(rRows) - 1)
+		}
+	}
 
 	uCols := o.usageTable.Columns()
-	modColW := 18
-	if len(uCols) > 2 && uCols[2].Width > 0 {
-		modColW = uCols[2].Width
+	uColW := func(idx, def int) int {
+		if idx < len(uCols) && uCols[idx].Width > 0 {
+			return uCols[idx].Width
+		}
+		return def
 	}
+	dayColW := uColW(0, 10)
 	uRows := make([]table.Row, len(o.pipeline.LLMUsage))
 	for i, u := range o.pipeline.LLMUsage {
+		dayVal := u.Day
+		if dayColW < 10 && len(dayVal) >= 10 {
+			dayVal = dayVal[5:10] // MM-DD
+		}
 		uRows[i] = table.Row{
-			u.Day,
-			Truncate(u.Purpose, 10),
-			Truncate(u.Model, modColW),
-			fmt.Sprintf("%d/%d", u.PromptTokens, u.CompletionTokens),
-			fmt.Sprintf("%d", u.Requests),
+			TruncateANSI(dayVal, dayColW),
+			TruncateANSI(u.Purpose, uColW(1, 8)),
+			TruncateANSI(u.Model, uColW(2, 12)),
+			TruncateANSI(fmt.Sprintf("%d/%d", u.PromptTokens, u.CompletionTokens), uColW(3, 11)),
+			TruncateANSI(fmt.Sprintf("%d", u.Requests), uColW(4, 4)),
 		}
 	}
 	o.usageTable.SetRows(uRows)
+	if len(uRows) > 0 {
+		if o.usageTable.Cursor() < 0 {
+			o.usageTable.SetCursor(0)
+		} else if o.usageTable.Cursor() >= len(uRows) {
+			o.usageTable.SetCursor(len(uRows) - 1)
+		}
+	}
+}
+
+func (o *opsState) updateNonKey(msg tea.Msg) tea.Cmd {
+	if !o.editingToken {
+		return nil
+	}
+	var cmd tea.Cmd
+	o.tokenInput, cmd = o.tokenInput.Update(msg)
+	return cmd
 }
 
 func (o *opsState) updateInput(msg tea.KeyMsg, app *AppModel) tea.Cmd {
@@ -271,6 +379,7 @@ func (o *opsState) updateInput(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 		o.tokenInput.SetValue("")
 		app.mode = ModeNormal
 		app.syncKeyMapContext()
+		o.syncLayout(app.adminStatus, app.client.HasToken())
 		return nil
 	}
 
@@ -284,8 +393,10 @@ func (o *opsState) updateInput(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 		app.syncKeyMapContext()
 		if tok == "" {
 			app.adminStatus = adminUnknown
+			o.syncLayout(app.adminStatus, app.client.HasToken())
 			return app.setToast(toastInfo, "Đã xóa ADMIN_TOKEN khỏi RAM")
 		}
+		o.syncLayout(app.adminStatus, app.client.HasToken())
 		return tea.Batch(
 			app.setToast(toastInfo, "Đã cập nhật ADMIN_TOKEN trong RAM, đang tải dữ liệu..."),
 			o.loadAllCmd(app.client),
@@ -305,6 +416,7 @@ func (o *opsState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 		o.tokenInput.Focus()
 		app.mode = ModeInput
 		app.syncKeyMapContext()
+		o.syncLayout(app.adminStatus, app.client.HasToken())
 		return textinput.Blink
 
 	case key.Matches(msg, app.keys.ToggleUsage):
@@ -313,6 +425,7 @@ func (o *opsState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 
 	case key.Matches(msg, app.keys.TogglePoll):
 		app.opsAutoPoll = !app.opsAutoPoll
+		app.opsAutoPollAuto = false
 		if app.opsAutoPoll {
 			return tea.Batch(
 				app.setToast(toastInfo, "Đã bật auto-poll Ops (3s)"),
@@ -327,9 +440,13 @@ func (o *opsState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 		} else {
 			o.focus = opsFocusSources
 		}
+		o.syncFocus()
 		return nil
 
 	case key.Matches(msg, app.keys.ToggleSrc):
+		if o.focus != opsFocusSources {
+			return nil
+		}
 		if len(o.sources) > 0 && o.srcCursor < len(o.sources) {
 			src := o.sources[o.srcCursor]
 			return o.patchSourceCmd(app.client, src.Source, !src.Enabled)
@@ -337,6 +454,9 @@ func (o *opsState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 		return nil
 
 	case key.Matches(msg, app.keys.CrawlOne):
+		if o.focus != opsFocusSources {
+			return nil
+		}
 		if len(o.sources) > 0 && o.srcCursor < len(o.sources) {
 			src := o.sources[o.srcCursor]
 			return o.triggerCrawlCmd(app.client, []string{src.Source})
@@ -353,7 +473,7 @@ func (o *opsState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 		return o.retryDeadCmd(app.client)
 
 	case key.Matches(msg, app.keys.Enter):
-		if !o.showUsage {
+		if o.focus == opsFocusTable && !o.showUsage {
 			idx := o.runsTable.Cursor()
 			if idx >= 0 && idx < len(o.runs) {
 				app.openCrawlErrorModal(o.runs[idx])
@@ -381,41 +501,26 @@ func (o *opsState) update(msg tea.KeyMsg, app *AppModel) tea.Cmd {
 }
 
 func (o *opsState) view(width, height int, adm adminState, crawlActive, autoPoll, hasToken bool) string {
+	bannerH, pipelineH, bodyH, leftW, rightW := o.layoutMetrics(width, height, adm, hasToken)
 	var parts []string
 
-	// Token / Admin Status banner
-	var banner string
 	switch {
 	case o.editingToken:
-		banner = StyleCardActive.Width(width).Render(
-			o.tokenInput.View() + StyleDim.Render("  (Enter lưu vào RAM · Esc hủy · không ghi đĩa)"),
-		)
+		line := o.tokenInput.View() + StyleDim.Render("  (Enter lưu vào RAM · Esc hủy · không ghi đĩa)")
+		parts = append(parts, RenderCard("", []string{line}, width, bannerH, true))
 	case adm == adminDisabled:
-		banner = StyleCard.Width(width).Render(
-			StyleDanger.Render("⊘ Server đang tắt Admin API (503 Service Unavailable — chưa cấu hình ADMIN_TOKEN trên server)") +
-				"\n" + StyleMuted.Render("Thiết lập ADMIN_TOKEN khi chạy `jml serve`, sau đó nhấn [t] để nhập token."),
-		)
+		l1 := StyleDanger.Render("⊘ Server đang tắt Admin API (503 Service Unavailable — chưa cấu hình ADMIN_TOKEN trên server)")
+		l2 := StyleMuted.Render("Thiết lập ADMIN_TOKEN khi chạy `jml serve`, sau đó nhấn [t] để nhập token.")
+		parts = append(parts, RenderCard("", []string{l1, l2}, width, bannerH, false))
 	case adm == adminUnauthorized || (!hasToken && !o.loaded):
-		msg := "🔑 Cần ADMIN_TOKEN để xem và điều khiển Ops (401 Unauthorized)."
+		msg := "🔑 Cần ADMIN_TOKEN để xem và điều khiển Ops (401 Unauthorized). Nhấn [t] để nhập lại token."
 		if !hasToken {
-			msg = "🔑 Chưa nhập ADMIN_TOKEN. Nhấn [t] để nhập token vào RAM hoặc truyền --token / ADMIN_TOKEN."
+			msg = "🔑 Chưa nhập ADMIN_TOKEN. Nhấn [t] để nhập ADMIN_TOKEN vào RAM hoặc truyền --token / ADMIN_TOKEN."
 		}
-		banner = StyleCard.Width(width).Render(StyleWarning.Render(msg))
-	}
-	if banner != "" {
-		parts = append(parts, banner)
+		parts = append(parts, RenderCard("", []string{StyleWarning.Render(msg)}, width, bannerH, false))
 	}
 
-	// Pipeline & LLM Budget card
-	parts = append(parts, o.renderPipelineCard(width, crawlActive, autoPoll))
-
-	usedH := 0
-	for _, p := range parts {
-		usedH += lipgloss.Height(p)
-	}
-	bodyH := max(7, height-usedH-1)
-	leftW := max(26, (width*32)/100)
-	rightW := max(30, width-leftW-1)
+	parts = append(parts, o.renderPipelineCard(width, pipelineH, crawlActive, autoPoll))
 
 	left := o.renderSourcesCard(leftW, bodyH)
 	right := o.renderHistoryCard(rightW, bodyH)
@@ -424,7 +529,7 @@ func (o *opsState) view(width, height int, adm adminState, crawlActive, autoPoll
 	return lipgloss.JoinVertical(lipgloss.Left, parts...)
 }
 
-func (o *opsState) renderPipelineCard(width int, crawlActive, autoPoll bool) string {
+func (o *opsState) renderPipelineCard(width, height int, crawlActive, autoPoll bool) string {
 	pct := 0.0
 	if o.pipeline.DailyTokenBudget > 0 {
 		pct = float64(o.pipeline.DailyTokensUsed) / float64(o.pipeline.DailyTokenBudget)
@@ -455,22 +560,21 @@ func (o *opsState) renderPipelineCard(width int, crawlActive, autoPoll bool) str
 		o.pipeline.DailyTokensUsed,
 		o.pipeline.DailyTokenBudget,
 	)
-	return StyleCard.Width(width).Render(Truncate(line1, width-4) + "\n" + Truncate(line2, width-4))
+	return RenderCard("", []string{line1, line2}, width, height, false)
 }
 
 func (o *opsState) renderSourcesCard(width, height int) string {
-	style := StyleCard
-	title := StyleSubtitle.Render("Nguồn Crawl")
+	title := StyleSubtitle.Render("Nguồn Crawl") + StyleDim.Render(" (Tab đổi vùng)")
 	if o.focus == opsFocusSources {
-		style = StyleCardActive
-		title = StyleSubtitle.Render("▸ Nguồn Crawl")
+		title = StyleSubtitle.Render("▸ Nguồn Crawl") + StyleDim.Render(" (Tab đổi vùng)")
 	}
 
-	lines := []string{
-		title + StyleDim.Render(" (Tab đổi vùng)"),
-	}
+	innerW := max(12, width-4)
+	nameW := max(6, innerW-8)
+
+	var body []string
 	if len(o.sources) == 0 {
-		lines = append(lines, StyleMuted.Render("Chưa có dữ liệu nguồn."))
+		body = append(body, StyleMuted.Render("Chưa có dữ liệu nguồn."))
 	} else {
 		for i, s := range o.sources {
 			prefix := "  "
@@ -481,26 +585,27 @@ func (o *opsState) renderSourcesCard(width, height int) string {
 			if s.Enabled {
 				badge = RenderBadge("ON ", ColorBg, ColorSuccess)
 			}
-			lines = append(lines, fmt.Sprintf("%s%-13s %s", prefix, Truncate(s.Source, 13), badge))
+			body = append(body, prefix+PadRightANSI(s.Source, nameW)+" "+badge)
 		}
 	}
-	lines = append(lines, "")
-	lines = append(lines, StyleDim.Render("[Space] Bật/Tắt"))
-	lines = append(lines, StyleDim.Render("[c] Crawl nguồn chọn"))
-	lines = append(lines, StyleDim.Render("[C] Crawl tất cả"))
-	return style.Width(width).Height(height).Render(strings.Join(lines, "\n"))
+	body = append(body, "")
+	body = append(body, StyleDim.Render("[Space] Bật/Tắt"))
+	body = append(body, StyleDim.Render("[c] Crawl nguồn chọn"))
+	body = append(body, StyleDim.Render("[C] Crawl tất cả"))
+	return RenderCard(title, body, width, height, o.focus == opsFocusSources)
 }
 
 func (o *opsState) renderHistoryCard(width, height int) string {
-	style := StyleCard
+	focusPrefix := ""
 	if o.focus == opsFocusTable {
-		style = StyleCardActive
+		focusPrefix = "▸ "
 	}
-	header := StyleSubtitle.Render("Lịch sử Crawl Runs") + StyleMuted.Render("  [u] Xem LLM Usage · [Enter] Xem Error Summary")
+	header := StyleSubtitle.Render(focusPrefix+"Lịch sử Crawl Runs") + StyleMuted.Render("  [u] LLM Usage · [Enter] Chi tiết lỗi")
 	tblView := o.runsTable.View()
 	if o.showUsage {
-		header = StyleSubtitle.Render("Chi tiết LLM Usage hôm nay") + StyleMuted.Render("  [u] Xem Crawl Runs")
+		header = StyleSubtitle.Render(focusPrefix+"Chi tiết LLM Usage hôm nay") + StyleMuted.Render("  [u] Crawl Runs")
 		tblView = o.usageTable.View()
 	}
-	return style.Width(width).Height(height).Render(header + "\n" + tblView)
+	lines := strings.Split(tblView, "\n")
+	return RenderCard(header, lines, width, height, o.focus == opsFocusTable)
 }

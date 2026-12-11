@@ -95,7 +95,7 @@ func DefaultKeyMap() KeyMap {
 		ToggleFilt: key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "Bộ lọc")),
 		CycleSort:  key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "Sắp xếp")),
 		ClearFilt:  key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "Xóa lọc")),
-		OpenLink:   key.NewBinding(key.WithKeys("x"), key.WithHelp("x/1-9", "Mở link gốc")),
+		OpenLink:   key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "Mở link gốc")),
 		CopyLink:   key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "Chép/Xem URL")),
 
 		EditCVPath: key.NewBinding(key.WithKeys("e", "/"), key.WithHelp("e", "Nhập đường dẫn CV")),

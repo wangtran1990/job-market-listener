@@ -766,3 +766,151 @@ func TestQueryParameterClamping(t *testing.T) {
 		t.Errorf("crawl runs limit = %d, want 200", gotRunsLimit)
 	}
 }
+
+func TestNonNullJSONSlicesAndFixes(t *testing.T) {
+	app, st := newTestApp(t, "secret")
+	st.jobs = []store.CanonicalJob{{ID: 1, Title: "Go Dev"}}
+	st.jobsTotal = 1
+	st.detail = store.CanonicalJob{ID: 1, Title: "Go Dev"}
+	st.sources = []store.SourceConfig{
+		{Source: "vietnamworks", Enabled: true},
+		{Source: "topdev", Enabled: false},
+		{Source: "itviec", Enabled: true},
+	}
+	st.matches = []cv.CVMatchResult{{
+		Job: store.CVMatchCandidate{
+			ID:               1,
+			Title:            "Go Dev",
+			Sources:          []string{"itviec"},
+			SalaryNegotiable: true,
+			LastSeenAt:       time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
+		},
+	}}
+
+	var gotSeriesFrom []time.Time
+	app.ops.getTrendsSeries = func(ctx context.Context, period string, from time.Time) ([]store.TrendBucket, error) {
+		gotSeriesFrom = append(gotSeriesFrom, from)
+		return nil, nil
+	}
+
+	srv := app.testServer()
+	defer srv.Close()
+
+	// Helper to assert no ":null" on array fields.
+	assertNoNullArray := func(raw string, fields ...string) {
+		t.Helper()
+		for _, f := range fields {
+			if strings.Contains(raw, `"`+f+`":null`) {
+				t.Errorf("JSON field %q serialized as null in %s", f, raw)
+			}
+		}
+	}
+
+	// /api/jobs
+	res, _ := srv.Client().Get(srv.URL + "/api/jobs")
+	raw, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	assertNoNullArray(string(raw), "items", "skills", "sources")
+
+	// /api/jobs/1
+	res, _ = srv.Client().Get(srv.URL + "/api/jobs/1")
+	raw, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	assertNoNullArray(string(raw), "skills", "sources", "language_req", "source_links")
+
+	// /api/facets
+	res, _ = srv.Client().Get(srv.URL + "/api/facets")
+	raw, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	assertNoNullArray(string(raw), "cities", "roles", "levels", "sources", "work_modes", "skills")
+
+	// /api/trends/skills & /api/trends/series (empty)
+	res, _ = srv.Client().Get(srv.URL + "/api/trends/skills")
+	raw, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	assertNoNullArray(string(raw), "items")
+
+	for _, period := range []string{"week", "month", "year"} {
+		res, _ = srv.Client().Get(srv.URL + "/api/trends/series?period=" + period)
+		raw, _ = io.ReadAll(res.Body)
+		res.Body.Close()
+		assertNoNullArray(string(raw), "points")
+	}
+	if len(gotSeriesFrom) != 3 {
+		t.Fatalf("gotSeriesFrom len = %d, want 3", len(gotSeriesFrom))
+	}
+	now := time.Now()
+	if days := now.Sub(gotSeriesFrom[0]).Hours() / 24; days < 83 || days > 85 {
+		t.Errorf("week default window = %.1f days, want ~84", days)
+	}
+	if days := now.Sub(gotSeriesFrom[1]).Hours() / 24; days < 175 || days > 190 {
+		t.Errorf("month default window = %.1f days, want ~180 (6 months)", days)
+	}
+	if days := now.Sub(gotSeriesFrom[2]).Hours() / 24; days < 1090 || days > 1100 {
+		t.Errorf("year default window = %.1f days, want ~1095 (3 years)", days)
+	}
+
+	// /api/cv/match non-null slices + propagated candidate fields
+	buf := &bytes.Buffer{}
+	w := multipart.NewWriter(buf)
+	fw, _ := w.CreateFormFile("cv", "cv.docx")
+	_, _ = fw.Write(minimalDocx())
+	w.Close()
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/cv/match", buf)
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	res, _ = srv.Client().Do(req)
+	raw, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	assertNoNullArray(string(raw), "items", "match_reasons", "skill_gaps", "cv_suggestions", "source_links", "skills", "sources")
+	var cvResp CVMatchResponse
+	if err := json.Unmarshal(raw, &cvResp); err != nil {
+		t.Fatalf("decode cvResp: %v", err)
+	}
+	if len(cvResp.Items) != 1 || !cvResp.Items[0].Job.SalaryNegotiable || len(cvResp.Items[0].Job.Sources) != 1 || cvResp.Items[0].Job.Sources[0] != "itviec" || cvResp.Items[0].Job.LastSeenAt.IsZero() {
+		t.Errorf("cv job summary missing propagated fields: %+v", cvResp.Items)
+	}
+
+	// Admin ops non-null slices + CrawlTrigger empty sources resolves enabled sources
+	res, _ = adminReq(t, srv, http.MethodGet, "/api/crawl/runs", nil)
+	raw, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	if strings.TrimSpace(string(raw)) != "[]" {
+		t.Errorf("empty crawl runs = %s, want []", raw)
+	}
+
+	res, _ = adminReq(t, srv, http.MethodGet, "/api/pipeline/status", nil)
+	raw, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	assertNoNullArray(string(raw), "llm_usage")
+
+	res, _ = adminReq(t, srv, http.MethodPost, "/api/crawl/trigger", []byte(`{}`))
+	raw, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	var trig CrawlTriggerResponse
+	if err := json.Unmarshal(raw, &trig); err != nil {
+		t.Fatalf("decode trig: %v", err)
+	}
+	if len(trig.Sources) != 2 || trig.Sources[0] != "vietnamworks" || trig.Sources[1] != "itviec" {
+		t.Errorf("empty trigger sources = %v, want [vietnamworks itviec]", trig.Sources)
+	}
+
+	st.sources = nil
+	res, _ = adminReq(t, srv, http.MethodGet, "/api/sources", nil)
+	raw, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	if strings.TrimSpace(string(raw)) != "[]" {
+		t.Errorf("empty sources = %s, want []", raw)
+	}
+
+	res, _ = adminReq(t, srv, http.MethodPost, "/api/crawl/trigger", []byte(`{}`))
+	raw, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	assertNoNullArray(string(raw), "sources")
+
+	// /favicon.ico missing in dist -> 204 No Content
+	res, _ = srv.Client().Get(srv.URL + "/favicon.ico")
+	res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		t.Errorf("/favicon.ico status = %d, want 204", res.StatusCode)
+	}
+}

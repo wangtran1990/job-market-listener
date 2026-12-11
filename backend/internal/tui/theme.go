@@ -5,9 +5,9 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // Palette synchronized 1:1 with the Web Dashboard theme.
@@ -28,10 +28,10 @@ var (
 
 var sparkBlocks = []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
 
-// Shared lipgloss styles.
+// Shared lipgloss styles. Cards and chrome omit Background colors to stay
+// transparent and prevent ragged background artifacts after inner SGR resets.
 var (
 	StyleHeader = lipgloss.NewStyle().
-			Background(ColorSurface).
 			Foreground(ColorText).
 			Padding(0, 1)
 
@@ -51,25 +51,19 @@ var (
 				Padding(0, 1)
 
 	StyleTabBar = lipgloss.NewStyle().
-			Background(ColorSurface).
-			BorderStyle(lipgloss.NormalBorder()).
-			BorderBottom(true).
-			BorderForeground(ColorBorder)
+			Foreground(ColorText)
 
 	StyleCard = lipgloss.NewStyle().
-			Background(ColorSurface).
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(ColorBorder).
 			Padding(0, 1)
 
 	StyleCardActive = lipgloss.NewStyle().
-			Background(ColorSurfaceElev).
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(ColorPrimary).
 			Padding(0, 1)
 
 	StyleModal = lipgloss.NewStyle().
-			Background(ColorSurfaceElev).
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(ColorPrimary).
 			Padding(1, 2)
@@ -101,9 +95,7 @@ var (
 			Bold(true)
 
 	StyleFooter = lipgloss.NewStyle().
-			Background(ColorSurface).
-			Foreground(ColorTextMuted).
-			Padding(0, 1)
+			Foreground(ColorTextMuted)
 )
 
 // RenderBadge renders a compact pill badge.
@@ -116,7 +108,83 @@ func RenderBadge(text string, fg, bg lipgloss.Color) string {
 		Render(text)
 }
 
-// RenderSparkline renders a Unicode sparkline (▁▂▃▄▅▆▇█) up to `width` runes.
+// TruncateANSI trims a single-line string to at most maxCols display columns
+// while preserving ANSI CSI/SGR sequences, accounting for wide graphemes, and
+// ensuring any active ANSI styling is cleanly terminated with \x1b[0m.
+func TruncateANSI(s string, maxCols int) string {
+	if maxCols <= 0 {
+		return ""
+	}
+	if lipgloss.Width(s) <= maxCols {
+		return s
+	}
+	cut := ansi.Truncate(s, maxCols, "…")
+	if strings.Contains(cut, "\x1b[") && !strings.HasSuffix(cut, "\x1b[0m") {
+		cut += "\x1b[0m"
+	}
+	return cut
+}
+
+// PadRightANSI truncates s to targetW display columns if needed and pads with
+// spaces on the right to reach exact targetW columns.
+func PadRightANSI(s string, targetW int) string {
+	if targetW <= 0 {
+		return ""
+	}
+	t := TruncateANSI(s, targetW)
+	w := lipgloss.Width(t)
+	if w < targetW {
+		return t + strings.Repeat(" ", targetW-w)
+	}
+	return t
+}
+
+// RenderCard renders a bordered card whose outer dimensions are strictly
+// <= outerW columns wide and <= outerH lines tall.
+func RenderCard(title string, bodyLines []string, outerW, outerH int, active bool) string {
+	if outerW < 4 {
+		outerW = 4
+	}
+	if outerH < 3 {
+		outerH = 3
+	}
+	innerW := max(1, outerW-4)
+	innerH := max(1, outerH-2)
+
+	lines := make([]string, 0, innerH)
+	if title != "" {
+		cleanTitle := strings.ReplaceAll(strings.ReplaceAll(title, "\r", ""), "\n", " ")
+		lines = append(lines, TruncateANSI(cleanTitle, innerW))
+	}
+	for _, raw := range bodyLines {
+		clean := strings.ReplaceAll(raw, "\r", "")
+		for _, part := range strings.Split(clean, "\n") {
+			if len(lines) >= innerH {
+				break
+			}
+			lines = append(lines, TruncateANSI(part, innerW))
+		}
+		if len(lines) >= innerH {
+			break
+		}
+	}
+	for len(lines) < innerH {
+		lines = append(lines, "")
+	}
+
+	style := StyleCard
+	if active {
+		style = StyleCardActive
+	}
+	return style.
+		Width(outerW - 2).
+		MaxWidth(outerW).
+		Height(innerH).
+		MaxHeight(outerH).
+		Render(strings.Join(lines, "\n"))
+}
+
+// RenderSparkline renders a Unicode sparkline (▁▂▃▄▅▆▇█) up to `width` columns.
 func RenderSparkline(values []float64, width int) string {
 	if len(values) == 0 || width <= 0 {
 		return ""
@@ -253,12 +321,10 @@ func ShortSource(src string) string {
 		return "vnw"
 	case "topdev":
 		return "tdev"
-	case "topcv":
-		return "tcv"
 	case "itviec":
 		return "itv"
 	default:
-		return Truncate(src, 6)
+		return TruncateANSI(src, 6)
 	}
 }
 
@@ -274,45 +340,73 @@ func ShortSources(sources []string) string {
 	return strings.Join(out, ",")
 }
 
-// Truncate trims a string to at most maxWidth runes, appending "…" if cut.
-func Truncate(s string, maxWidth int) string {
-	if maxWidth <= 0 {
-		return ""
-	}
-	if utf8.RuneCountInString(s) <= maxWidth {
-		return s
-	}
-	if maxWidth == 1 {
-		return "…"
-	}
-	runes := []rune(s)
-	return string(runes[:maxWidth-1]) + "…"
-}
-
-// WrapText wraps text cleanly to the given line width.
+// WrapText wraps text cleanly to the given display column width using lipgloss.Width.
 func WrapText(s string, width int) string {
 	if width <= 4 {
 		return s
 	}
 	var out []string
-	for _, para := range strings.Split(s, "\n") {
+	for _, para := range strings.Split(strings.ReplaceAll(s, "\r", ""), "\n") {
 		words := strings.Fields(para)
 		if len(words) == 0 {
 			out = append(out, "")
 			continue
 		}
-		line := words[0]
-		for _, w := range words[1:] {
-			if utf8.RuneCountInString(line)+1+utf8.RuneCountInString(w) <= width {
+		line := ""
+		for _, w := range words {
+			if lipgloss.Width(w) > width {
+				if line != "" {
+					out = append(out, line)
+					line = ""
+				}
+				chunks := breakLongWord(w, width)
+				out = append(out, chunks[:len(chunks)-1]...)
+				line = chunks[len(chunks)-1]
+				continue
+			}
+			if line == "" {
+				line = w
+				continue
+			}
+			if lipgloss.Width(line)+1+lipgloss.Width(w) <= width {
 				line += " " + w
 			} else {
 				out = append(out, line)
 				line = w
 			}
 		}
-		out = append(out, line)
+		if line != "" {
+			out = append(out, line)
+		}
 	}
 	return strings.Join(out, "\n")
+}
+
+func breakLongWord(word string, width int) []string {
+	if width <= 0 || lipgloss.Width(word) <= width {
+		return []string{word}
+	}
+	var chunks []string
+	var cur strings.Builder
+	curW := 0
+	for _, r := range word {
+		rs := string(r)
+		rw := lipgloss.Width(rs)
+		if curW > 0 && curW+rw > width {
+			chunks = append(chunks, cur.String())
+			cur.Reset()
+			curW = 0
+		}
+		cur.WriteRune(r)
+		curW += rw
+	}
+	if cur.Len() > 0 {
+		chunks = append(chunks, cur.String())
+	}
+	if len(chunks) == 0 {
+		return []string{""}
+	}
+	return chunks
 }
 
 // ParseSalaryShortcut parses shortcuts like "25m", "25.5M", "500k", or "25000000" into VND.

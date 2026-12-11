@@ -134,9 +134,9 @@ func (a *App) handleCVMatch(w http.ResponseWriter, r *http.Request) {
 		items[i] = CVMatchItemDTO{
 			Job:           cvCandidateToSummary(m.Job),
 			MatchScore:    m.MatchScore,
-			MatchReasons:  m.MatchReasons,
-			SkillGaps:     m.SkillGaps,
-			CVSuggestions: m.CVSuggestions,
+			MatchReasons:  nonNilStrings(m.MatchReasons),
+			SkillGaps:     nonNilStrings(m.SkillGaps),
+			CVSuggestions: nonNilStrings(m.CVSuggestions),
 			SourceLinks:   sourceLinksDTO(m.Job.SourceLinks),
 		}
 	}

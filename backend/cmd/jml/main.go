@@ -120,7 +120,7 @@ func runServe(ctx context.Context) error {
 	}
 	defer st.Close()
 
-	llmClient := llm.New(cfg.LLMBaseURL, cfg.LLMAPIKey, 60*time.Second)
+	llmClient := llm.New(cfg.LLMBaseURL, cfg.LLMAPIKey, 60*time.Second).WithEmbeddingDims(cfg.EmbeddingDims)
 	pip := pipeline.New(st, llmClient, cfg.LLMModelExtract, cfg.EmbeddingModel, cfg.LLMDailyTokenBudget, cfg.USDToVNDRate).WithLogger(log)
 
 	crawlRun := runner.New(st, crawler.NewFetcher(crawler.WithRealBrowser()), pip, scheduler.DefaultLockKey, log)
@@ -186,7 +186,7 @@ func runCrawl(ctx context.Context, args []string) error {
 	ctx, cancel := context.WithTimeout(ctx, crawlTimeout)
 	defer cancel()
 
-	llmClient := llm.New(cfg.LLMBaseURL, cfg.LLMAPIKey, 60*time.Second)
+	llmClient := llm.New(cfg.LLMBaseURL, cfg.LLMAPIKey, 60*time.Second).WithEmbeddingDims(cfg.EmbeddingDims)
 	pip := pipeline.New(st, llmClient, cfg.LLMModelExtract, cfg.EmbeddingModel, cfg.LLMDailyTokenBudget, cfg.USDToVNDRate).WithLogger(log)
 
 	fetcher := crawler.NewFetcher(crawler.WithRealBrowser(), crawler.WithMaxListPages(*maxPagesFlag))

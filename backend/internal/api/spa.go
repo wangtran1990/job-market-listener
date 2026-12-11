@@ -61,6 +61,10 @@ func (s *SPA) Handler() http.Handler {
 		info, err := fs.Stat(s.fs, name)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
+			if r.URL.Path == "/favicon.ico" {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			// SPA fallback: serve index.html so client-side routing works.
 			s.serveIndex(w, r)
 			return

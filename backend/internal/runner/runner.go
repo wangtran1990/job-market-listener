@@ -13,7 +13,6 @@ import (
 
 	"job-market-listener/backend/internal/crawler"
 	"job-market-listener/backend/internal/crawler/itviec"
-	"job-market-listener/backend/internal/crawler/topcv"
 	"job-market-listener/backend/internal/crawler/topdev"
 	"job-market-listener/backend/internal/crawler/vietnamworks"
 	"job-market-listener/backend/internal/pipeline"
@@ -121,8 +120,6 @@ func (r *CrawlRunner) buildAdapter(name string, f *crawler.Fetcher) crawler.Sour
 		return vietnamworks.New(f)
 	case "topdev":
 		return topdev.New(f)
-	case "topcv":
-		return topcv.New(f)
 	case "itviec":
 		return itviec.New(f)
 	default:

@@ -13,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/bubbles/cursor"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func TestValidateCVFile(t *testing.T) {
@@ -130,7 +133,7 @@ func TestFormattersAndVisualHelpers(t *testing.T) {
 		t.Fatal("expected invalid salary shortcut to return false")
 	}
 
-	if ShortSource("vietnamworks") != "vnw" || ShortSource("topdev") != "tdev" || ShortSource("topcv") != "tcv" || ShortSource("itviec") != "itv" {
+	if ShortSource("vietnamworks") != "vnw" || ShortSource("topdev") != "tdev" || ShortSource("itviec") != "itv" {
 		t.Fatal("ShortSource mismatch")
 	}
 
@@ -153,12 +156,89 @@ func TestFormattersAndVisualHelpers(t *testing.T) {
 		t.Fatal("expected score bar clamp to 0%")
 	}
 
-	if got := Truncate("Senior Golang Engineer", 10); got != "Senior Go…" {
-		t.Fatalf("Truncate = %q", got)
+	if got := TruncateANSI("Senior Golang Engineer", 10); got != "Senior Go…" {
+		t.Fatalf("TruncateANSI = %q", got)
 	}
 	wrapped := WrapText("alpha beta gamma delta", 10)
 	if !strings.Contains(wrapped, "\n") {
 		t.Fatalf("expected wrapped lines, got %q", wrapped)
+	}
+}
+
+func TestTruncateANSIAndRenderCard(t *testing.T) {
+	// Preserves ANSI color and closes cleanly with \x1b[0m
+	colored := "\x1b[36mSenior Golang Engineer\x1b[0m"
+	cut := TruncateANSI(colored, 10)
+	if lipgloss.Width(cut) != 10 {
+		t.Fatalf("expected display width 10, got %d (%q)", lipgloss.Width(cut), cut)
+	}
+	if !strings.Contains(cut, "\x1b[36m") || !strings.HasSuffix(cut, "\x1b[0m") {
+		t.Fatalf("expected ANSI color preserved and reset cleanly, got %q", cut)
+	}
+	if ansi.Strip(cut) != "Senior Go…" {
+		t.Fatalf("unexpected stripped text %q", ansi.Strip(cut))
+	}
+
+	// Unclosed ANSI sequence must still be terminated with \x1b[0m
+	unclosed := "\x1b[31mVery Long Unclosed Colored String"
+	cutUnclosed := TruncateANSI(unclosed, 8)
+	if lipgloss.Width(cutUnclosed) != 8 {
+		t.Fatalf("expected width 8, got %d", lipgloss.Width(cutUnclosed))
+	}
+	if !strings.HasSuffix(cutUnclosed, "\x1b[0m") {
+		t.Fatalf("expected trailing reset on unclosed ANSI string, got %q", cutUnclosed)
+	}
+
+	// Wide emoji + Vietnamese diacritics never exceed maxCols
+	emojiStr := "🔥 Tuyển Senior Go Developer Hồ Chí Minh"
+	cutEmoji := TruncateANSI(emojiStr, 12)
+	if w := lipgloss.Width(cutEmoji); w > 12 {
+		t.Fatalf("emoji truncation exceeded maxCols 12: got %d (%q)", w, cutEmoji)
+	}
+
+	if TruncateANSI("hello", 0) != "" || TruncateANSI("hello", -3) != "" {
+		t.Fatal("expected empty string for non-positive maxCols")
+	}
+
+	// RenderCard enforces exact outer dimensions even with overflowing content
+	card := RenderCard(
+		"\x1b[36mVery Long Title That Should Truncate Cleanly\x1b[0m",
+		[]string{
+			"Line 1: 🔥 Unicode emoji and very long text exceeding card width significantly",
+			"Line 2\nLine 3 embedded newline",
+			"Line 4 should be clipped if outerH=5",
+			"Line 5 should be clipped",
+		},
+		30, 5, true,
+	)
+	cardLines := strings.Split(card, "\n")
+	if len(cardLines) != 5 {
+		t.Fatalf("expected RenderCard height=5, got %d", len(cardLines))
+	}
+	for i, l := range cardLines {
+		if w := lipgloss.Width(l); w > 30 {
+			t.Fatalf("RenderCard line %d exceeded outerW=30: got %d (%q)", i, w, l)
+		}
+	}
+}
+
+func TestNoRemovedSourceReferencesInTUI(t *testing.T) {
+	removedSlug := "top" + "cv"
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
+			continue
+		}
+		data, err := os.ReadFile(e.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(strings.ToLower(string(data)), removedSlug) {
+			t.Fatalf("file %s still contains removed source %q", e.Name(), removedSlug)
+		}
 	}
 }
 
@@ -392,6 +472,238 @@ func TestRESTClientAllEndpointsAndErrors(t *testing.T) {
 	}
 }
 
+func AssertFrameFits(t *testing.T, label, view string, width, height int, checkChrome bool) {
+	t.Helper()
+	lines := strings.Split(view, "\n")
+	if len(lines) != height {
+		t.Fatalf("[%s @ %dx%d] expected %d lines, got %d\nview:\n%s", label, width, height, height, len(lines), view)
+	}
+	for i, l := range lines {
+		if w := lipgloss.Width(l); w > width {
+			t.Fatalf("[%s @ %dx%d] line %d width %d > %d: %q", label, width, height, i, w, width, ansi.Strip(l))
+		}
+	}
+	if checkChrome {
+		if !strings.Contains(ansi.Strip(lines[0]), "JML") {
+			t.Fatalf("[%s @ %dx%d] line 0 missing JML header: %q", label, width, height, ansi.Strip(lines[0]))
+		}
+		if !strings.Contains(ansi.Strip(lines[1]), "[1]") {
+			t.Fatalf("[%s @ %dx%d] line 1 missing [1] tabbar: %q", label, width, height, ansi.Strip(lines[1]))
+		}
+	}
+}
+
+func seedRichAppModel() *AppModel {
+	c := NewClient("http://127.0.0.1:8080", "tok")
+	m := NewAppWithClient(c, Options{APIURL: "http://127.0.0.1:8080", Token: "tok"})
+
+	avg := int64(45_000_000)
+	prevAvg := int64(40_000_000)
+	pct := 14.5
+	negPct := -6.2
+	minSal := int64(30_000_000)
+	maxSal := int64(55_000_000)
+	city := "Ho Chi Minh"
+	lvl := "Senior"
+	mode := "hybrid"
+	role := "Backend"
+	domain := "Fintech"
+	sum := "AI normalized summary of backend Go engineer role with distributed systems."
+	errSum := "timeout connecting to upstream endpoint"
+
+	facets := FacetsResponse{
+		Cities:    []string{"Ho Chi Minh", "Ha Noi", "Da Nang"},
+		Roles:     []string{"Backend", "Fullstack", "DevOps"},
+		Levels:    []string{"Junior", "Middle", "Senior"},
+		Sources:   []string{"vietnamworks", "topdev", "itviec"},
+		WorkModes: []string{"remote", "hybrid", "onsite"},
+		Skills:    []string{"Go", "PostgreSQL", "Docker", "Kubernetes"},
+	}
+	_, _ = m.Update(facetsLoadedMsg{facets: facets})
+
+	_, _ = m.Update(dashboardLoadedMsg{
+		period: "week",
+		summary: TrendsSummaryResponse{
+			Period:           "2026-12-10",
+			CurrentJobs:      240,
+			PrevJobs:         210,
+			PctChange:        &pct,
+			AvgSalaryVND:     &avg,
+			PrevAvgSalaryVND: &prevAvg,
+			RemoteRatio:      22.5,
+			HybridRatio:      37.5,
+			OnsiteRatio:      40.0,
+		},
+		skills: TrendsSkillsResponse{
+			Period: "week",
+			Items: []SkillTrendItem{
+				{Skill: "Go", CurrentCount: 90, PrevCount: 70, PctChange: &pct},
+				{Skill: "PostgreSQL", CurrentCount: 85, PrevCount: 80, PctChange: &pct},
+				{Skill: "Kubernetes", CurrentCount: 40, PrevCount: 45, PctChange: &negPct},
+			},
+		},
+		series: TrendsSeriesResponse{
+			Period: "week",
+			Points: []TrendSeriesPoint{
+				{Period: "2026-11-19", JobCount: 180, AvgSalaryVND: &prevAvg},
+				{Period: "2026-11-26", JobCount: 205, AvgSalaryVND: &avg},
+				{Period: "2026-12-03", JobCount: 225, AvgSalaryVND: &avg},
+				{Period: "2026-12-10", JobCount: 240, AvgSalaryVND: &avg},
+			},
+		},
+	})
+
+	_, _ = m.Update(jobsLoadedMsg{
+		resp: JobsListResponse{
+			Items: []JobSummaryDTO{
+				{
+					ID: 1, Title: "Senior Golang Microservices Engineer", Company: "VietFinTech Corp",
+					Role: &role, Level: &lvl, City: &city, WorkMode: &mode,
+					SalaryMinVND: &minSal, SalaryMaxVND: &maxSal,
+					Skills: []string{"Go", "PostgreSQL", "Kafka"}, Sources: []string{"vietnamworks", "itviec"},
+					LastSeenAt: time.Now(),
+				},
+				{
+					ID: 2, Title: "Platform DevOps Engineer", Company: "CloudScale VN",
+					Role: &role, Level: &lvl, City: &city, WorkMode: &mode,
+					SalaryNegotiable: true,
+					Skills:           []string{"Kubernetes", "Terraform"}, Sources: []string{"topdev"},
+					LastSeenAt: time.Now(),
+				},
+			},
+			Total: 2, Page: 1, PageSize: 20,
+		},
+	})
+
+	_, _ = m.Update(opsLoadedMsg{
+		pipeline: PipelineStatusResponse{
+			Pending: 0, Processing: 0, Done: 150, Failed: 2, Dead: 1,
+			DailyTokensUsed: 12000, DailyTokenBudget: 500000,
+			LLMUsage: []LLMUsageDTO{
+				{Day: "2026-12-10", Purpose: "extract", Model: "gpt-4o-mini", PromptTokens: 9000, CompletionTokens: 3000, Requests: 15},
+			},
+		},
+		sources: []SourceConfigDTO{
+			{Source: "vietnamworks", Enabled: true, UpdatedAt: time.Now()},
+			{Source: "topdev", Enabled: true, UpdatedAt: time.Now()},
+			{Source: "itviec", Enabled: false, UpdatedAt: time.Now()},
+		},
+		runs: []CrawlRunDTO{
+			{ID: 11, Source: "vietnamworks", Status: "success", StartedAt: time.Now(), FetchedCount: 40, NewCount: 12, UpdatedCount: 28},
+			{ID: 10, Source: "itviec", Status: "failed", StartedAt: time.Now(), FetchedCount: 5, FailedCount: 5, ErrorSummary: &errSum},
+		},
+	})
+
+	// Seed CV match items (12 items to also test Top-10 cap)
+	cvItems := make([]CVMatchItemDTO, 12)
+	for i := range cvItems {
+		cvItems[i] = CVMatchItemDTO{
+			Job: JobSummaryDTO{
+				ID: int64(100 + i), Title: "Staff Backend Engineer (Go)", Company: "TechVN",
+				City: &city, WorkMode: &mode, SalaryMinVND: &minSal, SalaryMaxVND: &maxSal,
+			},
+			MatchScore:    95 - i*3,
+			MatchReasons:  []string{"Strong Go backend & PostgreSQL tuning experience"},
+			SkillGaps:     []string{"Service Mesh / Istio"},
+			CVSuggestions: []string{"Quantify latency reduction and QPS scale"},
+			SourceLinks:   []SourceLinkDTO{{Source: "vietnamworks", URL: "https://vietnamworks.com/job/100"}},
+		}
+	}
+	_, _ = m.Update(cvMatchDoneMsg{resp: CVMatchResponse{CandidateCount: 12, Items: cvItems}})
+
+	m.jobDetail = &JobDetailDTO{
+		JobSummaryDTO: JobSummaryDTO{
+			ID: 1, Title: "Senior Golang Engineer", Company: "VietFinTech",
+			Role: &role, Level: &lvl, City: &city, WorkMode: &mode,
+			SalaryMinVND: &minSal, SalaryMaxVND: &maxSal,
+			Skills: []string{"Go", "PostgreSQL", "Redis", "Docker"}, LastSeenAt: time.Now(),
+		},
+		Domain:      &domain,
+		Summary:     &sum,
+		FirstSeenAt: time.Now().AddDate(0, 0, -5),
+		SourceLinks: []SourceLinkDTO{{Source: "vietnamworks", URL: "https://vietnamworks.com/job/1"}},
+	}
+	return m
+}
+
+func TestFrameGeometryAllTabsAndStates(t *testing.T) {
+	sizes := []struct {
+		w, h int
+	}{
+		{80, 24},
+		{120, 35},
+		{180, 45},
+		{70, 20},
+	}
+
+	for _, sz := range sizes {
+		m := seedRichAppModel()
+		_, _ = m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+
+		// 1. Dashboard
+		m.activeTab = TabDashboard
+		m.mode = ModeNormal
+		m.modal = ModalNone
+		AssertFrameFits(t, "Dashboard", m.View(), sz.w, sz.h, true)
+
+		// 2. Jobs
+		m.activeTab = TabJobs
+		m.jobs.filterOpen = false
+		AssertFrameFits(t, "Jobs", m.View(), sz.w, sz.h, true)
+
+		// 3. Jobs + Filter
+		m.jobs.filterOpen = true
+		m.jobs.resize(m.contentWidth(), m.contentHeight())
+		AssertFrameFits(t, "Jobs+Filter", m.View(), sz.w, sz.h, true)
+		m.jobs.filterOpen = false
+		m.jobs.resize(m.contentWidth(), m.contentHeight())
+
+		// 4. JobDetailModal
+		m.modal = ModalJobDetail
+		m.mode = ModeModal
+		m.jobDetailLoading = false
+		m.jobDetailViewport.SetContent(renderJobDetailContent(*m.jobDetail, m.jobDetailViewport.Width))
+		AssertFrameFits(t, "JobDetailModal", m.View(), sz.w, sz.h, false)
+		m.modal = ModalNone
+		m.mode = ModeNormal
+
+		// 5. CVMatch (initial)
+		m.activeTab = TabCVMatch
+		savedRes := m.cvMatch.result
+		m.cvMatch.result = nil
+		AssertFrameFits(t, "CVMatch", m.View(), sz.w, sz.h, true)
+
+		// 6. CVMatch + Results
+		m.cvMatch.result = savedRes
+		m.cvMatch.syncDetailViewport()
+		AssertFrameFits(t, "CVMatch+Results", m.View(), sz.w, sz.h, true)
+
+		// 7. Ops
+		m.activeTab = TabOps
+		m.ops.editingToken = false
+		m.ops.showUsage = false
+		m.ops.syncLayout(m.adminStatus, m.client.HasToken())
+		AssertFrameFits(t, "Ops", m.View(), sz.w, sz.h, true)
+
+		// 8. Ops + TokenInput
+		m.ops.editingToken = true
+		m.mode = ModeInput
+		m.ops.syncLayout(m.adminStatus, m.client.HasToken())
+		AssertFrameFits(t, "Ops+TokenInput", m.View(), sz.w, sz.h, true)
+		m.ops.editingToken = false
+		m.mode = ModeNormal
+
+		// 9. Ops + UsageTable
+		m.ops.showUsage = true
+		m.ops.syncLayout(m.adminStatus, m.client.HasToken())
+		AssertFrameFits(t, "Ops+UsageTable", m.View(), sz.w, sz.h, true)
+
+		// 10. HelpModal
+		m.openHelpModal()
+		AssertFrameFits(t, "HelpModal", m.View(), sz.w, sz.h, false)
+	}
+}
+
 func TestAppModelNavigationInputIsolationAndGuards(t *testing.T) {
 	c := NewClient("http://127.0.0.1:0", "")
 	m := NewAppWithClient(c, Options{APIURL: "http://127.0.0.1:0"})
@@ -404,7 +716,7 @@ func TestAppModelNavigationInputIsolationAndGuards(t *testing.T) {
 	}
 
 	// Normal terminal size
-	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 35})
 
 	// Tab switching 1-4
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
@@ -419,6 +731,10 @@ func TestAppModelNavigationInputIsolationAndGuards(t *testing.T) {
 	if m.activeTab != TabOps {
 		t.Fatalf("expected TabOps, got %v", m.activeTab)
 	}
+	// Switching to Tab 4 without token must NOT produce an HTTP 401 error toast
+	if m.toastText != "" {
+		t.Fatalf("expected no error toast when opening TabOps without token, got %q", m.toastText)
+	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
 	if m.activeTab != TabDashboard {
 		t.Fatalf("expected TabDashboard, got %v", m.activeTab)
@@ -430,6 +746,9 @@ func TestAppModelNavigationInputIsolationAndGuards(t *testing.T) {
 	if m.mode != ModeInput {
 		t.Fatalf("expected ModeInput after '/', got %v", m.mode)
 	}
+	// Non-key BlinkMsg must be forwarded without panicking
+	_, _ = m.Update(cursor.BlinkMsg{})
+
 	for _, ch := range []rune{'1', 'q', '?', 'j'} {
 		_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{ch}})
 		_ = cmd
@@ -451,6 +770,39 @@ func TestAppModelNavigationInputIsolationAndGuards(t *testing.T) {
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	if m.mode != ModeNormal {
 		t.Fatalf("expected ModeNormal after Esc, got %v", m.mode)
+	}
+
+	// Tab 2: filterOpen + Enter activates filter chip (does NOT open JobDetailModal)
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	if !m.jobs.filterOpen {
+		t.Fatal("expected filterOpen=true after 'f'")
+	}
+	m.jobs.facets.Cities = []string{"Ho Chi Minh", "Ha Noi"}
+	m.jobs.filterIdx = 0
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.modal == ModalJobDetail || m.jobs.query.City != "Ho Chi Minh" {
+		t.Fatalf("expected Enter on filter strip to cycle City filter, modal=%v city=%q", m.modal, m.jobs.query.City)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+
+	// Tab 2: cursor clamps when fewer/empty items load, and empty state renders
+	_, _ = m.Update(jobsLoadedMsg{resp: JobsListResponse{Items: []JobSummaryDTO{{ID: 1, Title: "A"}, {ID: 2, Title: "B"}}, Total: 2, Page: 1, PageSize: 20}})
+	m.jobs.table.SetCursor(1)
+	_, _ = m.Update(jobsLoadedMsg{resp: JobsListResponse{Items: []JobSummaryDTO{{ID: 1, Title: "A"}}, Total: 1, Page: 1, PageSize: 20}})
+	if m.jobs.table.Cursor() != 0 {
+		t.Fatalf("expected table cursor clamped to 0 on shorter result, got %d", m.jobs.table.Cursor())
+	}
+	_, _ = m.Update(jobsLoadedMsg{resp: JobsListResponse{Items: nil, Total: 0, Page: 1, PageSize: 20}})
+	if m.jobs.table.Cursor() > 0 {
+		t.Fatalf("expected table cursor <= 0 on empty result, got %d", m.jobs.table.Cursor())
+	}
+	if !strings.Contains(m.View(), "Không có công việc nào") {
+		t.Fatal("expected empty-state message inside Tab 2 table card")
+	}
+	// Reloading non-empty items recovers cursor back to 0
+	_, _ = m.Update(jobsLoadedMsg{resp: JobsListResponse{Items: []JobSummaryDTO{{ID: 1, Title: "A"}}, Total: 1, Page: 1, PageSize: 20}})
+	if m.jobs.table.Cursor() != 0 {
+		t.Fatalf("expected table cursor recovered to 0 after empty result, got %d", m.jobs.table.Cursor())
 	}
 
 	// Toast auto-clear respects toastID
@@ -477,21 +829,12 @@ func TestAppModelNavigationInputIsolationAndGuards(t *testing.T) {
 	if m.activeTab != TabJobs || m.jobs.query.Skill != "Golang" {
 		t.Fatalf("expected drill-down to TabJobs with Skill='Golang', got tab=%v skill=%q", m.activeTab, m.jobs.query.Skill)
 	}
-
-	// View renders cleanly across all 4 tabs without panic
-	for _, tab := range []TabID{TabDashboard, TabJobs, TabCVMatch, TabOps} {
-		m.activeTab = tab
-		out := m.View()
-		if !strings.Contains(out, "JML") {
-			t.Fatalf("tab %v View missing header brand", tab)
-		}
-	}
 }
 
 func TestModalsCVMatchAndOpsStateTransitions(t *testing.T) {
 	c := NewClient("http://127.0.0.1:0", "")
 	m := NewAppWithClient(c, Options{APIURL: "http://127.0.0.1:0"})
-	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 35})
 
 	// Help modal open/close
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
@@ -525,7 +868,7 @@ func TestModalsCVMatchAndOpsStateTransitions(t *testing.T) {
 	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
-	// Tab 3 CV Match results + input isolation
+	// Tab 3 CV Match: input isolation, focus cycling, Top-10 clamp, and hint check
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
 	if m.mode != ModeInput {
@@ -536,20 +879,47 @@ func TestModalsCVMatchAndOpsStateTransitions(t *testing.T) {
 		t.Fatalf("expected 'q' routed to pathInput")
 	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	_, _ = m.Update(cvMatchDoneMsg{resp: CVMatchResponse{
-		CandidateCount: 1,
-		Items: []CVMatchItemDTO{{
-			Job:           JobSummaryDTO{ID: 9, Title: "Staff Go", Company: "FinTech"},
-			MatchScore:    92,
+
+	items := make([]CVMatchItemDTO, 12)
+	for i := range items {
+		items[i] = CVMatchItemDTO{
+			Job:           JobSummaryDTO{ID: int64(i + 1), Title: "Staff Go", Company: "FinTech"},
+			MatchScore:    92 - i,
 			MatchReasons:  []string{"9 years Go"},
 			SkillGaps:     []string{"Rust"},
 			CVSuggestions: []string{"Add metrics"},
 			SourceLinks:   []SourceLinkDTO{{Source: "itviec", URL: "https://itviec.com/jobs/9"}},
-		}},
+		}
+	}
+	_, _ = m.Update(cvMatchDoneMsg{resp: CVMatchResponse{
+		CandidateCount: 12,
+		Items:          items,
 	}})
 	cvView := m.View()
 	if !strings.Contains(cvView, "92%") || !strings.Contains(cvView, "Staff Go") {
 		t.Fatalf("expected CV match result in view, got %q", cvView)
+	}
+	if !strings.Contains(cvView, "x mở link · y chép") || strings.Contains(cvView, "x/1-9") {
+		t.Fatalf("expected 'x mở link · y chép' hint without 'x/1-9'")
+	}
+	// Top-10 clamp
+	for i := 0; i < 15; i++ {
+		_, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	if m.cvMatch.selectedIdx != 9 {
+		t.Fatalf("expected selectedIdx clamped at 9, got %d", m.cvMatch.selectedIdx)
+	}
+	// Tab cycles focus to cvFocusDetail, where Down scrolls detailVP without changing selectedIdx
+	if m.cvMatch.focus != cvFocusList {
+		t.Fatalf("expected focus cvFocusList after match, got %v", m.cvMatch.focus)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if m.cvMatch.focus != cvFocusDetail {
+		t.Fatalf("expected focus cvFocusDetail after Tab, got %v", m.cvMatch.focus)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if m.cvMatch.selectedIdx != 9 {
+		t.Fatalf("expected selectedIdx unchanged when scrolling detailVP, got %d", m.cvMatch.selectedIdx)
 	}
 
 	// Tab 4 Ops: token entry updates Client in RAM and clears input buffer
@@ -566,6 +936,45 @@ func TestModalsCVMatchAndOpsStateTransitions(t *testing.T) {
 		t.Fatalf("expected token saved in RAM and input cleared, hasToken=%v val=%q mode=%v", c.HasToken(), m.ops.tokenInput.Value(), m.mode)
 	}
 
+	// Focus sync and gating on Tab 4
+	errMsg := "upstream timeout 504"
+	_, _ = m.Update(opsLoadedMsg{
+		pipeline: PipelineStatusResponse{Pending: 1},
+		sources:  []SourceConfigDTO{{Source: "vietnamworks", Enabled: true}},
+		runs:     []CrawlRunDTO{{ID: 12, Source: "vietnamworks", Status: "failed", StartedAt: time.Now(), ErrorSummary: &errMsg}},
+	})
+	if !m.opsAutoPoll {
+		t.Fatal("expected opsAutoPoll auto-enabled when Pending > 0")
+	}
+	// When opsFocusSources, Enter must NOT open CrawlErrorModal
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.modal == ModalCrawlError {
+		t.Fatal("Enter on opsFocusSources should not open ModalCrawlError")
+	}
+	// Switch focus to table -> tables focused; Space/c must NOT trigger actions; Enter opens ModalCrawlError
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if m.ops.focus != opsFocusTable || !m.ops.runsTable.Focused() {
+		t.Fatal("expected runsTable focused when switching to opsFocusTable")
+	}
+	if cmd := m.ops.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}}, m); cmd != nil {
+		t.Fatal("'c' must be ignored when focus is opsFocusTable")
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.modal != ModalCrawlError || !strings.Contains(m.View(), "upstream timeout 504") {
+		t.Fatal("expected CrawlError modal with error summary on Enter in opsFocusTable")
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Auto-poll auto-disables once crawl/pipeline finishes
+	_, _ = m.Update(opsLoadedMsg{
+		pipeline: PipelineStatusResponse{Pending: 0, Processing: 0, Done: 5},
+		sources:  []SourceConfigDTO{{Source: "vietnamworks", Enabled: true}},
+		runs:     []CrawlRunDTO{{ID: 12, Source: "vietnamworks", Status: "success", StartedAt: time.Now()}},
+	})
+	if m.opsAutoPoll || m.crawlActive {
+		t.Fatalf("expected opsAutoPoll and crawlActive false after completion, poll=%v active=%v", m.opsAutoPoll, m.crawlActive)
+	}
+
 	// Confirm Crawl All modal
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'C'}})
 	if m.modal != ModalConfirmCrawlAll {
@@ -576,10 +985,8 @@ func TestModalsCVMatchAndOpsStateTransitions(t *testing.T) {
 		t.Fatal("expected ModalConfirmCrawlAll cancelled on 'n'")
 	}
 
-	// Crawl Error Summary modal
-	errMsg := "upstream timeout 504"
-	m.openCrawlErrorModal(CrawlRunDTO{ID: 12, Source: "topcv", Status: "failed", StartedAt: time.Now(), ErrorSummary: &errMsg})
-	if m.modal != ModalCrawlError || !strings.Contains(m.View(), "upstream timeout 504") {
-		t.Fatal("expected CrawlError modal with error summary")
+	// Sanitize control chars for openURL
+	if got := sanitizeControlChars("https://example.com/a\r\n\x1b\t"); got != "https://example.com/a" {
+		t.Fatalf("sanitizeControlChars failed: %q", got)
 	}
 }

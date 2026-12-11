@@ -311,5 +311,71 @@ func TestPipelineDrainPendingDedupConcurrentSerialized(t *testing.T) {
 	}
 }
 
+func TestPipelineEmbedFailureDoesNotMarkDone(t *testing.T) {
+	ms := newMemStore()
+	fl, client := newFakeLLMServer(t)
+	fl.failEmbed = true
+	p := newTestPipeline(ms, client, 1_000_000)
+	seedPending(ms, 1)
+
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if ms.statusOf(1) != "dead" {
+		t.Fatalf("status = %q, want dead after embed failures", ms.statusOf(1))
+	}
+	if len(ms.extracted) != 0 {
+		t.Fatalf("extracted map has %d entries, want 0 when embed fails", len(ms.extracted))
+	}
+}
+
+func TestPipelineRunLoopRecoverStartup5mAndPeriodic15m(t *testing.T) {
+	ms := newMemStore()
+	_, client := newFakeLLMServer(t)
+	p := newTestPipeline(ms, client, 1_000_000)
+	p.loopInterval = 15 * time.Millisecond
+
+	var mu sync.Mutex
+	var staleArgs []time.Duration
+	origRecover := p.ops.recoverStaleProcessing
+	p.ops.recoverStaleProcessing = func(ctx context.Context, olderThan time.Duration) (int64, error) {
+		mu.Lock()
+		staleArgs = append(staleArgs, olderThan)
+		mu.Unlock()
+		return origRecover(ctx, olderThan)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- p.RunLoop(ctx)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(staleArgs)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(staleArgs) < 2 {
+		t.Fatalf("expected at least 2 recover calls, got %d", len(staleArgs))
+	}
+	if staleArgs[0] != 5*time.Minute {
+		t.Errorf("startup recover threshold = %v, want 5m", staleArgs[0])
+	}
+	if staleArgs[1] != 15*time.Minute {
+		t.Errorf("periodic recover threshold = %v, want 15m", staleArgs[1])
+	}
+}
+
 func f64(v float64) *float64 { return &v }
 func strp(s string) *string  { return &s }
