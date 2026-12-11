@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"job-market-listener/backend/internal/store"
@@ -153,6 +154,9 @@ type Scheduler struct {
 	lockKey   int64
 	onTrigger func(ctx context.Context) error
 
+	nextMu    sync.RWMutex
+	nextRunAt *time.Time
+
 	// unexported test seams
 	tryLockFn    func(ctx context.Context, key int64) (unlock func(context.Context) error, acquired bool, err error)
 	nowFn        func() time.Time
@@ -220,11 +224,39 @@ func (s *Scheduler) TriggerNow(ctx context.Context) error {
 	return nil
 }
 
+// NextRunAt returns a copy of the next scheduled crawl timestamp, or nil when stopped.
+func (s *Scheduler) NextRunAt() *time.Time {
+	if s == nil {
+		return nil
+	}
+	s.nextMu.RLock()
+	defer s.nextMu.RUnlock()
+	if s.nextRunAt == nil {
+		return nil
+	}
+	cp := *s.nextRunAt
+	return &cp
+}
+
+func (s *Scheduler) setNextRunAt(t *time.Time) {
+	s.nextMu.Lock()
+	if t == nil {
+		s.nextRunAt = nil
+	} else {
+		cp := *t
+		s.nextRunAt = &cp
+	}
+	s.nextMu.Unlock()
+}
+
 // RunScheduler loops forever, firing onTrigger at each next run time under the
 // advisory lock. Advances past baseSlot + 1m after each slot fires so negative
 // jitter never causes double-firing. Returns when ctx is cancelled.
 func (s *Scheduler) RunScheduler(ctx context.Context) error {
 	baseSlot, next := s.sched.NextSlot(s.now())
+	s.setNextRunAt(&next)
+	defer s.setNextRunAt(nil)
+
 	interval := s.tickInterval
 	if interval <= 0 {
 		interval = time.Minute
@@ -264,6 +296,7 @@ func (s *Scheduler) RunScheduler(ctx context.Context) error {
 				after = cur
 			}
 			baseSlot, next = s.sched.NextSlot(after)
+			s.setNextRunAt(&next)
 		}
 	}
 }

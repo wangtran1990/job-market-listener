@@ -24,6 +24,7 @@ import (
 	"job-market-listener/backend/internal/llm"
 	"job-market-listener/backend/internal/pipeline"
 	"job-market-listener/backend/internal/runner"
+	"job-market-listener/backend/internal/scheduler"
 	"job-market-listener/backend/internal/store"
 )
 
@@ -75,6 +76,7 @@ type App struct {
 	LLM         *llm.Client
 	Pipeline    *pipeline.Pipeline
 	CrawlRunner *runner.CrawlRunner
+	Scheduler   *scheduler.Scheduler
 	CVMatcher   *cv.Matcher
 	Cfg         *config.Config
 	Log         *slog.Logger

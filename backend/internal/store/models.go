@@ -177,14 +177,20 @@ type Facets struct {
 }
 
 type PipelineStatus struct {
-	Pending          int64
-	Processing       int64
-	Done             int64
-	Failed           int64
-	Dead             int64
-	DailyTokensUsed  int64
-	DailyTokenBudget int64
-	LLMUsage         []LLMUsage
+	TotalPostings      int64
+	Pending            int64
+	Processing         int64
+	Done               int64
+	Failed             int64
+	Dead               int64
+	DedupPending       int64
+	DedupCompleted     int64
+	DedupLinked        int64
+	DedupFailed        int64
+	CanonicalJobsCount int64
+	DailyTokensUsed    int64
+	DailyTokenBudget   int64
+	LLMUsage           []LLMUsage
 }
 
 type DedupCandidate struct {

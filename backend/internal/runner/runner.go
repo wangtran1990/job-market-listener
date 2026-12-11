@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,17 @@ import (
 
 const finishRunTimeout = 5 * time.Second
 
+// CrawlSnapshot captures a concurrency-safe runtime view of the crawl runner.
+type CrawlSnapshot struct {
+	Active           bool
+	Stage            string // "idle" | "crawling" | "draining_pipeline"
+	StartedAt        *time.Time
+	LastFinishedAt   *time.Time
+	TotalSources     int
+	CompletedSources int
+	ActiveSources    []string // sorted ascending
+}
+
 // CrawlRunner coordinates multi-source crawling and pipeline draining.
 // Concurrency is protected by PostgreSQL advisory locks, a local mutex for
 // lifecycle transitions, and a WaitGroup tracking background runs.
@@ -35,6 +47,15 @@ type CrawlRunner struct {
 	mu     sync.Mutex
 	closed bool
 	wg     sync.WaitGroup
+
+	progMu           sync.RWMutex
+	crawlActive      bool
+	crawlStage       string
+	crawlStartedAt   *time.Time
+	crawlFinishedAt  *time.Time
+	totalSources     int
+	completedSources int
+	activeSources    map[string]struct{}
 
 	// unexported test seams for offline unit testing without live Postgres
 	tryLockFn   func(ctx context.Context, key int64) (unlock func(context.Context) error, acquired bool, err error)
@@ -199,6 +220,44 @@ func (r *CrawlRunner) TriggerAsync(appCtx context.Context, sources []string) ([]
 	return targetSources, nil
 }
 
+// Snapshot returns a concurrency-safe runtime telemetry snapshot of the crawl runner.
+func (r *CrawlRunner) Snapshot() CrawlSnapshot {
+	if r == nil {
+		return CrawlSnapshot{Stage: "idle", ActiveSources: []string{}}
+	}
+	r.progMu.RLock()
+	defer r.progMu.RUnlock()
+
+	stage := r.crawlStage
+	if stage == "" {
+		stage = "idle"
+	}
+	srcs := make([]string, 0, len(r.activeSources))
+	for s := range r.activeSources {
+		srcs = append(srcs, s)
+	}
+	sort.Strings(srcs)
+
+	var startedCopy, finCopy *time.Time
+	if r.crawlStartedAt != nil {
+		t := *r.crawlStartedAt
+		startedCopy = &t
+	}
+	if r.crawlFinishedAt != nil {
+		t := *r.crawlFinishedAt
+		finCopy = &t
+	}
+	return CrawlSnapshot{
+		Active:           r.crawlActive,
+		Stage:            stage,
+		StartedAt:        startedCopy,
+		LastFinishedAt:   finCopy,
+		TotalSources:     r.totalSources,
+		CompletedSources: r.completedSources,
+		ActiveSources:    srcs,
+	}
+}
+
 // RunLocked crawls sources and drains the pipeline assuming the caller already holds
 // the crawl advisory lock (used by Scheduler and Run/TriggerAsync).
 func (r *CrawlRunner) RunLocked(ctx context.Context, sources []string) error {
@@ -223,6 +282,26 @@ func (r *CrawlRunner) RunLocked(ctx context.Context, sources []string) error {
 		}
 	}
 
+	now := time.Now().UTC()
+	r.progMu.Lock()
+	r.crawlActive = true
+	r.crawlStage = "crawling"
+	r.crawlStartedAt = &now
+	r.totalSources = len(adapters)
+	r.completedSources = 0
+	r.activeSources = make(map[string]struct{}, len(adapters))
+	r.progMu.Unlock()
+
+	defer func() {
+		fin := time.Now().UTC()
+		r.progMu.Lock()
+		r.crawlActive = false
+		r.crawlStage = "idle"
+		r.crawlFinishedAt = &fin
+		r.activeSources = nil
+		r.progMu.Unlock()
+	}()
+
 	upsert := r.upsertPosting()
 	var swg sync.WaitGroup
 	for _, adapter := range adapters {
@@ -234,6 +313,10 @@ func (r *CrawlRunner) RunLocked(ctx context.Context, sources []string) error {
 	}
 	swg.Wait()
 
+	r.progMu.Lock()
+	r.crawlStage = "draining_pipeline"
+	r.progMu.Unlock()
+
 	// Drain pipeline after crawl.
 	if err := r.drainPipeline(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		return fmt.Errorf("pipeline drain: %w", err)
@@ -242,6 +325,20 @@ func (r *CrawlRunner) RunLocked(ctx context.Context, sources []string) error {
 }
 
 func (r *CrawlRunner) runOneSource(ctx context.Context, src crawler.Source, upsert crawler.UpsertFunc) {
+	r.progMu.Lock()
+	if r.activeSources == nil {
+		r.activeSources = make(map[string]struct{})
+	}
+	r.activeSources[src.Name()] = struct{}{}
+	r.progMu.Unlock()
+
+	defer func() {
+		r.progMu.Lock()
+		delete(r.activeSources, src.Name())
+		r.completedSources++
+		r.progMu.Unlock()
+	}()
+
 	runID, startErr := r.startRun(ctx, src.Name())
 	if startErr != nil {
 		r.log.Error("start crawl run failed", "source", src.Name(), "error", startErr)

@@ -262,6 +262,18 @@ func sanitizeControlChars(s string) string {
 	}, s)
 }
 
+func sanitizeSingleLineText(s string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' {
+			return ' '
+		}
+		if r == '\x1b' || unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s))
+}
+
 func (m *AppModel) openURL(raw string) tea.Cmd {
 	clean := sanitizeControlChars(strings.TrimSpace(raw))
 	if !IsSafeExternalURL(clean) {
@@ -697,8 +709,10 @@ func (m *AppModel) openCrawlErrorModal(run CrawlRunDTO) {
 	r := run
 	m.crawlErrorRun = &r
 	errText := "(Không có thông báo lỗi)"
-	if run.ErrorSummary != nil && strings.TrimSpace(*run.ErrorSummary) != "" {
-		errText = *run.ErrorSummary
+	if run.ErrorSummary != nil {
+		if clean := sanitizeSingleLineText(*run.ErrorSummary); clean != "" {
+			errText = clean
+		}
 	}
 	header := fmt.Sprintf("Crawl Run #%d · %s · %s\nBắt đầu: %s\nFetched: %d | New: %d | Updated: %d | Skipped: %d | Failed: %d\n\n",
 		run.ID, run.Source, run.Status, run.StartedAt.Format("2006-01-02 15:04:05"),
@@ -810,21 +824,22 @@ func (m *AppModel) handleOpsLoaded(msg opsLoadedMsg) tea.Cmd {
 	m.ops.syncLayout(m.adminStatus, m.client.HasToken())
 	m.ops.syncTables()
 
-	running := false
-	for _, r := range msg.runs {
-		if strings.EqualFold(r.Status, "running") {
-			running = true
-			break
+	crawlActive := msg.pipeline.Crawl.Active || msg.pipeline.Progress.Active
+	if !crawlActive {
+		for _, r := range msg.runs {
+			if strings.EqualFold(r.Status, "running") {
+				crawlActive = true
+				break
+			}
 		}
 	}
-	if msg.pipeline.Processing > 0 || msg.pipeline.Pending > 0 {
-		running = true
-	}
-	m.crawlActive = running
-	if running && !m.opsAutoPoll {
+	m.crawlActive = crawlActive
+
+	hasWork := crawlActive || msg.pipeline.Pending > 0 || msg.pipeline.Processing > 0 || msg.pipeline.Progress.DedupPending > 0
+	if hasWork && !m.opsAutoPoll {
 		m.opsAutoPoll = true
 		m.opsAutoPollAuto = true
-	} else if !running && msg.pipeline.Pending == 0 && msg.pipeline.Processing == 0 && m.opsAutoPoll && m.opsAutoPollAuto {
+	} else if !hasWork && m.opsAutoPoll && m.opsAutoPollAuto {
 		m.opsAutoPoll = false
 		m.opsAutoPollAuto = false
 	}

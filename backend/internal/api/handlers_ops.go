@@ -3,12 +3,15 @@ package api
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"job-market-listener/backend/internal/pipeline"
+	"job-market-listener/backend/internal/runner"
 	"job-market-listener/backend/internal/scheduler"
 	"job-market-listener/backend/internal/store"
 )
@@ -56,20 +59,31 @@ func (a *App) handleCrawlRuns(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to list crawl runs", Code: "list_failed"})
 		return
 	}
+	now := time.Now().UTC()
 	out := make([]CrawlRunDTO, len(runs))
 	for i, run := range runs {
+		var durSec int64
+		if run.FinishedAt != nil {
+			durSec = int64(run.FinishedAt.Sub(run.StartedAt).Seconds())
+		} else if run.Status == "running" {
+			durSec = int64(now.Sub(run.StartedAt).Seconds())
+		}
+		if durSec < 0 {
+			durSec = 0
+		}
 		out[i] = CrawlRunDTO{
-			ID:           run.ID,
-			Source:       run.Source,
-			Status:       run.Status,
-			StartedAt:    run.StartedAt,
-			FinishedAt:   run.FinishedAt,
-			FetchedCount: run.FetchedCount,
-			NewCount:     run.NewCount,
-			UpdatedCount: run.UpdatedCount,
-			SkippedCount: run.SkippedCount,
-			FailedCount:  run.FailedCount,
-			ErrorSummary: run.ErrorSummary,
+			ID:              run.ID,
+			Source:          run.Source,
+			Status:          run.Status,
+			StartedAt:       run.StartedAt,
+			FinishedAt:      run.FinishedAt,
+			DurationSeconds: durSec,
+			FetchedCount:    run.FetchedCount,
+			NewCount:        run.NewCount,
+			UpdatedCount:    run.UpdatedCount,
+			SkippedCount:    run.SkippedCount,
+			FailedCount:     run.FailedCount,
+			ErrorSummary:    run.ErrorSummary,
 		}
 	}
 	respondJSON(w, http.StatusOK, out)
@@ -94,6 +108,9 @@ func (a *App) handleCrawlTrigger(w http.ResponseWriter, r *http.Request) {
 	)
 	if a.ops != nil && a.ops.triggerCrawlAsync != nil {
 		sources, err = a.ops.triggerCrawlAsync(a.context(), req.Sources)
+	} else if a.CrawlRunner == nil {
+		respondJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "crawl runner unavailable", Code: "crawl_unavailable"})
+		return
 	} else {
 		sources, err = a.CrawlRunner.TriggerAsync(a.context(), req.Sources)
 	}
@@ -133,14 +150,18 @@ func (a *App) handleCrawlTrigger(w http.ResponseWriter, r *http.Request) {
 
 // handlePipelineStatus GET /api/pipeline/status
 func (a *App) handlePipelineStatus(w http.ResponseWriter, r *http.Request) {
+	var dailyBudget int64
+	if a.Cfg != nil {
+		dailyBudget = a.Cfg.LLMDailyTokenBudget
+	}
 	var (
 		st  store.PipelineStatus
 		err error
 	)
 	if a.ops != nil && a.ops.getPipelineStatus != nil {
-		st, err = a.ops.getPipelineStatus(r.Context(), a.Cfg.LLMDailyTokenBudget)
+		st, err = a.ops.getPipelineStatus(r.Context(), dailyBudget)
 	} else {
-		st, err = a.Store.GetPipelineStatus(r.Context(), a.Cfg.LLMDailyTokenBudget)
+		st, err = a.Store.GetPipelineStatus(r.Context(), dailyBudget)
 	}
 	if err != nil {
 		a.log().Error("get pipeline status failed", "error", err)
@@ -158,6 +179,86 @@ func (a *App) handlePipelineStatus(w http.ResponseWriter, r *http.Request) {
 			Requests:         u.Requests,
 		}
 	}
+
+	now := time.Now().UTC()
+
+	pipSnap := pipeline.RuntimeSnapshot{Stage: "idle", CurrentItems: []pipeline.ActiveWorker{}}
+	if a.Pipeline != nil {
+		pipSnap = a.Pipeline.Snapshot()
+	}
+
+	crawlSnap := runner.CrawlSnapshot{Stage: "idle", ActiveSources: []string{}}
+	if a.CrawlRunner != nil {
+		crawlSnap = a.CrawlRunner.Snapshot()
+	}
+
+	var nextScheduled *time.Time
+	if a.Scheduler != nil {
+		nextScheduled = a.Scheduler.NextRunAt()
+	}
+
+	remaining := st.Pending + st.Processing + st.DedupPending
+	completed := st.DedupCompleted
+	progressPct := 0.0
+	if st.TotalPostings > 0 {
+		progressPct = math.Round((float64(completed)/float64(st.TotalPostings))*1000) / 10
+		if progressPct < 0 {
+			progressPct = 0
+		} else if progressPct > 100 {
+			progressPct = 100
+		}
+	}
+
+	var pipElapsedDur time.Duration
+	if pipSnap.StartedAt != nil {
+		end := now
+		if !pipSnap.Active && pipSnap.LastFinishedAt != nil {
+			end = *pipSnap.LastFinishedAt
+		}
+		if d := end.Sub(*pipSnap.StartedAt); d > 0 {
+			pipElapsedDur = d
+		}
+	}
+	pipElapsedSec := int64(pipElapsedDur.Seconds())
+
+	itemsPerMinute := 0.0
+	if pipElapsedDur >= 5*time.Second && pipSnap.SessionProcessed > 0 {
+		itemsPerMinute = math.Round((float64(pipSnap.SessionProcessed)/(pipElapsedDur.Seconds()/60.0))*10) / 10
+	}
+
+	var etaSeconds *int64
+	if pipSnap.Active && itemsPerMinute > 0 && remaining > 0 {
+		v := int64(math.Round(float64(remaining) * 60.0 / itemsPerMinute))
+		etaSeconds = &v
+	}
+
+	currentItems := make([]ActiveWorkerDTO, len(pipSnap.CurrentItems))
+	for i, w := range pipSnap.CurrentItems {
+		wElapsed := int64(now.Sub(w.StartedAt).Seconds())
+		if wElapsed < 0 {
+			wElapsed = 0
+		}
+		currentItems[i] = ActiveWorkerDTO{
+			PostingID:      w.PostingID,
+			Source:         w.Source,
+			Title:          w.Title,
+			Step:           w.Step,
+			StartedAt:      w.StartedAt,
+			ElapsedSeconds: wElapsed,
+		}
+	}
+
+	var crawlElapsedSec int64
+	if crawlSnap.StartedAt != nil {
+		end := now
+		if !crawlSnap.Active && crawlSnap.LastFinishedAt != nil {
+			end = *crawlSnap.LastFinishedAt
+		}
+		if d := end.Sub(*crawlSnap.StartedAt); d > 0 {
+			crawlElapsedSec = int64(d.Seconds())
+		}
+	}
+
 	respondJSON(w, http.StatusOK, PipelineStatusResponse{
 		Pending:          st.Pending,
 		Processing:       st.Processing,
@@ -167,6 +268,42 @@ func (a *App) handlePipelineStatus(w http.ResponseWriter, r *http.Request) {
 		DailyTokensUsed:  st.DailyTokensUsed,
 		DailyTokenBudget: st.DailyTokenBudget,
 		LLMUsage:         usage,
+		Progress: PipelineProgressDTO{
+			Active:             pipSnap.Active,
+			Stage:              pipSnap.Stage,
+			TotalPostings:      st.TotalPostings,
+			CompletedPostings:  completed,
+			RemainingPostings:  remaining,
+			DedupPending:       st.DedupPending,
+			DedupLinked:        st.DedupLinked,
+			DedupFailed:        st.DedupFailed,
+			CanonicalJobsCount: st.CanonicalJobsCount,
+			ProgressPct:        progressPct,
+			StartedAt:          pipSnap.StartedAt,
+			ElapsedSeconds:     pipElapsedSec,
+			LastFinishedAt:     pipSnap.LastFinishedAt,
+			SessionProcessed:   pipSnap.SessionProcessed,
+			SessionFailed:      pipSnap.SessionFailed,
+			ItemsPerMinute:     itemsPerMinute,
+			ETASeconds:         etaSeconds,
+			ActiveWorkers:      len(currentItems),
+			WorkerCapacity:     pipSnap.WorkerCapacity,
+			CurrentItems:       currentItems,
+			LastError:          pipSnap.LastError,
+			LastErrorAt:        pipSnap.LastErrorAt,
+			NextScheduledCrawl: nextScheduled,
+			ServerTime:         now,
+		},
+		Crawl: CrawlProgressDTO{
+			Active:           crawlSnap.Active,
+			Stage:            crawlSnap.Stage,
+			StartedAt:        crawlSnap.StartedAt,
+			ElapsedSeconds:   crawlElapsedSec,
+			TotalSources:     crawlSnap.TotalSources,
+			CompletedSources: crawlSnap.CompletedSources,
+			ActiveSources:    nonNilStrings(crawlSnap.ActiveSources),
+			LastFinishedAt:   crawlSnap.LastFinishedAt,
+		},
 	})
 }
 

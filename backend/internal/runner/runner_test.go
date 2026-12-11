@@ -229,3 +229,76 @@ func TestCrawlRunnerFinishRunOnCancel(t *testing.T) {
 		t.Fatal("FinishCrawlRun was not called when crawl context was cancelled")
 	}
 }
+
+func TestCrawlRunnerSnapshotTelemetry(t *testing.T) {
+	lock := &testLock{}
+	crawlStarted := make(chan struct{}, 2)
+	releaseCrawl := make(chan struct{})
+	drainStarted := make(chan struct{})
+	releaseDrain := make(chan struct{})
+
+	r := New(nil, crawler.NewFetcher(crawler.WithDelays(0, 0)), nil, 0, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	r.tryLockFn = lock.tryLock
+	r.startRunFn = func(ctx context.Context, source string) (int64, error) { return 1, nil }
+	r.finishRunFn = func(ctx context.Context, runID int64, status string, fetched, new_, updated, skipped, failed int, errSummary *string) error {
+		return nil
+	}
+	r.upsertFn = func(ctx context.Context, p store.JobPosting) (int64, bool, bool, error) { return 1, true, true, nil }
+	r.buildSrcFn = func(name string, f *crawler.Fetcher) crawler.Source {
+		return stubSource{
+			name: name,
+			crawl: func(ctx context.Context, emit func(crawler.RawJob) (bool, error)) error {
+				crawlStarted <- struct{}{}
+				<-releaseCrawl
+				return nil
+			},
+		}
+	}
+	r.drainFn = func(ctx context.Context) error {
+		close(drainStarted)
+		<-releaseDrain
+		return nil
+	}
+
+	initSnap := r.Snapshot()
+	if initSnap.Active || initSnap.Stage != "idle" || initSnap.ActiveSources == nil {
+		t.Fatalf("unexpected initial snapshot: %+v", initSnap)
+	}
+
+	if _, err := r.TriggerAsync(context.Background(), []string{"vietnamworks", "itviec"}); err != nil {
+		t.Fatalf("TriggerAsync: %v", err)
+	}
+
+	<-crawlStarted
+	<-crawlStarted
+
+	// Wait briefly for both sources to be registered in activeSources.
+	var crawlSnap CrawlSnapshot
+	for i := 0; i < 50; i++ {
+		crawlSnap = r.Snapshot()
+		if crawlSnap.Active && len(crawlSnap.ActiveSources) == 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !crawlSnap.Active || crawlSnap.Stage != "crawling" || crawlSnap.TotalSources != 2 ||
+		len(crawlSnap.ActiveSources) != 2 || crawlSnap.ActiveSources[0] != "itviec" || crawlSnap.ActiveSources[1] != "vietnamworks" {
+		t.Fatalf("unexpected crawling snapshot: %+v", crawlSnap)
+	}
+
+	close(releaseCrawl)
+	<-drainStarted
+
+	drainSnap := r.Snapshot()
+	if !drainSnap.Active || drainSnap.Stage != "draining_pipeline" || drainSnap.CompletedSources != 2 || len(drainSnap.ActiveSources) != 0 {
+		t.Fatalf("unexpected draining snapshot: %+v", drainSnap)
+	}
+
+	close(releaseDrain)
+	r.Wait()
+
+	finalSnap := r.Snapshot()
+	if finalSnap.Active || finalSnap.Stage != "idle" || finalSnap.LastFinishedAt == nil || finalSnap.CompletedSources != 2 {
+		t.Fatalf("unexpected final snapshot: %+v", finalSnap)
+	}
+}

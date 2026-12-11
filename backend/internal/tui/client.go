@@ -165,17 +165,18 @@ type CVMatchResponse struct {
 
 // CrawlRunDTO mirrors GET /api/crawl/runs items.
 type CrawlRunDTO struct {
-	ID           int64      `json:"id"`
-	Source       string     `json:"source"`
-	Status       string     `json:"status"`
-	StartedAt    time.Time  `json:"started_at"`
-	FinishedAt   *time.Time `json:"finished_at"`
-	FetchedCount int        `json:"fetched_count"`
-	NewCount     int        `json:"new_count"`
-	UpdatedCount int        `json:"updated_count"`
-	SkippedCount int        `json:"skipped_count"`
-	FailedCount  int        `json:"failed_count"`
-	ErrorSummary *string    `json:"error_summary"`
+	ID              int64      `json:"id"`
+	Source          string     `json:"source"`
+	Status          string     `json:"status"`
+	StartedAt       time.Time  `json:"started_at"`
+	FinishedAt      *time.Time `json:"finished_at"`
+	DurationSeconds int64      `json:"duration_seconds"`
+	FetchedCount    int        `json:"fetched_count"`
+	NewCount        int        `json:"new_count"`
+	UpdatedCount    int        `json:"updated_count"`
+	SkippedCount    int        `json:"skipped_count"`
+	FailedCount     int        `json:"failed_count"`
+	ErrorSummary    *string    `json:"error_summary"`
 }
 
 // CrawlTriggerRequest mirrors POST /api/crawl/trigger request body.
@@ -200,16 +201,68 @@ type LLMUsageDTO struct {
 	Requests         int    `json:"requests"`
 }
 
+// ActiveWorkerDTO mirrors an active pipeline worker snapshot.
+type ActiveWorkerDTO struct {
+	PostingID      int64     `json:"posting_id"`
+	Source         string    `json:"source"`
+	Title          string    `json:"title"`
+	Step           string    `json:"step"`
+	StartedAt      time.Time `json:"started_at"`
+	ElapsedSeconds int64     `json:"elapsed_seconds"`
+}
+
+// CrawlProgressDTO mirrors crawler runtime progress.
+type CrawlProgressDTO struct {
+	Active           bool       `json:"active"`
+	Stage            string     `json:"stage"`
+	StartedAt        *time.Time `json:"started_at"`
+	ElapsedSeconds   int64      `json:"elapsed_seconds"`
+	TotalSources     int        `json:"total_sources"`
+	CompletedSources int        `json:"completed_sources"`
+	ActiveSources    []string   `json:"active_sources"`
+	LastFinishedAt   *time.Time `json:"last_finished_at"`
+}
+
+// PipelineProgressDTO mirrors pipeline runtime progress and throughput metrics.
+type PipelineProgressDTO struct {
+	Active             bool              `json:"active"`
+	Stage              string            `json:"stage"`
+	TotalPostings      int64             `json:"total_postings"`
+	CompletedPostings  int64             `json:"completed_postings"`
+	RemainingPostings  int64             `json:"remaining_postings"`
+	DedupPending       int64             `json:"dedup_pending"`
+	DedupLinked        int64             `json:"dedup_linked"`
+	DedupFailed        int64             `json:"dedup_failed"`
+	CanonicalJobsCount int64             `json:"canonical_jobs_count"`
+	ProgressPct        float64           `json:"progress_pct"`
+	StartedAt          *time.Time        `json:"started_at"`
+	ElapsedSeconds     int64             `json:"elapsed_seconds"`
+	LastFinishedAt     *time.Time        `json:"last_finished_at"`
+	SessionProcessed   int64             `json:"session_processed"`
+	SessionFailed      int64             `json:"session_failed"`
+	ItemsPerMinute     float64           `json:"items_per_minute"`
+	ETASeconds         *int64            `json:"eta_seconds"`
+	ActiveWorkers      int               `json:"active_workers"`
+	WorkerCapacity     int               `json:"worker_capacity"`
+	CurrentItems       []ActiveWorkerDTO `json:"current_items"`
+	LastError          *string           `json:"last_error"`
+	LastErrorAt        *time.Time        `json:"last_error_at"`
+	NextScheduledCrawl *time.Time        `json:"next_scheduled_crawl"`
+	ServerTime         time.Time         `json:"server_time"`
+}
+
 // PipelineStatusResponse mirrors GET /api/pipeline/status.
 type PipelineStatusResponse struct {
-	Pending          int64         `json:"pending"`
-	Processing       int64         `json:"processing"`
-	Done             int64         `json:"done"`
-	Failed           int64         `json:"failed"`
-	Dead             int64         `json:"dead"`
-	DailyTokensUsed  int64         `json:"daily_tokens_used"`
-	DailyTokenBudget int64         `json:"daily_token_budget"`
-	LLMUsage         []LLMUsageDTO `json:"llm_usage"`
+	Pending          int64               `json:"pending"`
+	Processing       int64               `json:"processing"`
+	Done             int64               `json:"done"`
+	Failed           int64               `json:"failed"`
+	Dead             int64               `json:"dead"`
+	DailyTokensUsed  int64               `json:"daily_tokens_used"`
+	DailyTokenBudget int64               `json:"daily_token_budget"`
+	LLMUsage         []LLMUsageDTO       `json:"llm_usage"`
+	Progress         PipelineProgressDTO `json:"progress"`
+	Crawl            CrawlProgressDTO    `json:"crawl"`
 }
 
 // SourceConfigDTO mirrors GET/PATCH /api/sources.

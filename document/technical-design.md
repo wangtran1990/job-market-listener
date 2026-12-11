@@ -419,17 +419,34 @@ CREATE TABLE llm_usage (
 | `GET` | `/api/jobs/{id}` | Chi tiết metrics `canonical_job` + danh sách `source_links` | Public |
 | `GET` | `/api/facets` | Giá trị filter sẵn có (`cities`, `roles`, `levels`, `sources`) | Public |
 | `POST` | `/api/cv/match` | Upload CV (`multipart/form-data`, trường `cv`) + bộ lọc (`min_salary` với fallback `salary_min`) -> trả Top 10 match | Public |
-| `GET` | `/api/crawl/runs` | Lịch sử các lần chạy crawl theo nguồn | `ADMIN_TOKEN` |
+| `GET` | `/api/crawl/runs` | Lịch sử các lần chạy crawl theo nguồn (bổ sung `duration_seconds`) | `ADMIN_TOKEN` |
 | `POST` | `/api/crawl/trigger` | Kích hoạt chạy crawl bất đồng bộ qua `runner`: trả `202 Accepted` ngay khi khởi chạy, hoặc `409 Conflict` nếu đang bị lock bởi lần chạy khác | `ADMIN_TOKEN` |
-| `GET` | `/api/pipeline/status` | Số lượng `pending/processing/done/failed/dead` & `llm_usage` | `ADMIN_TOKEN` |
+| `GET` | `/api/pipeline/status` | Số lượng `pending/processing/done/failed/dead`, `llm_usage` & telemetry thời gian thực (`progress`, `crawl`) | `ADMIN_TOKEN` |
 | `POST` | `/api/pipeline/retry-dead` | Đưa các bản ghi `dead` về `pending` để chạy lại | `ADMIN_TOKEN` |
 | `GET` / `PATCH` | `/api/sources` | Xem và bật/tắt từng nguồn crawl | `ADMIN_TOKEN` |
+
+**Chi tiết Telemetry Ops (`GET /api/pipeline/status` & `GET /api/crawl/runs`)**:
+- **`GET /api/crawl/runs`**: Mỗi bản ghi trả thêm `duration_seconds` (khoảng thời gian từ `started_at` tới `finished_at`, hoặc tới thời điểm hiện tại nếu `status = 'running'`).
+- **`GET /api/pipeline/status`**: Ngoài bộ đếm hàng đợi (`pending`, `processing`, `done`, `failed`, `dead`) và thống kê `llm_usage`, payload trả thêm 2 khối telemetry không chứa raw JD:
+  - `progress`:
+    - Tiến độ tổng hợp: tổng số mục cần xử lý (`total`), số đã hoàn thành (`completed`), số còn lại (`remaining`), và phần trăm hoàn thành (`percent`).
+    - Bước hiện tại (`step` / `stage`): `recovering` | `extracting` | `deduping` | `budget_paused` (hoặc `idle` khi nhàn rỗi).
+    - Thời gian & thông lượng: thời gian đã chạy (`elapsed_seconds`), tốc độ xử lý (`items_per_minute`), ước lượng thời gian còn lại (`eta_seconds`).
+    - Chi tiết worker: số lượng `active_workers` / `worker_capacity`, danh sách `current_items` đang được từng worker xử lý theo từng bước chi tiết (chỉ gồm metadata an toàn như ID, nguồn, tên bước, tiêu đề rút gọn, thời gian chạy — tuyệt đối không trả nguyên văn JD).
+    - Trạng thái vận hành: `last_error` (lỗi gần nhất nếu có) và `next_scheduled_crawl` (mốc thời gian chạy lịch kế tiếp).
+  - `crawl`:
+    - Tiến trình điều phối `runner`: `stage`, `elapsed_seconds`, `total_sources`, `completed_sources` và danh sách `active_sources` đang crawl.
 
 ### 6.2. 4 Màn hình Web Dashboard
 1. **Dashboard (`/`)**: KPI tổng quan với chỉ số tăng trưởng WoW / MoM / YoY, tỷ lệ `remote_ratio` / `hybrid_ratio` / `onsite_ratio` thực, biểu đồ chuỗi thời gian nhu cầu tuyển dụng và top skills (Recharts).
 2. **Job Explorer (`/jobs`)**: Bảng tìm kiếm & lọc `canonical_jobs` đồng bộ trạng thái lên URL query params (`min_salary`, `city`, `work_mode`, `role`, `level`, `source`, `q`); click mở detail drawer xem đầy đủ metrics chuẩn hóa và link tới các sàn gốc (lọc scheme `http:`/`https:`).
 3. **CV Match (`/cv-match`)**: Khu vực upload PDF/DOCX, bộ lọc (`posted_within` 7/14/30d, city, work_mode, level, role, `min_salary`, source), hiển thị Top 10 card kết quả với `match_score`, lý do khớp, `skill_gaps`, `cv_suggestions` và link job gốc.
-4. **Ops (`/ops`)**: Theo dõi lịch sử `crawl_runs`, trạng thái hàng đợi pipeline, mức tiêu thụ token `llm_usage` theo ngày, bật/tắt nguồn, nút trigger crawl bất đồng bộ (`202 Accepted` / `409 Conflict`) và retry các job `dead`.
+4. **Ops (`/ops`)**: Theo dõi lịch sử `crawl_runs` (có cột **Thời lượng** hiển thị `duration_seconds`), trạng thái hàng đợi pipeline, mức tiêu thụ token `llm_usage` theo ngày, bật/tắt nguồn, nút trigger crawl bất đồng bộ (`202 Accepted` / `409 Conflict`) và retry các job `dead`. Khu vực tiến trình thời gian thực tích hợp:
+   - **Live stepper 4 bước** (`recovering` → `extracting` → `deduping` → hoàn tất / `budget_paused`) kèm tiến trình `crawl` theo nguồn.
+   - **Thanh tiến trình tổng** hiển thị `%`, số `hoàn thành / tổng xử lý` và số còn lại.
+   - **Elapsed timer 1s** đếm trực tiếp mỗi giây trên UI, cùng tốc độ (`items_per_minute`) và **ETA** (`eta_seconds`).
+   - **Danh sách Active Workers** (`active_workers / worker_capacity` và `current_items` từng bước chi tiết không lộ raw JD), hiển thị `last_error` và `next_scheduled_crawl`.
+   - **Auto-refresh 3s** tự động cập nhật telemetry từ `/api/pipeline/status` và `/api/crawl/runs`.
 
 ### 6.3. Terminal UI (`jml tui`)
 - **Kiến trúc**: Ứng dụng Bubble Tea (`internal/tui`) chạy như **thin REST client** kết nối tới `JML_API_URL` (mặc định `http://127.0.0.1:8080`, đọc `ADMIN_TOKEN` từ env/flag cho tab Ops). Không truy cập DB trực tiếp.
@@ -437,7 +454,9 @@ CREATE TABLE llm_usage (
   1. **Dashboard / Trends**: Hiển thị KPI WoW / MoM / YoY, tỷ lệ Remote/Hybrid/Onsite, top skills và chuỗi xu hướng dạng bảng/bar trong terminal; hỗ trợ đổi cửa sổ (`wow`/`mom`/`yoy`) và làm mới dữ liệu.
   2. **Job Explorer + Detail**: Tìm kiếm, lọc (`q`, `city`, `work_mode`, `role`, `level`, `min_salary`, `source`), phân trang danh sách `canonical_jobs` và mở pane/modal chi tiết xem metrics + `source_links`.
   3. **CV Matching tức thời**: Nhập đường dẫn file PDF/DOCX cục bộ + cấu hình bộ lọc (`posted_within`, `city`, `work_mode`, `level`, `role`, `min_salary`, `source`), gửi `multipart/form-data` lên `POST /api/cv/match` và hiển thị Top 10 kết quả gồm `match_score`, `match_reasons`, `skill_gaps`, `cv_suggestions`, `source_links`.
-  4. **Ops Control Center**: Xem `crawl_runs`, trạng thái pipeline (`pending`/`processing`/`done`/`failed`/`dead`), `llm_usage`, bật/tắt `sources`, kích hoạt `POST /api/crawl/trigger` (`202`/`409`) và `POST /api/pipeline/retry-dead`.
+  4. **Ops Control Center**: Xem `crawl_runs` (kèm thời lượng), trạng thái pipeline (`pending`/`processing`/`done`/`failed`/`dead`), telemetry tiến trình thực (`progress` & `crawl`: bước hiện tại, %, elapsed, `items_per_minute`, `eta_seconds`, `active_workers`/`worker_capacity`, `next_scheduled_crawl`, `last_error`), `llm_usage`, bật/tắt `sources`, kích hoạt `POST /api/crawl/trigger` (`202`/`409`) và `POST /api/pipeline/retry-dead`. Tab 4 hỗ trợ:
+     - **Bảng trạng thái tiến trình đa dòng thích ứng chiều cao**: tự động điều chỉnh số dòng hiển thị theo chiều cao terminal, giữ an toàn box-model.
+     - **Xoay 3 chế độ bảng bên phải bằng phím `[u]`**: chuyển tuần tự qua `Crawl Runs` → `Workers đang chạy` (`current_items`) → `LLM Usage`.
 - **Trải nghiệm điều hướng & Thiết kế Layout Box-Model chuẩn**:
   - **Box-Model & Rendering an toàn**: Tách rõ `Border`/`Padding` khỏi inner content width bằng phép đo hiển thị `lipgloss.Width` và hàm cắt chuỗi ANSI-safe (`Truncate`); tránh gán `Background` xung đột giữa outer/inner style để không vỡ màu trên các terminal emulator; đảm bảo Tab 1–4 quản lý focus nhất quán, table padding chuẩn và keybindings không xung đột.
   - Phím tắt nhất quán (`1`–`4` hoặc `Tab`/`Shift+Tab` chuyển tab, `j`/`k`/mũi tên di chuyển, `Enter` xem chi tiết/xác nhận, `/` tìm kiếm, `r` refresh, `?` trợ giúp, `q`/`Ctrl+C` thoát).

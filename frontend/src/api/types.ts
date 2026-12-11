@@ -144,6 +144,7 @@ export interface CrawlRunDTO {
   status: CrawlRunStatus;
   started_at: string;
   finished_at: string | null;
+  duration_seconds: number;
   fetched_count: number;
   new_count: number;
   updated_count: number;
@@ -171,6 +172,53 @@ export interface LLMUsageDTO {
   requests: number;
 }
 
+export interface ActiveWorkerDTO {
+  posting_id: number;
+  source: string;
+  title: string;
+  step: string;
+  started_at: string;
+  elapsed_seconds: number;
+}
+
+export interface CrawlProgressDTO {
+  active: boolean;
+  stage: string;
+  started_at: string | null;
+  elapsed_seconds: number;
+  total_sources: number;
+  completed_sources: number;
+  active_sources: string[];
+  last_finished_at: string | null;
+}
+
+export interface PipelineProgressDTO {
+  active: boolean;
+  stage: string;
+  total_postings: number;
+  completed_postings: number;
+  remaining_postings: number;
+  dedup_pending: number;
+  dedup_linked: number;
+  dedup_failed: number;
+  canonical_jobs_count: number;
+  progress_pct: number;
+  started_at: string | null;
+  elapsed_seconds: number;
+  last_finished_at: string | null;
+  session_processed: number;
+  session_failed: number;
+  items_per_minute: number;
+  eta_seconds: number | null;
+  active_workers: number;
+  worker_capacity: number;
+  current_items: ActiveWorkerDTO[];
+  last_error: string | null;
+  last_error_at: string | null;
+  next_scheduled_crawl: string | null;
+  server_time: string;
+}
+
 export interface PipelineStatusResponse {
   pending: number;
   processing: number;
@@ -180,6 +228,8 @@ export interface PipelineStatusResponse {
   daily_tokens_used: number;
   daily_token_budget: number;
   llm_usage: LLMUsageDTO[];
+  progress?: PipelineProgressDTO;
+  crawl?: CrawlProgressDTO;
 }
 
 export interface RetryDeadResponse {

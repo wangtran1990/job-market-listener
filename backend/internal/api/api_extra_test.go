@@ -123,13 +123,23 @@ func TestFacetsHappyAndError(t *testing.T) {
 
 func TestCrawlRunsLimitAndError(t *testing.T) {
 	app, st := newTestApp(t, "secret")
-	st.runs = []store.CrawlRun{{ID: 1, Source: "itviec", Status: "success"}}
+	started := time.Now().UTC().Add(-42 * time.Second)
+	finished := started.Add(14 * time.Second)
+	st.runs = []store.CrawlRun{
+		{ID: 1, Source: "itviec", Status: "success", StartedAt: started, FinishedAt: &finished},
+		{ID: 2, Source: "topdev", Status: "running", StartedAt: time.Now().UTC().Add(-10 * time.Second)},
+	}
 	srv := app.testServer()
 	defer srv.Close()
 
 	res, _ := adminReq(t, srv, http.MethodGet, "/api/crawl/runs?limit=5", nil)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", res.StatusCode)
+	}
+	var got []CrawlRunDTO
+	decodeBody(t, res.Body, &got)
+	if len(got) != 2 || got[0].DurationSeconds != 14 || got[1].DurationSeconds < 9 {
+		t.Fatalf("unexpected crawl runs duration: %+v", got)
 	}
 	st.runsErr = errors.New("boom")
 	res, _ = adminReq(t, srv, http.MethodGet, "/api/crawl/runs", nil)
@@ -166,8 +176,18 @@ func TestCrawlTriggerBranches(t *testing.T) {
 func TestPipelineStatusAndRetryError(t *testing.T) {
 	app, st := newTestApp(t, "secret")
 	st.pipeline = store.PipelineStatus{
-		Pending: 1, Done: 2, DailyTokensUsed: 10, DailyTokenBudget: 500,
-		LLMUsage: []store.LLMUsage{{Day: time.Now(), Purpose: "extract", Model: "m", PromptTokens: 3, CompletionTokens: 4, Requests: 1}},
+		TotalPostings:      10,
+		Pending:            1,
+		Processing:         1,
+		Done:               8,
+		DedupPending:       2,
+		DedupCompleted:     6,
+		DedupLinked:        2,
+		DedupFailed:        0,
+		CanonicalJobsCount: 4,
+		DailyTokensUsed:    10,
+		DailyTokenBudget:   500,
+		LLMUsage:           []store.LLMUsage{{Day: time.Now(), Purpose: "extract", Model: "m", PromptTokens: 3, CompletionTokens: 4, Requests: 1}},
 	}
 	srv := app.testServer()
 	defer srv.Close()
@@ -178,8 +198,21 @@ func TestPipelineStatusAndRetryError(t *testing.T) {
 	}
 	var resp PipelineStatusResponse
 	decodeBody(t, res.Body, &resp)
-	if resp.Done != 2 || len(resp.LLMUsage) != 1 {
+	if resp.Done != 8 || len(resp.LLMUsage) != 1 {
 		t.Fatalf("pipeline resp = %+v", resp)
+	}
+	if resp.Progress.TotalPostings != 10 ||
+		resp.Progress.CompletedPostings != 6 ||
+		resp.Progress.RemainingPostings != 4 ||
+		resp.Progress.DedupPending != 2 ||
+		resp.Progress.DedupLinked != 2 ||
+		resp.Progress.CanonicalJobsCount != 4 ||
+		resp.Progress.ProgressPct != 60.0 ||
+		resp.Progress.Stage != "idle" ||
+		resp.Progress.CurrentItems == nil ||
+		resp.Crawl.Stage != "idle" ||
+		resp.Crawl.ActiveSources == nil {
+		t.Fatalf("unexpected progress/crawl telemetry: progress=%+v crawl=%+v", resp.Progress, resp.Crawl)
 	}
 
 	st.pipelineErr = errors.New("boom")
@@ -361,6 +394,16 @@ func TestCVMatchMissingFileAndBranches(t *testing.T) {
 	res, _ = srv.Client().Do(req)
 	if res.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("matcher error status = %d, want 500", res.StatusCode)
+	}
+}
+
+func TestCrawlTriggerNilRunnerReturns503(t *testing.T) {
+	app := &App{}
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/crawl/trigger", strings.NewReader(`{}`))
+	app.handleCrawlTrigger(rr, req)
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rr.Code)
 	}
 }
 

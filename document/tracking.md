@@ -16,6 +16,7 @@
 - [x] Phase 8: Audit & Vá Lỗi An Ninh Bảo Mật Toàn Diện
 - [x] Phase 9: Xây dựng Bubble Tea TUI, Kiểm định, Khởi chạy Service & Hướng dẫn
 - [x] Phase 10: Sửa lỗi thực tế (Embedding 1536 dims, API null slices/Web crashes, gỡ bỏ TopCV & sửa triệt để Bubble Tea TUI)
+- [x] Phase 11: Tối ưu giao diện Ops với tiến độ chi tiết thời gian thực (Web + TUI + Backend Telemetry)
 
 ## Nhật ký hành động (Step-by-step Action Log)
 
@@ -62,3 +63,8 @@
 | 39 | Phase 10 | Frontend fixes: null-safety guards (`?? []`), bộ lọc source ở `JobFilters`, label % ở `DistributionChart`, empty-state Dashboard | `@ts-specialist` | `frontend/src/features/`; verify: `tsc --noEmit` & `vite build` PASS | `[x]` Done |
 | 40 | Phase 10 | Overhaul toàn diện Bubble Tea TUI (box-model, ANSI-safe Truncate/Width, bỏ Background conflict, fix Tab 1–4 focus/table padding/keybindings & geometry tests) | `@go-specialist` | `backend/internal/tui/`; verify: `TestFrameGeometryAllTabsAndStates` + `-race` PASS | `[x]` Done |
 | 41 | Phase 10 | Audit độc lập, rebuild container + `./bin/jml`, migrate 00004, reprocess 574 tin thật, kiểm chứng Web Dashboard/Jobs/CVMatch/Ops qua browser & TUI live | `@reviewer`, `@fixer`, `@browser` | Stack `db`+`app` healthy, 0 console/network error, `canonical_jobs` populated (`86+` jobs), live TUI `120x35` PASS | `[x]` Done |
+| 42 | Phase 11 | Cập nhật đặc tả `technical-design.md` & `tracking.md` cho Ops real-time progress telemetry | `@fixer` | `document/technical-design.md`, `document/tracking.md` | `[x]` Done |
+| 43 | Phase 11 | Backend telemetry (`pipeline`, `runner`, `scheduler`, `store`, `api`) & Bubble Tea TUI Tab 4 (progress, elapsed/ETA, 3-view `[u]`) | `@go-specialist` | `backend/internal/{store,pipeline,runner,scheduler,api,tui}/`, `backend/cmd/jml/`; verify: gofmt/vet/build/test -race PASS | `[x]` Done |
+| 44 | Phase 11 | Web Ops UI upgrade (`OpsPage.tsx`, live stepper 4 bước, progress %, elapsed/ETA, active workers, auto-refresh 3s, cột Thời lượng) | `@ts-specialist` | `frontend/src/{api,features/ops,utils/format.ts,styles.css}`; verify: `tsc --noEmit` & `vite build` PASS | `[x]` Done |
+| 45 | Phase 11 | Audit độc lập concurrency/security/AGENTS.md (`go test -race`, `tsc`, `vite build`) | `@reviewer` | Báo cáo audit Phase 11 + fix `runMu` single-flight & nil/ANSI guards: PASS | `[x]` Done |
+| 46 | Phase 11 | Rebuild container + `./bin/jml`, kiểm chứng live `/api/pipeline/status`, Web `/ops` trên browser, live TUI Tab 4, cập nhật `README.md` & commit Phase 11 | `@fixer`, `@browser` | Stack `db`+`app` healthy, live API `200`, Web 4 trang 0 error, live TUI Tab 4 `120x35` PASS, `README.md` updated | `[x]` Done |

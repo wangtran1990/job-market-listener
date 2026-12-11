@@ -575,12 +575,39 @@ func seedRichAppModel() *AppModel {
 		},
 	})
 
+	nextCrawl := time.Now().Add(4 * time.Hour)
+	etaSec := int64(75)
 	_, _ = m.Update(opsLoadedMsg{
 		pipeline: PipelineStatusResponse{
-			Pending: 0, Processing: 0, Done: 150, Failed: 2, Dead: 1,
+			Pending: 5, Processing: 2, Done: 150, Failed: 2, Dead: 1,
 			DailyTokensUsed: 12000, DailyTokenBudget: 500000,
 			LLMUsage: []LLMUsageDTO{
 				{Day: "2026-12-10", Purpose: "extract", Model: "gpt-4o-mini", PromptTokens: 9000, CompletionTokens: 3000, Requests: 15},
+			},
+			Progress: PipelineProgressDTO{
+				Active:             false,
+				Stage:              "idle",
+				TotalPostings:      160,
+				CompletedPostings:  145,
+				RemainingPostings:  10,
+				DedupPending:       3,
+				DedupLinked:        25,
+				CanonicalJobsCount: 120,
+				ProgressPct:        90.6,
+				ElapsedSeconds:     95,
+				SessionProcessed:   40,
+				SessionFailed:      1,
+				ItemsPerMinute:     25.3,
+				ETASeconds:         &etaSec,
+				ActiveWorkers:      0,
+				WorkerCapacity:     4,
+				CurrentItems:       []ActiveWorkerDTO{},
+				NextScheduledCrawl: &nextCrawl,
+			},
+			Crawl: CrawlProgressDTO{
+				Active:        false,
+				Stage:         "idle",
+				ActiveSources: []string{},
 			},
 		},
 		sources: []SourceConfigDTO{
@@ -589,8 +616,8 @@ func seedRichAppModel() *AppModel {
 			{Source: "itviec", Enabled: false, UpdatedAt: time.Now()},
 		},
 		runs: []CrawlRunDTO{
-			{ID: 11, Source: "vietnamworks", Status: "success", StartedAt: time.Now(), FetchedCount: 40, NewCount: 12, UpdatedCount: 28},
-			{ID: 10, Source: "itviec", Status: "failed", StartedAt: time.Now(), FetchedCount: 5, FailedCount: 5, ErrorSummary: &errSum},
+			{ID: 11, Source: "vietnamworks", Status: "success", StartedAt: time.Now(), DurationSeconds: 14, FetchedCount: 40, NewCount: 12, UpdatedCount: 28},
+			{ID: 10, Source: "itviec", Status: "failed", StartedAt: time.Now(), DurationSeconds: 128, FetchedCount: 5, FailedCount: 5, ErrorSummary: &errSum},
 		},
 	})
 
@@ -678,12 +705,12 @@ func TestFrameGeometryAllTabsAndStates(t *testing.T) {
 		m.cvMatch.syncDetailViewport()
 		AssertFrameFits(t, "CVMatch+Results", m.View(), sz.w, sz.h, true)
 
-		// 7. Ops
+		// 7. Ops (Runs view)
 		m.activeTab = TabOps
 		m.ops.editingToken = false
-		m.ops.showUsage = false
+		m.ops.rightView = opsViewRuns
 		m.ops.syncLayout(m.adminStatus, m.client.HasToken())
-		AssertFrameFits(t, "Ops", m.View(), sz.w, sz.h, true)
+		AssertFrameFits(t, "Ops+Runs", m.View(), sz.w, sz.h, true)
 
 		// 8. Ops + TokenInput
 		m.ops.editingToken = true
@@ -693,12 +720,32 @@ func TestFrameGeometryAllTabsAndStates(t *testing.T) {
 		m.ops.editingToken = false
 		m.mode = ModeNormal
 
-		// 9. Ops + UsageTable
-		m.ops.showUsage = true
+		// 9. Ops + WorkersView (active progress + multiple workers)
+		m.ops.rightView = opsViewWorkers
+		savedPip := m.ops.pipeline
+		eta := int64(45)
+		lastErr := "timeout connecting upstream"
+		m.ops.pipeline.Progress.Active = true
+		m.ops.pipeline.Progress.Stage = "extracting"
+		m.ops.pipeline.Progress.ETASeconds = &eta
+		m.ops.pipeline.Progress.ActiveWorkers = 2
+		m.ops.pipeline.Progress.LastError = &lastErr
+		m.ops.pipeline.Progress.CurrentItems = []ActiveWorkerDTO{
+			{PostingID: 42, Source: "vietnamworks", Title: "Senior Go Backend Engineer", Step: "extracting_llm", ElapsedSeconds: 8},
+			{PostingID: 43, Source: "itviec", Title: "Staff DevOps Platform Engineer", Step: "embedding", ElapsedSeconds: 3},
+		}
+		m.crawlActive = true
+		m.ops.syncLayout(m.adminStatus, m.client.HasToken())
+		AssertFrameFits(t, "Ops+WorkersActive", m.View(), sz.w, sz.h, true)
+		m.ops.pipeline = savedPip
+		m.crawlActive = false
+
+		// 10. Ops + UsageTable
+		m.ops.rightView = opsViewUsage
 		m.ops.syncLayout(m.adminStatus, m.client.HasToken())
 		AssertFrameFits(t, "Ops+UsageTable", m.View(), sz.w, sz.h, true)
 
-		// 10. HelpModal
+		// 11. HelpModal
 		m.openHelpModal()
 		AssertFrameFits(t, "HelpModal", m.View(), sz.w, sz.h, false)
 	}
@@ -975,6 +1022,34 @@ func TestModalsCVMatchAndOpsStateTransitions(t *testing.T) {
 		t.Fatalf("expected opsAutoPoll and crawlActive false after completion, poll=%v active=%v", m.opsAutoPoll, m.crawlActive)
 	}
 
+	// [u] rotates rightView across Runs -> Workers -> Usage -> Runs
+	m.ops.rightView = opsViewRuns
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+	if m.ops.rightView != opsViewWorkers {
+		t.Fatalf("expected opsViewWorkers after 1st 'u', got %v", m.ops.rightView)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+	if m.ops.rightView != opsViewUsage {
+		t.Fatalf("expected opsViewUsage after 2nd 'u', got %v", m.ops.rightView)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+	if m.ops.rightView != opsViewRuns {
+		t.Fatalf("expected opsViewRuns after 3rd 'u', got %v", m.ops.rightView)
+	}
+
+	// Active Progress / DedupPending keeps auto-poll alive
+	_, _ = m.Update(opsLoadedMsg{
+		pipeline: PipelineStatusResponse{
+			Done:     5,
+			Progress: PipelineProgressDTO{Active: true, Stage: "deduping", DedupPending: 2},
+		},
+		sources: []SourceConfigDTO{{Source: "vietnamworks", Enabled: true}},
+		runs:    []CrawlRunDTO{{ID: 12, Source: "vietnamworks", Status: "success", StartedAt: time.Now()}},
+	})
+	if !m.crawlActive || !m.opsAutoPoll {
+		t.Fatalf("expected crawlActive and opsAutoPoll true when Progress.Active, active=%v poll=%v", m.crawlActive, m.opsAutoPoll)
+	}
+
 	// Confirm Crawl All modal
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'C'}})
 	if m.modal != ModalConfirmCrawlAll {
@@ -988,5 +1063,22 @@ func TestModalsCVMatchAndOpsStateTransitions(t *testing.T) {
 	// Sanitize control chars for openURL
 	if got := sanitizeControlChars("https://example.com/a\r\n\x1b\t"); got != "https://example.com/a" {
 		t.Fatalf("sanitizeControlChars failed: %q", got)
+	}
+
+	// openCrawlErrorModal sanitizes control chars (\r/\n -> space, strips \x1b and control runes)
+	badErr := "line1\r\nline2\x1b[31m\x00end"
+	m.openCrawlErrorModal(CrawlRunDTO{
+		ID:           99,
+		Source:       "itviec",
+		Status:       "failed",
+		StartedAt:    time.Now(),
+		ErrorSummary: &badErr,
+	})
+	vp := m.crawlErrorViewport.View()
+	if strings.Contains(vp, "\x1b[31m") || strings.ContainsRune(vp, '\x00') || strings.ContainsRune(vp, '\r') {
+		t.Fatalf("openCrawlErrorModal leaked control chars: %q", vp)
+	}
+	if !strings.Contains(vp, "line1 line2[31mend") {
+		t.Fatalf("expected sanitized error summary in modal viewport, got: %q", vp)
 	}
 }

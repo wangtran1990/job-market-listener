@@ -195,7 +195,11 @@ Giao diện web gồm 4 màn hình chính trên thanh điều hướng:
    - Hệ thống trích xuất text CV, chạy hybrid vector search (`pgvector`) + chấm điểm LLM để trả về **Top 10** công việc phù hợp nhất kèm `match_score`, lý do khớp (`match_reasons`), lỗ hổng kỹ năng (`skill_gaps`), gợi ý chỉnh sửa CV (`cv_suggestions`) và link gốc.
 4. **Ops (`/ops`)**:
    - **Xác thực bằng `ADMIN_TOKEN`**: Nhập giá trị `ADMIN_TOKEN` vào ô token trên đầu trang Ops và bấm lưu. Token chỉ được lưu trong `sessionStorage` của tab trình duyệt hiện tại (có nút xóa khỏi phiên) và được đính kèm dưới dạng `Authorization: Bearer <token>` khi gọi API quản trị. Nếu server chưa đặt `ADMIN_TOKEN`, trang Ops sẽ nhận mã `503` (chế độ fail-closed).
-   - Theo dõi lịch sử `crawl_runs`, số lượng hàng đợi pipeline (`pending`, `processing`, `done`, `failed`, `dead`), mức tiêu thụ `llm_usage` theo ngày, bật/tắt từng nguồn crawl, kích hoạt crawl bất đồng bộ (`202 Accepted` hoặc `409 Conflict` nếu đang có tiến trình chạy) và retry hàng loạt tin `dead`.
+   - **Tiến độ xử lý trực tiếp (Live Pipeline Progress)**:
+     - **Stepper 4 bước**: `1. Thu thập (Crawl)` → `2. Trích xuất & Nhúng AI` → `3. Khử trùng lặp (Dedup)` → `4. Hoàn tất`.
+     - **Thanh tiến trình & chỉ số thời gian thực**: Hiển thị phần trăm hoàn thành (`progress_pct`), tổng / hoàn thành / còn lại (`total_postings`, `completed_postings`, `remaining_postings`), thời gian đã chạy (`elapsed_seconds`), tốc độ xử lý (`tin/phút`), thời gian ước tính còn lại (**ETA**), lịch crawl tự động kế tiếp (`next_scheduled_crawl`) và công tắc **Auto-refresh 3s** (tự động bật khi crawl/pipeline đang hoạt động).
+     - **Danh sách Active Workers**: Hiển thị các worker đang chạy theo từng bước (`Trích xuất LLM`, `Nhúng vector`, `Khử trùng lặp`, …) kèm ID tin, sàn nguồn, tiêu đề và thời gian xử lý hiện tại.
+   - **Điều phối & Giám sát**: Theo dõi lịch sử `crawl_runs` (kèm cột **Thời lượng** `duration_seconds`), số lượng hàng đợi pipeline (`pending`, `processing`, `done`, `failed`, `dead`), mức tiêu thụ `llm_usage` theo ngày, bật/tắt từng nguồn crawl, kích hoạt crawl bất đồng bộ (`202 Accepted` hoặc `409 Conflict` nếu đang có tiến trình chạy) và retry hàng loạt tin `dead`.
 
 ---
 
@@ -262,15 +266,16 @@ Khi kích hoạt các ô nhập văn bản như tìm kiếm (`/`), lọc text (`
   - `x` / `1`–`9` và `y`: Mở hoặc sao chép link gốc của job đang chọn.
 
 - **Tab `[4]` Vận hành (Ops Control Center)**:
+  - **Card tiến độ trực tiếp**: Hiển thị badge trạng thái (`Stage`), thanh tiến trình (`%`), số lượng hoàn thành / tổng / còn lại, `Elapsed`, tốc độ (`tin/phút`), `ETA`, `Active Workers`, nguồn đang crawl / lịch crawl kế tiếp và hạn mức `LLM Budget`.
   - `t`: Mở ô nhập `ADMIN_TOKEN` vào RAM (hiển thị dạng ẩn `•`, không ghi đĩa; nhập rỗng + `Enter` để xóa token).
-  - `Tab` / `←` / `→`: Chuyển focus giữa danh sách **Nguồn crawl** và bảng **Crawl Runs / LLM Usage**.
+  - `Tab` / `←` / `→`: Chuyển focus giữa danh sách **Nguồn crawl** và bảng **Crawl Runs / Workers / LLM Usage**.
   - `Space`: Bật/tắt nguồn crawl đang chọn (`PATCH /api/sources`).
   - `c`: Kích hoạt crawl riêng nguồn đang chọn (`POST /api/crawl/trigger`).
   - `C`: Kích hoạt crawl **tất cả** nguồn đang bật (mở modal xác nhận `y`/`Enter` hoặc `n`/`Esc`).
   - `R`: Đưa toàn bộ tin `dead` về `pending` để pipeline xử lý lại (`POST /api/pipeline/retry-dead`).
-  - `u`: Chuyển đổi bảng hiển thị giữa **Lịch sử Crawl Runs** và **Thống kê LLM Usage**.
+  - `u`: Xoay vòng 3 chế độ bảng bên phải: **Crawl Runs** (kèm cột `Dur`) → **Workers đang chạy** → **LLM Usage**.
   - `a`: Bật/tắt chế độ tự động cập nhật **Auto-poll 3s**.
-  - `Enter` (khi đang xem bảng Runs): Mở modal xem đầy đủ chi tiết & `error_summary` của lần chạy crawl đang chọn.
+  - `Enter` (khi đang xem bảng Crawl Runs): Mở modal xem đầy đủ chi tiết & `error_summary` của lần chạy crawl đang chọn.
 
 ---
 

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -374,6 +375,159 @@ func TestPipelineRunLoopRecoverStartup5mAndPeriodic15m(t *testing.T) {
 	}
 	if staleArgs[1] != 15*time.Minute {
 		t.Errorf("periodic recover threshold = %v, want 15m", staleArgs[1])
+	}
+}
+
+func TestPipelineSnapshotTelemetryLifecycle(t *testing.T) {
+	ms := newMemStore()
+	fl, client := newFakeLLMServer(t)
+	p := newTestPipeline(ms, client, 1_000_000)
+
+	initSnap := p.Snapshot()
+	if initSnap.Active || initSnap.Stage != "idle" || initSnap.WorkerCapacity != p.workerN || initSnap.CurrentItems == nil {
+		t.Fatalf("unexpected initial snapshot: %+v", initSnap)
+	}
+
+	// 1. Active extraction snapshot + concurrent Snapshot() calls under -race.
+	longTitle := "Senior Go Backend Engineer " + strings.Repeat("A", 100)
+	ms.AddPosting(store.JobPosting{
+		ID: 1, Source: "vietnamworks", SourceJobID: "s-1", RawTitle: longTitle,
+		URL: "u1", URLNorm: "u1", ContentHash: "h1", LastSeenAt: time.Now(),
+		ExtractionStatus: "pending", DedupStatus: "pending",
+		RawPayload: json.RawMessage(`{"body":"Go engineer"}`),
+	})
+	fl.chatDelay = 60 * time.Millisecond
+
+	done := make(chan error, 1)
+	go func() {
+		done <- p.Run(context.Background())
+	}()
+
+	var sawActive RuntimeSnapshot
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := p.Snapshot()
+		if snap.Active && len(snap.CurrentItems) > 0 {
+			sawActive = snap
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !sawActive.Active || sawActive.Stage != "extracting" || len(sawActive.CurrentItems) != 1 {
+		t.Fatalf("did not observe active worker snapshot: %+v", sawActive)
+	}
+	if len([]rune(sawActive.CurrentItems[0].Title)) > 80 {
+		t.Fatalf("worker title not truncated to 80 runes: len=%d", len([]rune(sawActive.CurrentItems[0].Title)))
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	afterSnap := p.Snapshot()
+	if afterSnap.Active || afterSnap.Stage != "idle" || afterSnap.LastFinishedAt == nil || afterSnap.SessionProcessed != 1 || afterSnap.SessionFailed != 0 || len(afterSnap.CurrentItems) != 0 {
+		t.Fatalf("unexpected post-run snapshot: %+v", afterSnap)
+	}
+
+	// 2. Failure path updates SessionFailed and sanitizes LastError.
+	fl.chatDelay = 0
+	fl.failChat = true
+	ms.AddPosting(store.JobPosting{
+		ID: 2, Source: "itviec", SourceJobID: "s-2", RawTitle: "Broken Job",
+		URL: "u2", URLNorm: "u2", ContentHash: "h2", LastSeenAt: time.Now(),
+		ExtractionStatus: "pending", DedupStatus: "pending",
+		RawPayload: json.RawMessage(`{"body":"test"}`),
+	})
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run fail path: %v", err)
+	}
+	failSnap := p.Snapshot()
+	if failSnap.SessionFailed == 0 || failSnap.LastError == nil || failSnap.LastErrorAt == nil {
+		t.Fatalf("expected failure telemetry, got %+v", failSnap)
+	}
+	if strings.ContainsAny(*failSnap.LastError, "\r\n") || len([]rune(*failSnap.LastError)) > 160 {
+		t.Fatalf("LastError not sanitized/truncated: %q", *failSnap.LastError)
+	}
+
+	// 3. Budget paused path sets stage="budget_paused".
+	pBudget := newTestPipeline(ms, client, 10)
+	ms.mu.Lock()
+	ms.tokensUsed = 100
+	ms.mu.Unlock()
+	if err := pBudget.Run(context.Background()); err != nil {
+		t.Fatalf("Run budget path: %v", err)
+	}
+	budgetSnap := pBudget.Snapshot()
+	if budgetSnap.Active || budgetSnap.Stage != "budget_paused" {
+		t.Fatalf("expected budget_paused snapshot, got %+v", budgetSnap)
+	}
+}
+
+func TestPipelineConcurrentRunDoesNotOverwriteTelemetry(t *testing.T) {
+	ms := newMemStore()
+	_, client := newFakeLLMServer(t)
+	p := newTestPipeline(ms, client, 1_000_000)
+	seedPending(ms, 1)
+
+	origMark := p.ops.markExtracted
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	p.ops.markExtracted = func(ctx context.Context, id int64, metrics store.ExtractedMetrics, version int) error {
+		if id == 1 {
+			once.Do(func() { close(entered) })
+			<-release
+		}
+		return origMark(ctx, id, metrics, version)
+	}
+
+	err1 := make(chan error, 1)
+	go func() {
+		err1 <- p.Run(context.Background())
+	}()
+
+	<-entered
+
+	snap1 := p.Snapshot()
+	if !snap1.Active || snap1.Stage != "extracting" || len(snap1.CurrentItems) != 1 || snap1.CurrentItems[0].PostingID != 1 {
+		close(release)
+		t.Fatalf("unexpected active snapshot before 2nd Run: %+v", snap1)
+	}
+
+	err2 := make(chan error, 1)
+	go func() {
+		err2 <- p.Run(context.Background())
+	}()
+
+	// Poll Snapshot concurrently while 2nd Run is blocked on runMu.
+	for i := 0; i < 10; i++ {
+		snap := p.Snapshot()
+		if !snap.Active || snap.Stage != "extracting" || len(snap.CurrentItems) != 1 || snap.CurrentItems[0].PostingID != 1 {
+			close(release)
+			t.Fatalf("2nd Run overwrote active/workers telemetry: %+v", snap)
+		}
+		time.Sleep(3 * time.Millisecond)
+	}
+
+	select {
+	case e := <-err2:
+		close(release)
+		t.Fatalf("2nd Run returned before 1st Run released: %v", e)
+	default:
+	}
+
+	close(release)
+	if e := <-err1; e != nil {
+		t.Fatalf("1st Run: %v", e)
+	}
+	if e := <-err2; e != nil {
+		t.Fatalf("2nd Run: %v", e)
+	}
+	if ms.statusOf(1) != "done" {
+		t.Fatalf("status = %q, want done", ms.statusOf(1))
+	}
+	finalSnap := p.Snapshot()
+	if finalSnap.Active || finalSnap.Stage != "idle" || len(finalSnap.CurrentItems) != 0 {
+		t.Fatalf("unexpected final snapshot: %+v", finalSnap)
 	}
 }
 

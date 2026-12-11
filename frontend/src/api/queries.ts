@@ -121,6 +121,7 @@ export function useCVMatch() {
 
 export interface AdminQueryOptions {
   enabled?: boolean;
+  refetchInterval?: number | false;
 }
 
 export function useCrawlRuns(limit = 20, options?: AdminQueryOptions) {
@@ -128,6 +129,7 @@ export function useCrawlRuns(limit = 20, options?: AdminQueryOptions) {
     queryKey: queryKeys.crawlRuns(limit),
     queryFn: ({ signal }) => getCrawlRuns(limit, signal),
     enabled: options?.enabled ?? true,
+    refetchInterval: options?.refetchInterval ?? false,
   });
 }
 
@@ -147,6 +149,7 @@ export function usePipelineStatus(options?: AdminQueryOptions) {
     queryKey: queryKeys.pipelineStatus,
     queryFn: ({ signal }) => getPipelineStatus(signal),
     enabled: options?.enabled ?? true,
+    refetchInterval: options?.refetchInterval ?? false,
   });
 }
 

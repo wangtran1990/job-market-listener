@@ -259,17 +259,26 @@ WHERE extraction_status = 'dead'
 func (s *Store) GetPipelineStatus(ctx context.Context, dailyBudget int64) (PipelineStatus, error) {
 	const q = `
 SELECT
+    COUNT(*) AS total_postings,
     COUNT(*) FILTER (WHERE extraction_status = 'pending') AS pending,
     COUNT(*) FILTER (WHERE extraction_status = 'processing') AS processing,
     COUNT(*) FILTER (WHERE extraction_status = 'done') AS done,
     COUNT(*) FILTER (WHERE extraction_status = 'failed') AS failed,
-    COUNT(*) FILTER (WHERE extraction_status = 'dead') AS dead
+    COUNT(*) FILTER (WHERE extraction_status = 'dead') AS dead,
+    COUNT(*) FILTER (WHERE extraction_status = 'done' AND dedup_status = 'pending') AS dedup_pending,
+    COUNT(*) FILTER (WHERE dedup_status IN ('canonical_created', 'linked')) AS dedup_completed,
+    COUNT(*) FILTER (WHERE dedup_status = 'linked') AS dedup_linked,
+    COUNT(*) FILTER (WHERE dedup_status = 'failed') AS dedup_failed,
+    (SELECT COUNT(*) FROM canonical_jobs) AS canonical_jobs_count
 FROM job_postings
 `
 	var st PipelineStatus
 	st.DailyTokenBudget = dailyBudget
 	err := s.pool.QueryRow(ctx, q).Scan(
+		&st.TotalPostings,
 		&st.Pending, &st.Processing, &st.Done, &st.Failed, &st.Dead,
+		&st.DedupPending, &st.DedupCompleted, &st.DedupLinked, &st.DedupFailed,
+		&st.CanonicalJobsCount,
 	)
 	if err != nil {
 		return PipelineStatus{}, fmt.Errorf("pipeline status counts: %w", err)

@@ -136,6 +136,7 @@ func runServe(ctx context.Context) error {
 		LLM:         llmClient,
 		Pipeline:    pip,
 		CrawlRunner: crawlRun,
+		Scheduler:   sched,
 		CVMatcher:   cv.NewMatcher(st, llmClient),
 		Cfg:         &cfg,
 		Log:         log,

@@ -281,6 +281,53 @@ func TestTriggerNowSerializes(t *testing.T) {
 	}
 }
 
+func TestSchedulerNextRunAt(t *testing.T) {
+	loc := time.FixedZone("Asia/Ho_Chi_Minh", 7*3600)
+	sched := &Schedule{
+		Minute:     0,
+		Hours:      []int{7, 19},
+		Location:   loc,
+		JitterFunc: func(d time.Duration) time.Duration { return 0 },
+	}
+	sc := New(sched, nil, DefaultLockKey, func(ctx context.Context) error { return nil })
+	sc.tickInterval = 2 * time.Millisecond
+	sc.nowFn = func() time.Time {
+		return time.Date(2026, 12, 4, 6, 0, 0, 0, loc)
+	}
+
+	if got := sc.NextRunAt(); got != nil {
+		t.Fatalf("expected nil NextRunAt before RunScheduler, got %v", got)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- sc.RunScheduler(ctx)
+	}()
+
+	var next *time.Time
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		next = sc.NextRunAt()
+		if next != nil {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	want := time.Date(2026, 12, 4, 7, 0, 0, 0, loc)
+	if next == nil || !next.Equal(want) {
+		cancel()
+		<-done
+		t.Fatalf("NextRunAt = %v, want %v", next, want)
+	}
+
+	cancel()
+	<-done
+	if got := sc.NextRunAt(); got != nil {
+		t.Fatalf("expected nil NextRunAt after stop, got %v", got)
+	}
+}
+
 func equalInts(a, b []int) bool {
 	if len(a) != len(b) {
 		return false

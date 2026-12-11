@@ -108,7 +108,7 @@ func DefaultKeyMap() KeyMap {
 		CrawlOne:    key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "Crawl nguồn chọn")),
 		CrawlAll:    key.NewBinding(key.WithKeys("C"), key.WithHelp("C", "Crawl tất cả")),
 		RetryDead:   key.NewBinding(key.WithKeys("R"), key.WithHelp("R", "Retry dead")),
-		ToggleUsage: key.NewBinding(key.WithKeys("u"), key.WithHelp("u", "Runs / LLM Usage")),
+		ToggleUsage: key.NewBinding(key.WithKeys("u"), key.WithHelp("u", "Runs/Workers/Usage")),
 		TogglePoll:  key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "Auto-poll 3s")),
 	}
 }
