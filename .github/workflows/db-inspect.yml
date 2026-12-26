@@ -1,0 +1,293 @@
+name: Inspect Database (Read-Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Inspection mode'
+        required: false
+        default: 'full'
+        type: choice
+        options:
+          - full
+          - summary
+          - errors
+          - samples
+      sample_limit:
+        description: 'Number of canonical job samples (1-50)'
+        required: false
+        default: '15'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jml-db-inspect
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ensure psql client is available
+        run: |
+          if command -v psql >/dev/null 2>&1; then
+            echo "psql already available"
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+
+      - name: Run read-only database inspection
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          INSPECT_MODE: ${{ inputs.mode }}
+          INSPECT_SAMPLE_LIMIT: ${{ inputs.sample_limit }}
+          PAGER: cat
+        run: |
+          set -euo pipefail
+
+          if [ -z "${DATABASE_URL:-}" ]; then
+            echo "ERROR: DATABASE_URL secret is not configured" >&2
+            exit 1
+          fi
+
+          MODE="${INSPECT_MODE:-full}"
+          case "$MODE" in
+            full|summary|errors|samples) ;;
+            *)
+              echo "ERROR: invalid mode '$MODE' (expected: full|summary|errors|samples)" >&2
+              exit 1
+              ;;
+          esac
+
+          RAW_LIMIT="${INSPECT_SAMPLE_LIMIT:-15}"
+          if [[ "$RAW_LIMIT" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$RAW_LIMIT))" -ge 1 ] && [ "$((10#$RAW_LIMIT))" -le 50 ]; then
+            SAMPLE_LIMIT="$((10#$RAW_LIMIT))"
+          else
+            SAMPLE_LIMIT=15
+          fi
+
+          echo "=== DB Inspection (read-only) | mode=${MODE} | sample_limit=${SAMPLE_LIMIT} ==="
+
+          run_psql() {
+            {
+              printf "BEGIN READ ONLY;\nSET LOCAL statement_timeout = '15s';\n"
+              cat
+              printf "\nCOMMIT;\n"
+            } | psql "$DATABASE_URL" \
+              -v ON_ERROR_STOP=1 \
+              -v sample_limit="$SAMPLE_LIMIT" \
+              -P pager=off \
+              -P null='(null)'
+          }
+
+          if [ "$MODE" = "full" ] || [ "$MODE" = "summary" ]; then
+            run_psql <<'SQL'
+          \echo '--- [SUMMARY] Pipeline Status, Compaction & DB Size ---'
+          SELECT
+            COUNT(*) AS total_postings,
+            COUNT(*) FILTER (WHERE extraction_status = 'pending') AS ext_pending,
+            COUNT(*) FILTER (WHERE extraction_status = 'processing') AS ext_processing,
+            COUNT(*) FILTER (WHERE extraction_status = 'done') AS ext_done,
+            COUNT(*) FILTER (WHERE extraction_status = 'failed') AS ext_failed,
+            COUNT(*) FILTER (WHERE extraction_status = 'dead') AS ext_dead,
+            COUNT(*) FILTER (WHERE dedup_status = 'pending') AS dedup_pending,
+            COUNT(*) FILTER (WHERE dedup_status = 'canonical_created') AS dedup_ok,
+            COUNT(*) FILTER (WHERE dedup_status = 'linked') AS dedup_linked,
+            COUNT(*) FILTER (WHERE dedup_status = 'failed') AS dedup_failed,
+            COUNT(*) FILTER (
+              WHERE extraction_status = 'done'
+                AND dedup_status IN ('linked', 'canonical_created')
+                AND raw_payload = '{}'::jsonb
+                AND extracted_metrics IS NULL
+            ) AS compacted,
+            (SELECT COUNT(*) FROM canonical_jobs) AS canonical_count,
+            pg_size_pretty(pg_database_size(current_database())) AS db_size
+          FROM job_postings;
+
+          \echo '--- [SUMMARY] Core Table Sizes ---'
+          SELECT
+            t.table_name,
+            pg_size_pretty(pg_total_relation_size(to_regclass('public.' || t.table_name))) AS total_size,
+            pg_size_pretty(pg_relation_size(to_regclass('public.' || t.table_name))) AS table_size,
+            pg_size_pretty(pg_indexes_size(to_regclass('public.' || t.table_name))) AS index_size
+          FROM (VALUES
+            ('canonical_jobs'),
+            ('job_postings'),
+            ('dedup_decisions'),
+            ('crawl_runs'),
+            ('source_configs'),
+            ('llm_usage')
+          ) AS t(table_name)
+          ORDER BY pg_total_relation_size(to_regclass('public.' || t.table_name)) DESC NULLS LAST;
+
+          \echo '--- [SUMMARY] Canonical Jobs Field Coverage ---'
+          SELECT
+            COUNT(*) AS total,
+            COUNT(*) FILTER (WHERE role IS NOT NULL AND role <> '') AS has_role,
+            COUNT(*) FILTER (WHERE level IS NOT NULL AND level <> '') AS has_level,
+            COUNT(*) FILTER (WHERE cardinality(skills) > 0) AS has_skills,
+            COUNT(*) FILTER (WHERE salary_min_vnd IS NOT NULL OR salary_max_vnd IS NOT NULL) AS has_salary_vnd,
+            COUNT(*) FILTER (WHERE salary_negotiable) AS negotiable,
+            COUNT(*) FILTER (WHERE city IS NOT NULL AND city <> '') AS has_city,
+            COUNT(*) FILTER (WHERE work_mode IS NOT NULL AND work_mode <> '' AND work_mode <> 'unknown') AS has_work_mode,
+            COUNT(*) FILTER (WHERE exp_years_min IS NOT NULL OR exp_years_max IS NOT NULL) AS has_exp,
+            COUNT(*) FILTER (WHERE embedding IS NOT NULL) AS has_embedding,
+            COUNT(*) FILTER (WHERE summary IS NOT NULL AND summary <> '') AS has_summary,
+            COUNT(*) FILTER (WHERE posted_at IS NOT NULL) AS has_posted_at
+          FROM canonical_jobs;
+
+          \echo '--- [SUMMARY] Top 10 Roles ---'
+          SELECT
+            COALESCE(NULLIF(role, ''), '(unknown)') AS role,
+            COUNT(*) AS jobs
+          FROM canonical_jobs
+          GROUP BY 1
+          ORDER BY jobs DESC, role ASC
+          LIMIT 10;
+
+          \echo '--- [SUMMARY] Distribution by Level ---'
+          SELECT
+            COALESCE(NULLIF(level, ''), '(unknown)') AS level,
+            COUNT(*) AS jobs
+          FROM canonical_jobs
+          GROUP BY 1
+          ORDER BY jobs DESC, level ASC;
+
+          \echo '--- [SUMMARY] Top 10 Cities ---'
+          SELECT
+            COALESCE(NULLIF(city, ''), '(unknown)') AS city,
+            COUNT(*) AS jobs
+          FROM canonical_jobs
+          GROUP BY 1
+          ORDER BY jobs DESC, city ASC
+          LIMIT 10;
+
+          \echo '--- [SUMMARY] Distribution by Work Mode ---'
+          SELECT
+            COALESCE(NULLIF(work_mode, ''), '(unknown)') AS work_mode,
+            COUNT(*) AS jobs
+          FROM canonical_jobs
+          GROUP BY 1
+          ORDER BY jobs DESC, work_mode ASC;
+
+          \echo '--- [SUMMARY] Distribution by Source ---'
+          SELECT
+            COALESCE(src, '(none)') AS source,
+            COUNT(*) AS canonical_jobs
+          FROM canonical_jobs
+          LEFT JOIN LATERAL unnest(sources) AS src ON true
+          GROUP BY 1
+          ORDER BY canonical_jobs DESC, source ASC;
+
+          \echo '--- [SUMMARY] Source Configs ---'
+          SELECT source, enabled, updated_at
+          FROM source_configs
+          ORDER BY source ASC;
+
+          \echo '--- [SUMMARY] Recent 10 Crawl Runs ---'
+          SELECT
+            id,
+            source,
+            status,
+            started_at,
+            ROUND(EXTRACT(EPOCH FROM (COALESCE(finished_at, now()) - started_at))::numeric, 1) AS duration_sec,
+            fetched_count,
+            new_count,
+            updated_count,
+            skipped_count,
+            failed_count,
+            left(COALESCE(error_summary, ''), 100) AS error_summary
+          FROM crawl_runs
+          ORDER BY started_at DESC
+          LIMIT 10;
+
+          \echo '--- [SUMMARY] LLM Usage (Last 14 Days) ---'
+          SELECT
+            day,
+            purpose,
+            model,
+            requests,
+            prompt_tokens,
+            completion_tokens,
+            (prompt_tokens + completion_tokens) AS total_tokens
+          FROM llm_usage
+          WHERE day >= CURRENT_DATE - INTERVAL '14 days'
+          ORDER BY day DESC, purpose ASC, model ASC;
+          SQL
+          fi
+
+          if [ "$MODE" = "full" ] || [ "$MODE" = "errors" ]; then
+            run_psql <<'SQL'
+          \echo '--- [ERRORS] Grouped Job Postings Extraction Errors / Non-Done ---'
+          SELECT
+            extraction_status,
+            extraction_attempts,
+            left(COALESCE(extraction_error, ''), 200) AS err,
+            COUNT(*) AS postings
+          FROM job_postings
+          WHERE extraction_error IS NOT NULL
+             OR extraction_status <> 'done'
+          GROUP BY 1, 2, 3
+          ORDER BY postings DESC, extraction_status ASC, extraction_attempts ASC
+          LIMIT 50;
+
+          \echo '--- [ERRORS] Dedup Anomalies (pending/failed by extraction_status) ---'
+          SELECT
+            extraction_status,
+            dedup_status,
+            COUNT(*) AS postings
+          FROM job_postings
+          WHERE dedup_status IN ('pending', 'failed')
+          GROUP BY 1, 2
+          ORDER BY postings DESC, extraction_status ASC, dedup_status ASC;
+
+          \echo '--- [ERRORS] Recent Failed / Partial Crawl Runs ---'
+          SELECT
+            id,
+            source,
+            status,
+            started_at,
+            ROUND(EXTRACT(EPOCH FROM (COALESCE(finished_at, now()) - started_at))::numeric, 1) AS duration_sec,
+            fetched_count,
+            new_count,
+            updated_count,
+            skipped_count,
+            failed_count,
+            left(COALESCE(error_summary, ''), 150) AS error_summary
+          FROM crawl_runs
+          WHERE status IN ('failed', 'partial')
+          ORDER BY started_at DESC
+          LIMIT 20;
+          SQL
+          fi
+
+          if [ "$MODE" = "full" ] || [ "$MODE" = "samples" ]; then
+            run_psql <<'SQL'
+          \echo '--- [SAMPLES] Latest Canonical Jobs (Normalized Metrics Only) ---'
+          SELECT
+            id,
+            title,
+            company_raw,
+            company_norm,
+            role,
+            level,
+            salary_min_vnd,
+            salary_max_vnd,
+            salary_negotiable,
+            city,
+            work_mode,
+            exp_years_min,
+            exp_years_max,
+            array_to_string(skills[1:6], ', ') AS top_skills,
+            array_to_string(sources, ',') AS sources,
+            posted_at,
+            left(summary, 100) AS summary_preview
+          FROM canonical_jobs
+          ORDER BY id DESC
+          LIMIT :sample_limit;
+          SQL
+          fi
