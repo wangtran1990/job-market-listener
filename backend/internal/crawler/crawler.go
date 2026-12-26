@@ -1,6 +1,7 @@
 package crawler
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"math/big"
@@ -15,6 +17,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -206,22 +209,35 @@ func ResolveURL(base, ref string) (string, error) {
 	return r.String(), nil
 }
 
+// companyLegalPhrases are multi-word corporate entity phrases stripped as adjacent token
+// sequences (ordered longest-first so compound Vietnamese legal prefixes match cleanly
+// without corrupting meaningful words like "cong nghiep" or "phan mem").
+var companyLegalPhrases = [][]string{
+	{"trach", "nhiem", "huu", "han"},
+	{"thuong", "mai", "dich", "vu"},
+	{"mot", "thanh", "vien"},
+	{"cong", "ty"},
+	{"co", "phan"},
+	{"joint", "stock"},
+	{"tm", "dv"},
+}
+
+// companyLegalStopWords are unambiguous single-token legal entity suffixes.
 var companyLegalStopWords = map[string]struct{}{
-	"cong": {}, "công": {},
-	"ty":   {},
-	"tnhh": {},
-	"co":   {}, "cổ": {},
-	"phan": {}, "phần": {},
-	"cp":  {},
-	"mtv": {},
-	"tm":  {}, "dv": {},
-	"ltd": {}, "limited": {},
-	"llc": {},
-	"inc": {}, "incorporated": {},
-	"corp": {}, "corporation": {},
-	"jsc":     {},
-	"company": {},
-	"joint":   {}, "stock": {},
+	"cty":          {},
+	"tnhh":         {},
+	"cp":           {},
+	"mtv":          {},
+	"ltd":          {},
+	"limited":      {},
+	"llc":          {},
+	"inc":          {},
+	"incorporated": {},
+	"corp":         {},
+	"corporation":  {},
+	"jsc":          {},
+	"company":      {},
+	"co":           {},
 }
 
 // vietnameseDiacritics maps accented Vietnamese characters to their ASCII base.
@@ -238,7 +254,7 @@ var vietnameseDiacritics = strings.NewReplacer(
 )
 
 // NormalizeCompany produces a canonical lowercase company key for Tier 2 blocking
-// by stripping punctuation, diacritics, and common Vietnamese/English corporate entity words.
+// by stripping punctuation, diacritics, and Vietnamese/English corporate legal phrases/suffixes.
 func NormalizeCompany(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	s = vietnameseDiacritics.Replace(s)
@@ -258,16 +274,68 @@ func NormalizeCompany(raw string) string {
 
 	fields := strings.Fields(b.String())
 	kept := make([]string, 0, len(fields))
-	for _, f := range fields {
-		if _, stop := companyLegalStopWords[f]; stop {
+	for i := 0; i < len(fields); {
+		if n := matchLegalPhrase(fields[i:]); n > 0 {
+			i += n
 			continue
 		}
-		kept = append(kept, f)
+		if _, stop := companyLegalStopWords[fields[i]]; stop {
+			i++
+			continue
+		}
+		kept = append(kept, fields[i])
+		i++
 	}
 	if len(kept) == 0 {
 		return strings.Join(fields, " ")
 	}
 	return strings.Join(kept, " ")
+}
+
+func matchLegalPhrase(tokens []string) int {
+	for _, phrase := range companyLegalPhrases {
+		if len(tokens) < len(phrase) {
+			continue
+		}
+		matched := true
+		for j, p := range phrase {
+			if tokens[j] != p {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return len(phrase)
+		}
+	}
+	return 0
+}
+
+var (
+	htmlBlockBreakRe = regexp.MustCompile(`(?i)<\s*(?:br\s*/?|/\s*(?:p|li|div|tr|h[1-6]))\s*>`)
+	htmlTagRe        = regexp.MustCompile(`(?s)<[^>]+>`)
+)
+
+// StripHTML converts an HTML fragment to clean plain text by replacing block/break tags
+// with newlines, stripping remaining tags, unescaping HTML entities, and normalizing whitespace.
+func StripHTML(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	s = htmlBlockBreakRe.ReplaceAllString(s, "\n")
+	s = htmlTagRe.ReplaceAllString(s, " ")
+	s = html.UnescapeString(s)
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	rawLines := strings.Split(s, "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		cleaned := strings.Join(strings.Fields(strings.TrimSpace(line)), " ")
+		if cleaned != "" {
+			lines = append(lines, cleaned)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // ContentHash returns a 64-char lowercase hex SHA-256 hash of normalized title, company, and body.
@@ -624,6 +692,85 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) ([]byte, string, err
 		return nil, "", fmt.Errorf("fetch %s: HTTP %d", rawURL, resp.StatusCode)
 	}
 	return body, resp.Header.Get("Content-Type"), nil
+}
+
+// HTTPStatusError is returned by FetchJSON and PostJSON on HTTP >= 400 responses.
+type HTTPStatusError struct {
+	StatusCode int
+	URL        string
+	Challenge  bool
+}
+
+func (e *HTTPStatusError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Challenge {
+		return fmt.Sprintf("fetch %s: HTTP %d (challenge)", e.URL, e.StatusCode)
+	}
+	return fmt.Sprintf("fetch %s: HTTP %d", e.URL, e.StatusCode)
+}
+
+// FetchJSON performs a rate-limited, SSRF-safe GET request expecting a JSON response.
+func (f *Fetcher) FetchJSON(ctx context.Context, rawURL string, headers map[string]string) ([]byte, error) {
+	return f.doJSON(ctx, http.MethodGet, rawURL, nil, headers)
+}
+
+// PostJSON performs a rate-limited, SSRF-safe POST request with a JSON payload.
+func (f *Fetcher) PostJSON(ctx context.Context, rawURL string, payload []byte, headers map[string]string) ([]byte, error) {
+	return f.doJSON(ctx, http.MethodPost, rawURL, payload, headers)
+}
+
+func (f *Fetcher) doJSON(ctx context.Context, method, rawURL string, payload []byte, headers map[string]string) ([]byte, error) {
+	if _, err := validateFetchURL(rawURL); err != nil {
+		return nil, err
+	}
+	if err := f.Wait(ctx); err != nil {
+		return nil, err
+	}
+	var bodyReader io.Reader
+	if method == http.MethodPost || len(payload) > 0 {
+		bodyReader = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", f.ua)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8")
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		challenge := isChallenge(resp, body)
+		f.log().Warn("crawler json http error response",
+			"url", urlHostPath(rawURL),
+			"status", resp.StatusCode,
+			"bytes", len(body),
+			"challenge", challenge,
+		)
+		return nil, &HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			URL:        rawURL,
+			Challenge:  challenge,
+		}
+	}
+	return body, nil
 }
 
 const minExpectedBrowserHTMLBytes = 512

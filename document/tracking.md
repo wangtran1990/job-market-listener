@@ -19,6 +19,7 @@
 - [x] Phase 11: Tối ưu giao diện Ops với tiến độ chi tiết thời gian thực (Web + TUI + Backend Telemetry)
 - [x] Phase 12: Triển khai Free-Tier Low-Storage & Cờ tính năng CV Matching
 - [x] Phase 13: Hardening Pipeline Resilience, Crawler Observability & Free-Tier CI
+- [x] Phase 14: Nâng cấp Crawler VietnamWorks & TopDev sang JSON Search API (100% IT) & sửa NormalizeCompany
 
 ## Nhật ký hành động (Step-by-step Action Log)
 
@@ -79,3 +80,6 @@
 | 53 | Phase 13 | Gói 2 — Crawler Observability & Adapter Fixes (`Fetcher` warning diagnostics, 0-job `partial` classification, `vietnamworks` cross-page dedup, `topdev` general IT listing + fallback parsers) | `@go-specialist` | `backend/internal/crawler/{crawler.go,vietnamworks/,topdev/}`, `backend/internal/runner/` | `[x]` Done |
 | 54 | Phase 13 | Cập nhật CI workflow (`.github/workflows/crawl.yml` lên Actions v6, `max_pages=10`, pipeline/embedding env vars), `.env.example` & đồng bộ tài liệu (`technical-design.md`, `implementation-plan.md`, `README.md`, `tracking.md`) | `@fixer` | `.github/workflows/crawl.yml`, `.env.example`, `document/*.md`, `README.md` | `[x]` Done |
 | 55 | Phase 13 | Verification & Audit độc lập (`go test -race`, `go vet`, `go build`, YAML validation, `AGENTS.md` compliance) & commit Phase 13 | `@reviewer`, `@fixer` | Review **PASS** (16/16 Go packages `-race`, `gofmt`/`go vet`/`go build` clean, YAML valid, `AGENTS.md` PASS) & Phase 13 commit | `[x]` Done |
+| 56 | Phase 14 | Nâng cấp `crawler.Fetcher` (`FetchJSON`/`PostJSON`/`HTTPStatusError`/`StripHTML`), sửa `NormalizeCompany` phrase-level stripping, chuyển `vietnamworks` & `topdev` sang JSON Search API (100% IT, `posted_at`, 50 jobs/trang) và giữ nguyên `itviec` | `@go-specialist` | `backend/internal/crawler/{crawler.go,vietnamworks/,topdev/}` & tests | `[x]` Done |
+| 57 | Phase 14 | Cập nhật `.github/workflows/crawl.yml` (`max_pages=5`), `README.md` và tài liệu thiết kế/kế hoạch/tracking (`technical-design.md`, `implementation-plan.md`, `tracking.md`) | `@fixer` | `.github/workflows/crawl.yml`, `README.md`, `document/*.md` | `[x]` Done |
+| 58 | Phase 14 | Verification & Audit độc lập (`go test -race`, `go vet`, `go build`, YAML validation, `AGENTS.md` compliance), commit & PR Phase 14 | `@reviewer`, `@fixer` | Review **PASS** (16/16 Go packages `-race`, `gofmt`/`go vet`/`go build` clean, YAML valid, `AGENTS.md` PASS) & Phase 14 commit/PR | `[x]` Done |

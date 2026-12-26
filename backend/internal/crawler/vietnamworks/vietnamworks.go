@@ -1,26 +1,17 @@
-// Package vietnamworks implements the crawler.Source adapter for VietnamWorks.
+// Package vietnamworks implements the crawler.Source adapter for VietnamWorks
+// using its public JSON Search API.
 //
-// Endpoint (confirmed against the live site):
+// Endpoint:
 //
-//	GET https://www.vietnamworks.com/job-search?keyword=it&page=N   (list)
+//	POST https://ms.vietnamworks.com/job-search/v1.0/search
 //
-// The list page is a Next.js SSR app: it carries no semantic job markup, so
-// the listing is read from the embedded <script id="__NEXT_DATA__"> JSON payload
-// at props.pageProps.jobsData.bestJobs[]. Per-job fields used:
-//   - source id:  jobId                 (numeric)
-//   - title:      title
-//   - company:    company
-//   - city:       workingLocations[0].cityName
-//   - url:        url                   (absolute …-jd link)
-//   - body:       jobDescription
+// Filtered to IT/Telecom (jobFunction parentId=5) with 0-based pagination (hitsPerPage=50).
 package vietnamworks
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -28,48 +19,124 @@ import (
 	"job-market-listener/backend/internal/crawler"
 )
 
-const name = "vietnamworks"
+const (
+	name                     = "vietnamworks"
+	defaultAPIURL            = "https://ms.vietnamworks.com/job-search/v1.0/search"
+	defaultWebBaseURL        = "https://www.vietnamworks.com"
+	hitsPerPage              = 50
+	maxBodyRunes             = 6000
+	itJobFunctionFilterValue = `[{"parentId":5,"childrenIds":[-1]}]`
+)
 
-// nextDataRe captures the Next.js SSR payload (JSON) embedded in the list page.
-var nextDataRe = regexp.MustCompile(`(?s)<script id="__NEXT_DATA__"[^>]*>(.*?)</script>`)
+var retrieveFields = []string{
+	"jobId", "jobTitle", "jobUrl", "alias", "companyName", "isAnonymous",
+	"approvedOn", "onlineOn", "createdOn", "expiredOn",
+	"workingLocations", "address", "typeWorkingId",
+	"jobLevel", "jobLevelVI", "groupJobFunctionsV3", "industriesV3",
+	"skills", "isSalaryVisible", "salaryMin", "salaryMax", "salaryCurrency",
+	"salaryPeriodId", "prettySalary", "jobDescription", "jobRequirement", "benefits",
+}
 
-type nextJob struct {
-	Title            string `json:"title"`
-	Company          string `json:"company"`
-	URL              string `json:"url"`
+type searchFilter struct {
+	Field string `json:"field"`
+	Value string `json:"value"`
+}
+
+type searchRequest struct {
+	UserID         int            `json:"userId"`
+	Query          string         `json:"query"`
+	Filter         []searchFilter `json:"filter"`
+	Ranges         []any          `json:"ranges"`
+	Order          []any          `json:"order"`
+	HitsPerPage    int            `json:"hitsPerPage"`
+	Page           int            `json:"page"`
+	RetrieveFields []string       `json:"retrieveFields"`
+}
+
+type searchResponse struct {
+	Meta struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		NbHits  int    `json:"nbHits"`
+		NbPages int    `json:"nbPages"`
+		Page    int    `json:"page"`
+	} `json:"meta"`
+	Data []apiJob `json:"data"`
+}
+
+type apiSkill struct {
+	SkillName string `json:"skillName"`
+}
+
+func (s *apiSkill) UnmarshalJSON(data []byte) error {
+	var str string
+	if err := json.Unmarshal(data, &str); err == nil {
+		s.SkillName = str
+		return nil
+	}
+	var obj struct {
+		SkillName string `json:"skillName"`
+		Name      string `json:"name"`
+	}
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return nil
+	}
+	s.SkillName = obj.SkillName
+	if s.SkillName == "" {
+		s.SkillName = obj.Name
+	}
+	return nil
+}
+
+type apiBenefit struct {
+	BenefitName   string `json:"benefitName"`
+	BenefitNameVI string `json:"benefitNameVI"`
+	BenefitValue  string `json:"benefitValue"`
+}
+
+type apiJob struct {
 	JobID            int64  `json:"jobId"`
+	JobTitle         string `json:"jobTitle"`
+	JobURL           string `json:"jobUrl"`
+	Alias            string `json:"alias"`
+	CompanyName      string `json:"companyName"`
+	IsAnonymous      bool   `json:"isAnonymous"`
+	ApprovedOn       string `json:"approvedOn"`
+	OnlineOn         string `json:"onlineOn"`
+	CreatedOn        string `json:"createdOn"`
+	ExpiredOn        string `json:"expiredOn"`
 	WorkingLocations []struct {
-		CityName string `json:"cityName"`
+		CityName   string `json:"cityName"`
+		CityNameVI string `json:"cityNameVI"`
 	} `json:"workingLocations"`
-	JobDescription string `json:"jobDescription"`
-	ApprovedOn     string `json:"approvedOn"`
-	OnlineDate     string `json:"onlineDate"`
+	Address         string       `json:"address"`
+	JobLevel        string       `json:"jobLevel"`
+	JobLevelVI      string       `json:"jobLevelVI"`
+	Skills          []apiSkill   `json:"skills"`
+	IsSalaryVisible bool         `json:"isSalaryVisible"`
+	SalaryMin       float64      `json:"salaryMin"`
+	SalaryMax       float64      `json:"salaryMax"`
+	SalaryCurrency  string       `json:"salaryCurrency"`
+	PrettySalary    string       `json:"prettySalary"`
+	JobDescription  string       `json:"jobDescription"`
+	JobRequirement  string       `json:"jobRequirement"`
+	Benefits        []apiBenefit `json:"benefits"`
 }
 
-// nextData mirrors the subset of the VietnamWorks __NEXT_DATA__ payload we need.
-type nextData struct {
-	Props struct {
-		PageProps struct {
-			JobsData struct {
-				BestJobs []nextJob `json:"bestJobs"`
-				Jobs     []nextJob `json:"jobs"`
-			} `json:"jobsData"`
-		} `json:"pageProps"`
-	} `json:"props"`
-}
-
-// detailRe extracts fields from a VietnamWorks detail fixture.
-var detailRe = regexp.MustCompile(`(?s)<h1 class="detail-title">([^<]+)</h1>\s*<div class="detail-company">([^<]+)</div>\s*<div class="detail-city">([^<]+)</div>\s*<time datetime="([^"]+)">[^<]*</time>\s*<div class="detail-body">([^<]+)</div>`)
-
-// Adapter crawls VietnamWorks.
+// Adapter crawls VietnamWorks via its JSON Search API.
 type Adapter struct {
-	fetcher *crawler.Fetcher
-	baseURL string
+	fetcher    *crawler.Fetcher
+	apiURL     string
+	webBaseURL string
 }
 
 // New builds a VietnamWorks adapter.
 func New(f *crawler.Fetcher) *Adapter {
-	return &Adapter{fetcher: f, baseURL: "https://www.vietnamworks.com"}
+	return &Adapter{
+		fetcher:    f,
+		apiURL:     defaultAPIURL,
+		webBaseURL: defaultWebBaseURL,
+	}
 }
 
 func (a *Adapter) Name() string { return name }
@@ -77,25 +144,45 @@ func (a *Adapter) Name() string { return name }
 func (a *Adapter) Crawl(ctx context.Context, emit func(crawler.RawJob) (known bool, err error)) error {
 	maxPages := a.fetcher.MaxListPages()
 	seen := make(map[string]struct{})
-	for page := 1; page <= maxPages; page++ {
-		u := fmt.Sprintf("%s/job-search?keyword=it&page=%d", a.baseURL, page)
-		body, _, err := a.fetcher.Fetch(ctx, u)
+	webBase := strings.TrimRight(a.webBaseURL, "/")
+	headers := map[string]string{
+		"Origin":  webBase,
+		"Referer": webBase + "/",
+	}
+
+	for page := 0; page < maxPages; page++ {
+		payload, err := buildSearchPayload(page)
+		if err != nil {
+			return fmt.Errorf("vietnamworks marshal search request: %w", err)
+		}
+		raw, err := a.fetcher.PostJSON(ctx, a.apiURL, payload, headers)
 		if err != nil {
 			return err
 		}
-		jobs, hasNext, err := parseList(string(body), a.baseURL)
-		if err != nil {
-			return err
+		var resp searchResponse
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			return fmt.Errorf("vietnamworks decode response: %w", err)
 		}
+		if resp.Meta.Code != 0 && resp.Meta.Code != 200 {
+			return fmt.Errorf("vietnamworks api error: code=%d message=%s", resp.Meta.Code, resp.Meta.Message)
+		}
+		if len(resp.Data) == 0 {
+			break
+		}
+
 		pageUnseen := 0
 		pageKnown := 0
-		for _, j := range jobs {
-			if _, dup := seen[j.SourceJobID]; dup {
+		for _, item := range resp.Data {
+			rawJob, ok := convertJob(item, a.webBaseURL)
+			if !ok {
 				continue
 			}
-			seen[j.SourceJobID] = struct{}{}
+			if _, dup := seen[rawJob.SourceJobID]; dup {
+				continue
+			}
+			seen[rawJob.SourceJobID] = struct{}{}
 			pageUnseen++
-			known, err := emit(j)
+			known, err := emit(rawJob)
 			if err != nil {
 				return err
 			}
@@ -104,38 +191,168 @@ func (a *Adapter) Crawl(ctx context.Context, emit func(crawler.RawJob) (known bo
 			}
 		}
 		if pageUnseen == 0 {
-			// Page yielded no unseen job IDs (empty or duplicate page): stop pagination immediately.
 			break
 		}
 		if pageKnown == pageUnseen {
-			// Entire unseen page already known in DB: stop pagination early.
 			break
 		}
-		if !hasNext {
+		if resp.Meta.NbPages > 0 && page+1 >= resp.Meta.NbPages {
 			break
 		}
 	}
 	return nil
 }
 
-func parseDetail(body string) (*crawler.RawJob, error) {
-	m := detailRe.FindStringSubmatch(body)
-	if len(m) < 6 {
-		return nil, errors.New("detail fixture did not match")
+func buildSearchPayload(page int) ([]byte, error) {
+	req := searchRequest{
+		UserID: 0,
+		Query:  "",
+		Filter: []searchFilter{
+			{Field: "jobFunction", Value: itJobFunctionFilterValue},
+		},
+		Ranges:         []any{},
+		Order:          []any{},
+		HitsPerPage:    hitsPerPage,
+		Page:           page,
+		RetrieveFields: retrieveFields,
 	}
-	var postedAt *time.Time
-	if t, err := time.Parse("2006-01-02", strings.TrimSpace(m[4])); err == nil {
-		postedAt = &t
+	return json.Marshal(req)
+}
+
+func convertJob(j apiJob, webBaseURL string) (crawler.RawJob, bool) {
+	if j.JobID <= 0 {
+		return crawler.RawJob{}, false
 	}
-	return &crawler.RawJob{
+	company := strings.TrimSpace(j.CompanyName)
+	if j.IsAnonymous || company == "" || strings.EqualFold(company, "Vietnamworks' Client") {
+		return crawler.RawJob{}, false
+	}
+	title := strings.TrimSpace(j.JobTitle)
+	if title == "" {
+		return crawler.RawJob{}, false
+	}
+
+	rawURL := strings.TrimSpace(j.JobURL)
+	if rawURL == "" {
+		if alias := strings.TrimSpace(j.Alias); alias != "" {
+			rawURL = fmt.Sprintf("%s/%s-%d-jv", strings.TrimRight(webBaseURL, "/"), alias, j.JobID)
+		}
+	}
+	if rawURL == "" {
+		return crawler.RawJob{}, false
+	}
+	resolvedURL, err := crawler.ResolveURL(webBaseURL, rawURL)
+	if err != nil {
+		return crawler.RawJob{}, false
+	}
+
+	city := pickCity(j)
+	postedAt := parseJobDate(j.ApprovedOn)
+	if postedAt == nil {
+		postedAt = parseJobDate(j.OnlineOn)
+	}
+	if postedAt == nil {
+		postedAt = parseJobDate(j.CreatedOn)
+	}
+
+	return crawler.RawJob{
 		Source:      name,
-		SourceJobID: "",
-		Title:       strings.TrimSpace(m[1]),
-		CompanyRaw:  strings.TrimSpace(m[2]),
-		City:        strings.TrimSpace(m[3]),
-		Body:        strings.TrimSpace(m[5]),
+		SourceJobID: strconv.FormatInt(j.JobID, 10),
+		URL:         resolvedURL,
+		Title:       title,
+		CompanyRaw:  company,
+		City:        city,
+		Body:        buildJobBody(j, title, company),
 		PostedAt:    postedAt,
-	}, nil
+	}, true
+}
+
+func pickCity(j apiJob) string {
+	for _, loc := range j.WorkingLocations {
+		if c := strings.TrimSpace(loc.CityName); c != "" {
+			return c
+		}
+		if c := strings.TrimSpace(loc.CityNameVI); c != "" {
+			return c
+		}
+	}
+	return ""
+}
+
+func buildJobBody(j apiJob, title, company string) string {
+	var parts []string
+	parts = append(parts, title+" at "+company)
+
+	level := strings.TrimSpace(j.JobLevel)
+	if level == "" {
+		level = strings.TrimSpace(j.JobLevelVI)
+	}
+	if level != "" {
+		parts = append(parts, "Level: "+level)
+	}
+
+	if sal := formatSalary(j); sal != "" {
+		parts = append(parts, "Salary: "+sal)
+	}
+
+	var skills []string
+	for _, s := range j.Skills {
+		if sn := strings.TrimSpace(s.SkillName); sn != "" {
+			skills = append(skills, sn)
+		}
+	}
+	if len(skills) > 0 {
+		parts = append(parts, "Skills: "+strings.Join(skills, ", "))
+	}
+
+	if desc := crawler.StripHTML(j.JobDescription); desc != "" {
+		parts = append(parts, "Job Description:\n"+desc)
+	}
+	if req := crawler.StripHTML(j.JobRequirement); req != "" {
+		parts = append(parts, "Requirements:\n"+req)
+	}
+	var benefitLines []string
+	for _, b := range j.Benefits {
+		bName := strings.TrimSpace(b.BenefitName)
+		if bName == "" {
+			bName = strings.TrimSpace(b.BenefitNameVI)
+		}
+		bVal := crawler.StripHTML(b.BenefitValue)
+		switch {
+		case bName != "" && bVal != "":
+			benefitLines = append(benefitLines, bName+": "+bVal)
+		case bVal != "":
+			benefitLines = append(benefitLines, bVal)
+		case bName != "":
+			benefitLines = append(benefitLines, bName)
+		}
+	}
+	if len(benefitLines) > 0 {
+		parts = append(parts, "Benefits:\n"+strings.Join(benefitLines, "\n"))
+	}
+
+	return truncateRunes(strings.Join(parts, "\n\n"), maxBodyRunes)
+}
+
+func formatSalary(j apiJob) string {
+	if ps := strings.TrimSpace(j.PrettySalary); ps != "" {
+		return ps
+	}
+	if !j.IsSalaryVisible || (j.SalaryMin <= 0 && j.SalaryMax <= 0) {
+		return ""
+	}
+	cur := strings.TrimSpace(j.SalaryCurrency)
+	if cur == "" {
+		cur = "USD"
+	}
+	switch {
+	case j.SalaryMin > 0 && j.SalaryMax > 0:
+		return fmt.Sprintf("%.0f - %.0f %s", j.SalaryMin, j.SalaryMax, cur)
+	case j.SalaryMin > 0:
+		return fmt.Sprintf("From %.0f %s", j.SalaryMin, cur)
+	default:
+		return fmt.Sprintf("Up to %.0f %s", j.SalaryMax, cur)
+	}
 }
 
 func parseJobDate(raw string) *time.Time {
@@ -146,6 +363,8 @@ func parseJobDate(raw string) *time.Time {
 	for _, layout := range []string{
 		time.RFC3339Nano,
 		time.RFC3339,
+		"2006-01-02T15:04:05-07:00",
+		"2006-01-02T15:04:05-0700",
 		"2006-01-02T15:04:05",
 		"2006-01-02 15:04:05",
 		"2006-01-02",
@@ -158,58 +377,13 @@ func parseJobDate(raw string) *time.Time {
 	return nil
 }
 
-func parseList(body, baseURL string) ([]crawler.RawJob, bool, error) {
-	m := nextDataRe.FindStringSubmatch(body)
-	if m == nil {
-		return nil, false, nil
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
 	}
-	var data nextData
-	if err := json.Unmarshal([]byte(m[1]), &data); err != nil {
-		return nil, false, nil
+	r := []rune(s)
+	if len(r) <= max {
+		return s
 	}
-	combined := make([]nextJob, 0, len(data.Props.PageProps.JobsData.BestJobs)+len(data.Props.PageProps.JobsData.Jobs))
-	combined = append(combined, data.Props.PageProps.JobsData.BestJobs...)
-	combined = append(combined, data.Props.PageProps.JobsData.Jobs...)
-
-	seen := make(map[string]struct{}, len(combined))
-	var out []crawler.RawJob
-	for _, j := range combined {
-		u, err := crawler.ResolveURL(baseURL, j.URL)
-		if err != nil {
-			continue
-		}
-		id := strconv.FormatInt(j.JobID, 10)
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-
-		city := ""
-		if len(j.WorkingLocations) > 0 {
-			city = strings.TrimSpace(j.WorkingLocations[0].CityName)
-		}
-		title := strings.TrimSpace(j.Title)
-		company := strings.TrimSpace(j.Company)
-		jobBody := strings.TrimSpace(j.JobDescription)
-		if jobBody == "" {
-			jobBody = title + " at " + company
-		}
-		postedAt := parseJobDate(j.ApprovedOn)
-		if postedAt == nil {
-			postedAt = parseJobDate(j.OnlineDate)
-		}
-		out = append(out, crawler.RawJob{
-			Source:      name,
-			SourceJobID: id,
-			URL:         u,
-			Title:       title,
-			CompanyRaw:  company,
-			City:        city,
-			Body:        jobBody,
-			PostedAt:    postedAt,
-		})
-	}
-	// VietnamWorks may repeat the landing-page job set across pages; Crawl() stops
-	// as soon as a page yields 0 unseen IDs.
-	return out, len(out) > 0, nil
+	return string(r[:max])
 }
