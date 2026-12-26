@@ -202,3 +202,25 @@ M1 ───────┼──▶ Lane B (@go-specialist): M3 (4 crawlers + f
 | Sai lệch DTO giữa Go backend và TS frontend | Lỗi runtime khi tích hợp ở M5 | Cố định `dto.go` và `types.ts` ngay tại M1 trước khi chia 3 lane song song |
 | Chromium + Go worker vượt RAM trên máy cá nhân | OOM container `app` | Khởi tạo `go-rod` lazy, đóng page ngay sau fetch, giới hạn `shm_size: 1gb` và worker concurrency `N=4` |
 | Chi phí hoặc rate limit API LLM (OpenRouter) | Gián đoạn pipeline hoặc tốn phí | Kiểm tra `LLM_DAILY_TOKEN_BUDGET` trước mỗi batch, bỏ qua khi `content_hash` không đổi, dùng mock LLM cho unit test |
+
+---
+
+## 7. Kế hoạch Phase 12: Free-Tier Low-Storage Deployment & CV Feature Flag
+
+- **Mục tiêu**: Hỗ trợ triển khai tiết kiệm dung lượng trên hạ tầng miễn phí theo kiến trúc Option 2 (Render/Koyeb web-only + GitHub Actions daily crawl + Neon/Supabase Postgres) mà vẫn giữ tương thích ngược 100% với chế độ self-host Docker mặc định.
+- **Các hạng mục triển khai**:
+  1. **Tài liệu & cấu hình mẫu (`@planner`)**: Cập nhật `.env.example`, `document/business-requirements.md`, `document/technical-design.md`, `document/implementation-plan.md`, `document/tracking.md`.
+  2. **Backend Config, Feature Gates & Maintenance (`@go-specialist`)**:
+     - Bổ sung 6 biến môi trường tùy chọn (`ENABLE_CV_MATCH`, `WEB_ONLY`, `COMPACT_AFTER_DEDUP`, `EMBEDDING_RETENTION_DAYS`, `DEDUP_DECISION_RETENTION_DAYS`, `CRAWL_RUN_RETENTION_DAYS`) cùng `config.Load()` mode-aware và `config.LoadDBOnly()`.
+     - Bổ sung `features: { cv_match, web_only }` trong `GET /api/healthz`; gate `POST /api/cv/match` theo `ENABLE_CV_MATCH` và `POST /api/crawl/trigger` + scheduler theo `WEB_ONLY`.
+     - Thêm post-crawl maintenance queries trong `internal/store` và gọi sau dedup trong `internal/runner` (compact finalized `raw_payload`/`extracted_metrics`, prune `embedding` > N ngày khi `!ENABLE_CV_MATCH`, prune `dedup_decisions` & `crawl_runs` cũ).
+  3. **Frontend Feature-Aware UI (`@ts-specialist`)**:
+     - Đọc `features` từ `GET /api/healthz`; ẩn tab/route CV Match khi `cv_match=false` và ẩn nút Trigger Crawl trên Ops khi `web_only=true`.
+  4. **Docker & GitHub Actions (`@fixer`)**:
+     - Bổ sung stage `runtime-web` trong `Dockerfile` (không cài Chromium/Poppler cho Render/Koyeb).
+     - Tạo workflow GitHub Actions chạy crawl + pipeline hàng ngày lúc `0 18 * * *` UTC (`01:00` VN) kèm `workflow_dispatch`.
+- **Verification Gates Phase 12**:
+  - `gofmt`, `go vet ./...`, `go test -race ./...` và `go build ./...` pass sạch (bao gồm test config modes, feature flags và maintenance queries).
+  - Frontend `npx tsc --noEmit` và `npm run build` pass sạch.
+  - Build Docker target `runtime-web` thành công, không chứa Chromium/Poppler; YAML workflow hợp lệ.
+  - Kiểm tra ràng buộc `AGENTS.md`: vẫn đúng 6 bảng DB, `internal/store` & `internal/llm` là leaf packages, duy nhất 1 interface `crawler.Source`, không rò rỉ secret.

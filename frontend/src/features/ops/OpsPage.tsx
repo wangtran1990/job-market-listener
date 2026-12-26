@@ -9,6 +9,7 @@ import {
 import {
   queryKeys,
   useCrawlRuns,
+  useFeatures,
   usePipelineStatus,
   useRetryDead,
   useSources,
@@ -324,6 +325,7 @@ function buildPipelineSteps(
 export function OpsPage() {
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const { inProcessCrawl, isLoading: featuresLoading } = useFeatures();
   const [adminToken, setAdminTokenState] = useState("");
   const [tokenSaved, setTokenSaved] = useState<boolean>(() => Boolean(getAdminToken()));
   const [autoRefreshOverride, setAutoRefreshOverride] = useState<boolean | null>(null);
@@ -960,14 +962,16 @@ export function OpsPage() {
         </div>
         <div className="card__body ops__actions-body">
           <div className="ops__actions-row">
-            <button
-              type="button"
-              className="action-btn action-btn--trigger"
-              disabled={!tokenSaved || triggerCrawl.isPending}
-              onClick={() => void handleTriggerCrawl()}
-            >
-              {triggerCrawl.isPending ? "Đang kích hoạt…" : "Kích hoạt crawl"}
-            </button>
+            {inProcessCrawl && (
+              <button
+                type="button"
+                className="action-btn action-btn--trigger"
+                disabled={!tokenSaved || triggerCrawl.isPending}
+                onClick={() => void handleTriggerCrawl()}
+              >
+                {triggerCrawl.isPending ? "Đang kích hoạt…" : "Kích hoạt crawl"}
+              </button>
+            )}
             <button
               type="button"
               className="action-btn action-btn--retry"
@@ -977,6 +981,11 @@ export function OpsPage() {
               {retryDead.isPending ? "Đang xử lý…" : "Thử lại job dead"}
             </button>
           </div>
+          {!featuresLoading && !inProcessCrawl && (
+            <span className="action-hint">
+              Crawl được lên lịch tự động qua GitHub Actions ở chế độ web-only.
+            </span>
+          )}
           {!tokenSaved && (
             <span className="action-hint admin-hint">
               Cần lưu ADMIN_TOKEN trước khi thực hiện hành động quản trị.

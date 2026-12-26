@@ -1082,3 +1082,59 @@ func TestModalsCVMatchAndOpsStateTransitions(t *testing.T) {
 		t.Fatalf("expected sanitized error summary in modal viewport, got: %q", vp)
 	}
 }
+
+func TestTUICVMatchDisabledFromHealthz(t *testing.T) {
+	c := NewClient("http://127.0.0.1:0", "")
+	m := NewAppWithClient(c, Options{APIURL: "http://127.0.0.1:0"})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 35})
+
+	// Start on CVMatch tab, then healthz reports cv_match=false
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
+	if m.activeTab != TabCVMatch {
+		t.Fatalf("expected TabCVMatch before healthz, got %v", m.activeTab)
+	}
+
+	_, _ = m.Update(healthResultMsg{
+		resp: HealthResponse{
+			Status:   "ok",
+			DB:       "ok",
+			Features: &HealthFeatures{CVMatch: false, InProcessCrawl: false},
+		},
+	})
+	if m.cvMatchEnabled {
+		t.Fatal("expected cvMatchEnabled to be false")
+	}
+	if m.activeTab != TabDashboard {
+		t.Fatalf("expected fallback to TabDashboard when CVMatch disabled, got %v", m.activeTab)
+	}
+
+	// Tab bar must not show [3]
+	tabBar := ansi.Strip(m.renderTabBar())
+	if strings.Contains(tabBar, "[3]") {
+		t.Fatalf("expected [3] hidden in tab bar, got %q", tabBar)
+	}
+
+	// Pressing '3' is ignored
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
+	if m.activeTab != TabDashboard {
+		t.Fatalf("expected TabDashboard after pressing 3, got %v", m.activeTab)
+	}
+
+	// Cycling tabs skips TabCVMatch: Dashboard -> Jobs -> Ops -> Dashboard
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}})
+	if m.activeTab != TabJobs {
+		t.Fatalf("expected TabJobs, got %v", m.activeTab)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}})
+	if m.activeTab != TabOps {
+		t.Fatalf("expected TabOps (skipping TabCVMatch), got %v", m.activeTab)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}})
+	if m.activeTab != TabDashboard {
+		t.Fatalf("expected TabDashboard, got %v", m.activeTab)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'['}})
+	if m.activeTab != TabOps {
+		t.Fatalf("expected TabOps on PrevTab, got %v", m.activeTab)
+	}
+}

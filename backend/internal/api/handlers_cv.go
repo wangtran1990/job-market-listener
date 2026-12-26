@@ -19,6 +19,10 @@ const (
 
 // handleCVMatch POST /api/cv/match
 func (a *App) handleCVMatch(w http.ResponseWriter, r *http.Request) {
+	if (a.ops == nil || a.ops.matchCV == nil) && a.CVMatcher == nil {
+		respondJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "CV matching is disabled", Code: "feature_disabled"})
+		return
+	}
 	if a.cvLimiter != nil && !a.cvLimiter.Allow() {
 		respondJSON(w, http.StatusTooManyRequests, ErrorResponse{Error: "rate limit exceeded", Code: "rate_limited"})
 		return

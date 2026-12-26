@@ -58,3 +58,17 @@
   - **Terminal UI (TUI)**: Giao diện dòng lệnh tương tác viết bằng Go Bubble Tea (`jml tui`) chạy song song bên cạnh Web Dashboard, cung cấp đầy đủ 4 màn hình chức năng tương đương (Dashboard/Trends, Job Explorer + Detail, CV Matching tức thời, Ops Control Center) kết nối qua REST API cục bộ.
   - Chưa triển khai thông báo chủ động (Telegram/Email) ở giai đoạn này.
 - **Môi trường triển khai**: Docker trên máy cá nhân / Ubuntu server.
+
+## 8. Phụ lục: Điều chỉnh phạm vi cho triển khai Free-Tier (Low-Storage)
+Để vận hành ổn định trong giới hạn dung lượng và tài nguyên của các dịch vụ miễn phí (Neon/Supabase Postgres + Render/Koyeb + GitHub Actions), bổ sung chế độ cấu hình nhẹ bên cạnh chế độ self-host đầy đủ:
+- **Nén và lưu giữ dữ liệu tối giản (Compaction & Retention)**:
+  - Chỉ giữ lại dữ liệu phục vụ phân tích/báo cáo (các trường chuẩn hóa trên `canonical_jobs`, metadata định danh và liên kết nguồn trên `job_postings`).
+  - Tự động dọn `raw_payload` và `extracted_metrics` sau khi bản ghi đã hoàn tất trích xuất và khử trùng lặp.
+  - Khi tắt tính năng CV Matching (`ENABLE_CV_MATCH=false`), tự động dọn `canonical_jobs.embedding` quá `30` ngày để giải phóng dung lượng vector/index.
+  - Tự động dọn nhật ký vận hành cũ (`dedup_decisions` quá `30` ngày, `crawl_runs` quá `90` ngày).
+- **Cờ tính năng CV Matching (`ENABLE_CV_MATCH`)**:
+  - Tính năng upload và đối chiếu CV được điều khiển bởi biến môi trường `ENABLE_CV_MATCH` (mặc định `true` cho local/self-host; đặt `false` trên free-tier).
+  - Mã nguồn CV Matching vẫn được giữ nguyên; khi tắt, backend từ chối endpoint `/api/cv/match` và giao diện ẩn mục CV Match.
+- **Tách kiến trúc triển khai Free-Tier (Web-only + Scheduled Crawl)**:
+  - Web UI và API chạy ở chế độ chỉ đọc/phân tích (`WEB_ONLY=true`), không chạy scheduler nội tại và không hiển thị nút kích hoạt crawl trên web.
+  - Tác vụ crawl + trích xuất + khử trùng lặp + dọn dữ liệu chạy định kỳ 1 lần/ngày lúc `01:00` giờ Việt Nam (`18:00` UTC) qua GitHub Actions, hỗ trợ kích hoạt thủ công bằng `workflow_dispatch`.

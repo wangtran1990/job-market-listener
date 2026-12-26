@@ -55,7 +55,24 @@ export function useHealth() {
   return useQuery<HealthResponse, APIError>({
     queryKey: queryKeys.health,
     queryFn: ({ signal }) => getHealth(signal),
+    staleTime: 5 * 60 * 1000,
+    retry: 1,
   });
+}
+
+export interface FeatureFlags {
+  cvMatch: boolean;
+  inProcessCrawl: boolean;
+  isLoading: boolean;
+}
+
+export function useFeatures(): FeatureFlags {
+  const { data, isLoading } = useHealth();
+  return {
+    cvMatch: isLoading ? false : (data?.features?.cv_match ?? true),
+    inProcessCrawl: isLoading ? false : (data?.features?.in_process_crawl ?? true),
+    isLoading,
+  };
 }
 
 export function useTrendsSummary(period: TrendPeriod) {

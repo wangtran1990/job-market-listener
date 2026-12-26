@@ -17,6 +17,7 @@
 - [x] Phase 9: Xây dựng Bubble Tea TUI, Kiểm định, Khởi chạy Service & Hướng dẫn
 - [x] Phase 10: Sửa lỗi thực tế (Embedding 1536 dims, API null slices/Web crashes, gỡ bỏ TopCV & sửa triệt để Bubble Tea TUI)
 - [x] Phase 11: Tối ưu giao diện Ops với tiến độ chi tiết thời gian thực (Web + TUI + Backend Telemetry)
+- [x] Phase 12: Triển khai Free-Tier Low-Storage & Cờ tính năng CV Matching
 
 ## Nhật ký hành động (Step-by-step Action Log)
 
@@ -68,3 +69,8 @@
 | 44 | Phase 11 | Web Ops UI upgrade (`OpsPage.tsx`, live stepper 4 bước, progress %, elapsed/ETA, active workers, auto-refresh 3s, cột Thời lượng) | `@ts-specialist` | `frontend/src/{api,features/ops,utils/format.ts,styles.css}`; verify: `tsc --noEmit` & `vite build` PASS | `[x]` Done |
 | 45 | Phase 11 | Audit độc lập concurrency/security/AGENTS.md (`go test -race`, `tsc`, `vite build`) | `@reviewer` | Báo cáo audit Phase 11 + fix `runMu` single-flight & nil/ANSI guards: PASS | `[x]` Done |
 | 46 | Phase 11 | Rebuild container + `./bin/jml`, kiểm chứng live `/api/pipeline/status`, Web `/ops` trên browser, live TUI Tab 4, cập nhật `README.md` & commit Phase 11 | `@fixer`, `@browser` | Stack `db`+`app` healthy, live API `200`, Web 4 trang 0 error, live TUI Tab 4 `120x35` PASS, `README.md` updated | `[x]` Done |
+| 47 | Phase 12 | Cập nhật `.env.example` và đồng bộ tài liệu (`business-requirements.md`, `technical-design.md`, `implementation-plan.md`, `tracking.md`) cho Free-Tier Low-Storage & CV Feature Flag | `@planner` | `.env.example`, `document/*.md` | `[x]` Done |
+| 48 | Phase 12 | Backend: cấu hình mode-aware (`ENABLE_CV_MATCH`, `WEB_ONLY`, retention env vars, `LoadDBOnly`), `GET /api/healthz` `features`, feature guards & post-crawl compaction/retention queries | `@go-specialist` | `backend/internal/{config,store,crawler,api,tui}/`, `backend/cmd/jml/` | `[x]` Done |
+| 49 | Phase 12 | Frontend: đọc `features` từ `/api/healthz`, ẩn CV Match khi `cv_match=false` và ẩn nút trigger crawl khi `web_only=true` | `@ts-specialist` | `frontend/src/{api,app,components,features}/` | `[x]` Done |
+| 50 | Phase 12 | Docker & CI/CD: thêm `runtime-web` target trong `Dockerfile` (không Chromium/Poppler) và GitHub Actions workflow daily crawl `0 18 * * *` UTC (`workflow_dispatch`) | `@fixer` | `Dockerfile`, `.github/workflows/crawl.yml` | `[x]` Done |
+| 51 | Phase 12 | Verification & Audit (`go test -count=1`, `go vet`, `tsc --noEmit`, `vite build`, `AGENTS.md` compliance) & commit Phase 12 | `@reviewer`, `@fixer` | Review PASS (15/15 Go packages, `tsc`+`vite build` clean) & Phase 12 commit | `[x]` Done |

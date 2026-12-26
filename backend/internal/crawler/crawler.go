@@ -653,10 +653,11 @@ func isAllowedBrowserRequest(ctx context.Context, u, target *url.URL) bool {
 // system Chromium (found via launcher.LookPath) with --no-sandbox so it can run
 // as a non-root user inside the container image.
 func newRealBrowser() (*browserHandle, error) {
-	l := launcher.New().NoSandbox(true)
-	if bin, ok := launcher.LookPath(); ok {
-		l = l.Bin(bin)
+	bin, ok := launcher.LookPath()
+	if !ok {
+		return nil, errors.New("chromium binary not found in PATH")
 	}
+	l := launcher.New().NoSandbox(true).Bin(bin)
 	u, err := l.Launch()
 	if err != nil {
 		return nil, fmt.Errorf("launch browser: %w", err)

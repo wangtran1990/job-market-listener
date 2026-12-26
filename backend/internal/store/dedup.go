@@ -60,3 +60,19 @@ ON CONFLICT (job_posting_id, candidate_canonical_job_id) DO UPDATE SET
 	}
 	return nil
 }
+
+// PruneOldDedupDecisions deletes cached Tier 3 dedup decisions older than olderThanDays.
+func (s *Store) PruneOldDedupDecisions(ctx context.Context, olderThanDays int) (int64, error) {
+	if olderThanDays <= 0 {
+		return 0, nil
+	}
+	const q = `
+DELETE FROM dedup_decisions
+WHERE created_at < NOW() - make_interval(days => $1)
+`
+	cmd, err := s.pool.Exec(ctx, q, olderThanDays)
+	if err != nil {
+		return 0, fmt.Errorf("prune old dedup decisions: %w", err)
+	}
+	return cmd.RowsAffected(), nil
+}

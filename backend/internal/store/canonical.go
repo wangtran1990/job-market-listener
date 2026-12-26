@@ -459,3 +459,22 @@ ORDER BY t.vector_sim DESC
 	}
 	return out, nil
 }
+
+// PruneOldEmbeddings clears embedding vectors on canonical jobs older than olderThanDays.
+func (s *Store) PruneOldEmbeddings(ctx context.Context, olderThanDays int) (int64, error) {
+	if olderThanDays <= 0 {
+		return 0, nil
+	}
+	const q = `
+UPDATE canonical_jobs
+SET embedding = NULL,
+    embedding_model = NULL
+WHERE embedding IS NOT NULL
+  AND COALESCE(posted_at, first_seen_at) < NOW() - make_interval(days => $1)
+`
+	cmd, err := s.pool.Exec(ctx, q, olderThanDays)
+	if err != nil {
+		return 0, fmt.Errorf("prune old embeddings: %w", err)
+	}
+	return cmd.RowsAffected(), nil
+}

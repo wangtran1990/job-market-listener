@@ -1,0 +1,82 @@
+name: Scheduled Crawl
+
+on:
+  schedule:
+    # 01:00 Asia/Ho_Chi_Minh (18:00 UTC), once daily
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      sources:
+        description: 'Comma-separated sources (empty = all enabled)'
+        required: false
+        default: ''
+        type: string
+      max_pages:
+        description: 'Max pages per source'
+        required: false
+        default: '50'
+        type: string
+
+concurrency:
+  group: jml-crawl
+  cancel-in-progress: false
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Ensure embedded frontend dist placeholder
+        run: |
+          mkdir -p backend/internal/api/dist
+          test -f backend/internal/api/dist/index.html || touch backend/internal/api/dist/index.html
+
+      - name: Ensure Chromium or Chrome is available
+        run: |
+          if command -v chromium >/dev/null 2>&1 || command -v google-chrome >/dev/null 2>&1; then
+            echo "Browser already available"
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends chromium
+          fi
+
+      - name: Build jml binary
+        run: |
+          cd backend
+          go build -trimpath -o ../jml ./cmd/jml
+
+      - name: Run database migrations
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: ./jml migrate up
+
+      - name: Run crawl
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL_EXTRACT: ${{ secrets.LLM_MODEL_EXTRACT }}
+          EMBEDDING_MODEL: ${{ secrets.EMBEDDING_MODEL }}
+          ENABLE_CV_MATCH: "false"
+          COMPACT_AFTER_DEDUP: "true"
+          EMBEDDING_RETENTION_DAYS: "30"
+          DEDUP_DECISION_RETENTION_DAYS: "30"
+          CRAWL_RUN_RETENTION_DAYS: "90"
+          CRAWL_SOURCES: ${{ inputs.sources }}
+          CRAWL_MAX_PAGES: ${{ inputs.max_pages }}
+        run: |
+          MAX_PAGES="${CRAWL_MAX_PAGES:-50}"
+          ARGS=(--max-pages "$MAX_PAGES")
+          if [ -n "$CRAWL_SOURCES" ]; then
+            ARGS+=(--source "$CRAWL_SOURCES")
+          fi
+          ./jml crawl "${ARGS[@]}"

@@ -503,3 +503,46 @@ CREATE TABLE llm_usage (
 - Không dùng OpenAPI codegen.
 - Không dùng Materialized View (query trực tiếp trên `canonical_jobs` có index phù hợp cho quy mô dữ liệu cá nhân).
 - Không tự động gộp bắc cầu (transitive merge) giữa các `canonical_jobs` đã tồn tại.
+
+---
+
+## 8. Phụ lục: Kiến trúc triển khai Free-Tier Low-Storage (Option 2)
+
+### 8.1. Tách vai trò triển khai (Web-Only + Scheduled Worker)
+Nhằm vận hành trong giới hạn RAM/storage của gói miễn phí mà vẫn giữ 1 codebase và 1 binary `jml`:
+- **Web Service (Render / Koyeb)**: Build từ Docker multi-stage target `runtime-web` (base `debian:trixie-slim`, **không** cài Chromium và `poppler-utils`), chạy `jml serve` với `WEB_ONLY=true` và `ENABLE_CV_MATCH=false`. Không khởi động in-process scheduler, không cần `LLM_API_KEY`.
+- **Scheduled Crawler & Pipeline (GitHub Actions)**: Workflow chạy định kỳ theo lịch `0 18 * * *` (UTC, tương đương `01:00` giờ Việt Nam hàng ngày) và hỗ trợ chạy thủ công qua `workflow_dispatch`. Runner thực thi `jml migrate` → `jml crawl` (bao gồm extract, dedup và post-crawl maintenance).
+- **Managed PostgreSQL (Neon / Supabase)**: Sử dụng kết nối direct hoặc session-mode pooler (hỗ trợ `pgvector`, `pg_trgm`, advisory locks và `SET LOCAL` trong transaction).
+
+### 8.2. Biến môi trường mới & Chế độ nạp cấu hình
+- **Feature Flags & Deployment Mode**:
+  - `ENABLE_CV_MATCH` (mặc định `true`): bật/tắt tính năng CV upload & matching. Khi `false`, `POST /api/cv/match` trả `404`/`503` (disabled) và không yêu cầu `pdftotext`/LLM cho web service.
+  - `WEB_ONLY` (mặc định `false`): khi `true`, `jml serve` không khởi động background scheduler và vô hiệu hóa trigger crawl qua HTTP (`POST /api/crawl/trigger`).
+- **Compaction & Retention**:
+  - `COMPACT_AFTER_DEDUP` (mặc định `true`): dọn payload thô sau khi dedup hoàn tất.
+  - `EMBEDDING_RETENTION_DAYS` (mặc định `30`): số ngày giữ `canonical_jobs.embedding` trước khi dọn khi `ENABLE_CV_MATCH=false`.
+  - `DEDUP_DECISION_RETENTION_DAYS` (mặc định `30`): số ngày giữ bản ghi `dedup_decisions`.
+  - `CRAWL_RUN_RETENTION_DAYS` (mặc định `90`): số ngày giữ lịch sử `crawl_runs`.
+- **Mode-aware Config Loading**:
+  - `config.Load()`: kiểm tra biến bắt buộc theo ngữ cảnh vận hành — chỉ yêu cầu `LLM_API_KEY` khi cần chạy LLM (tức khi `!WEB_ONLY` hoặc `ENABLE_CV_MATCH=true`).
+  - `config.LoadDBOnly()`: chỉ nạp và validate cấu hình DB (`DATABASE_URL`) cho các lệnh chỉ chạm DB như `jml migrate` hoặc tác vụ bảo trì độc lập.
+
+### 8.3. Feature Discovery trên `GET /api/healthz`
+`GET /api/healthz` bổ sung đối tượng `features` để Frontend và TUI tự điều chỉnh UI theo cấu hình runtime:
+```json
+{
+  "status": "ok",
+  "features": {
+    "cv_match": true,
+    "web_only": false
+  }
+}
+```
+- Khi `features.cv_match == false`: ẩn route/navigation CV Match trên Web Dashboard.
+- Khi `features.web_only == true`: ẩn nút kích hoạt crawl trên trang Ops (vẫn cho xem trạng thái/lịch sử khi có `ADMIN_TOKEN`).
+
+### 8.4. Post-Crawl Maintenance Queries (Compaction & Retention)
+Sau mỗi chu kỳ crawl + dedup (trong `runner` / CLI), thực thi chuỗi truy vấn bảo trì an toàn (không thêm bảng mới, giữ nguyên 6 bảng cốt lõi):
+1. **Compact finalized postings** (khi `COMPACT_AFTER_DEDUP=true`): đặt `raw_payload = NULL` và `extracted_metrics = NULL` cho các `job_postings` đã `extraction_status = 'done'` và đã được gán `canonical_job_id IS NOT NULL` (vẫn giữ `content_hash`, `source_job_id`, `source_url`, `first_seen_at`, `last_seen_at` để chặn crawl/extract trùng lặp).
+2. **Prune stale embeddings** (khi `!ENABLE_CV_MATCH` và `EMBEDDING_RETENTION_DAYS > 0`): đặt `embedding = NULL` trên `canonical_jobs` có `COALESCE(posted_at, first_seen_at) < NOW() - make_interval(days => $1)` để thu hồi dung lượng vector sau khi qua cửa sổ dedup xuyên sàn.
+3. **Prune operational logs**: xóa `dedup_decisions` cũ hơn `DEDUP_DECISION_RETENTION_DAYS` và `crawl_runs` cũ hơn `CRAWL_RUN_RETENTION_DAYS`.

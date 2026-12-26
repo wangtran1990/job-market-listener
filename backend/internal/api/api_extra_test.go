@@ -407,6 +407,39 @@ func TestCrawlTriggerNilRunnerReturns503(t *testing.T) {
 	}
 }
 
+func TestCVMatchDisabledReturns503(t *testing.T) {
+	app := &App{}
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/cv/match", nil)
+	app.handleCVMatch(rr, req)
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rr.Code)
+	}
+	var resp ErrorResponse
+	decodeBody(t, rr.Body, &resp)
+	if resp.Code != "feature_disabled" {
+		t.Fatalf("code = %q, want feature_disabled", resp.Code)
+	}
+}
+
+func TestHealthzFeatures(t *testing.T) {
+	app, _ := newTestApp(t, "")
+	app.ops.matchCV = nil
+	app.ops.triggerCrawlAsync = nil
+	srv := app.testServer()
+	defer srv.Close()
+
+	res, err := srv.Client().Get(srv.URL + "/api/healthz")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	var resp HealthResponse
+	decodeBody(t, res.Body, &resp)
+	if resp.Features.CVMatch || resp.Features.InProcessCrawl {
+		t.Fatalf("features = %+v, want both false", resp.Features)
+	}
+}
+
 func TestRecoverMiddleware(t *testing.T) {
 	app, _ := newTestApp(t, "")
 	h := app.recoverMW(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

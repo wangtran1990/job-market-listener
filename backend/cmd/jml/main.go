@@ -107,12 +107,17 @@ func runServe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	schedule, err := scheduler.Parse(cfg.CrawlSchedule, cfg.CrawlJitterMinutes)
-	if err != nil {
-		return fmt.Errorf("parse crawl schedule: %w", err)
+
+	var schedule *scheduler.Schedule
+	if !cfg.WebOnly {
+		schedule, err = scheduler.Parse(cfg.CrawlSchedule, cfg.CrawlJitterMinutes)
+		if err != nil {
+			return fmt.Errorf("parse crawl schedule: %w", err)
+		}
 	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	log.Info("starting server", "web_only", cfg.WebOnly, "enable_cv_match", cfg.EnableCVMatch)
 
 	st, err := store.New(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -120,15 +125,30 @@ func runServe(ctx context.Context) error {
 	}
 	defer st.Close()
 
-	llmClient := llm.New(cfg.LLMBaseURL, cfg.LLMAPIKey, 60*time.Second).WithEmbeddingDims(cfg.EmbeddingDims)
-	pip := pipeline.New(st, llmClient, cfg.LLMModelExtract, cfg.EmbeddingModel, cfg.LLMDailyTokenBudget, cfg.USDToVNDRate).WithLogger(log)
+	var llmClient *llm.Client
+	if !cfg.WebOnly || cfg.EnableCVMatch {
+		llmClient = llm.New(cfg.LLMBaseURL, cfg.LLMAPIKey, 60*time.Second).WithEmbeddingDims(cfg.EmbeddingDims)
+	}
 
-	crawlRun := runner.New(st, crawler.NewFetcher(crawler.WithRealBrowser()), pip, scheduler.DefaultLockKey, log)
-	defer func() { _ = crawlRun.Close() }()
+	var cvMatcher *cv.Matcher
+	if cfg.EnableCVMatch {
+		cvMatcher = cv.NewMatcher(st, llmClient)
+	}
 
-	sched := scheduler.New(schedule, st, scheduler.DefaultLockKey, func(ctx context.Context) error {
-		return crawlRun.RunLocked(ctx, nil)
-	})
+	var (
+		pip      *pipeline.Pipeline
+		crawlRun *runner.CrawlRunner
+		sched    *scheduler.Scheduler
+	)
+	if !cfg.WebOnly {
+		pip = pipeline.New(st, llmClient, cfg.LLMModelExtract, cfg.EmbeddingModel, cfg.LLMDailyTokenBudget, cfg.USDToVNDRate).WithLogger(log)
+		crawlRun = runner.New(st, crawler.NewFetcher(crawler.WithRealBrowser()), pip, scheduler.DefaultLockKey, log)
+		defer func() { _ = crawlRun.Close() }()
+
+		sched = scheduler.New(schedule, st, scheduler.DefaultLockKey, func(ctx context.Context) error {
+			return crawlRun.RunLocked(ctx, nil)
+		})
+	}
 
 	app := &api.App{
 		Store:       st,
@@ -137,26 +157,28 @@ func runServe(ctx context.Context) error {
 		Pipeline:    pip,
 		CrawlRunner: crawlRun,
 		Scheduler:   sched,
-		CVMatcher:   cv.NewMatcher(st, llmClient),
+		CVMatcher:   cvMatcher,
 		Cfg:         &cfg,
 		Log:         log,
 	}
 
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	var bgWG sync.WaitGroup
-	bgWG.Add(2)
-	go func() {
-		defer bgWG.Done()
-		if err := pip.RunLoop(bgCtx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Error("pipeline loop stopped", "error", err)
-		}
-	}()
-	go func() {
-		defer bgWG.Done()
-		if err := sched.RunScheduler(bgCtx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Error("scheduler stopped", "error", err)
-		}
-	}()
+	if !cfg.WebOnly {
+		bgWG.Add(2)
+		go func() {
+			defer bgWG.Done()
+			if err := pip.RunLoop(bgCtx); err != nil && !errors.Is(err, context.Canceled) {
+				log.Error("pipeline loop stopped", "error", err)
+			}
+		}()
+		go func() {
+			defer bgWG.Done()
+			if err := sched.RunScheduler(bgCtx); err != nil && !errors.Is(err, context.Canceled) {
+				log.Error("scheduler stopped", "error", err)
+			}
+		}()
+	}
 
 	err = app.Run(ctx)
 	bgCancel()
@@ -205,6 +227,36 @@ func runCrawl(ctx context.Context, args []string) error {
 	if err := crawlRun.Run(ctx, sources); err != nil {
 		return err
 	}
+
+	if cfg.CompactAfterDedup {
+		if n, err := st.CompactFinalizedPostings(ctx); err != nil {
+			log.Warn("compact finalized postings failed", "error", err)
+		} else {
+			log.Info("compacted finalized postings", "count", n)
+		}
+	}
+	if !cfg.EnableCVMatch && cfg.EmbeddingRetentionDays > 0 {
+		if n, err := st.PruneOldEmbeddings(ctx, cfg.EmbeddingRetentionDays); err != nil {
+			log.Warn("prune old embeddings failed", "error", err)
+		} else {
+			log.Info("pruned old embeddings", "count", n, "retention_days", cfg.EmbeddingRetentionDays)
+		}
+	}
+	if cfg.DedupDecisionRetentionDays > 0 {
+		if n, err := st.PruneOldDedupDecisions(ctx, cfg.DedupDecisionRetentionDays); err != nil {
+			log.Warn("prune old dedup decisions failed", "error", err)
+		} else {
+			log.Info("pruned old dedup decisions", "count", n, "retention_days", cfg.DedupDecisionRetentionDays)
+		}
+	}
+	if cfg.CrawlRunRetentionDays > 0 {
+		if n, err := st.PruneOldCrawlRuns(ctx, cfg.CrawlRunRetentionDays); err != nil {
+			log.Warn("prune old crawl runs failed", "error", err)
+		} else {
+			log.Info("pruned old crawl runs", "count", n, "retention_days", cfg.CrawlRunRetentionDays)
+		}
+	}
+
 	log.Info("crawl complete")
 	return nil
 }
@@ -224,7 +276,7 @@ func runReprocess(ctx context.Context, args []string) error {
 		since = &t
 	}
 
-	cfg, err := config.Load()
+	cfg, err := config.LoadDBOnly()
 	if err != nil {
 		return err
 	}
@@ -251,7 +303,7 @@ func runMigrate(ctx context.Context, args []string) error {
 	if fs.NArg() > 0 {
 		action = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
 	}
-	cfg, err := config.Load()
+	cfg, err := config.LoadDBOnly()
 	if err != nil {
 		return err
 	}

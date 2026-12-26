@@ -10,35 +10,59 @@ import (
 )
 
 const (
-	RequiredEmbeddingDims     = 1536
-	defaultDailyTokenBudget   = 500000
-	defaultUSDToVNDRate       = 25500
-	defaultCrawlSchedule      = "0 7,19 * * *"
-	defaultCrawlJitterMinutes = 20
-	defaultPort               = 8080
-	defaultBindAddr           = "127.0.0.1"
+	RequiredEmbeddingDims             = 1536
+	defaultDailyTokenBudget           = 500000
+	defaultUSDToVNDRate               = 25500
+	defaultCrawlSchedule              = "0 7,19 * * *"
+	defaultCrawlJitterMinutes         = 20
+	defaultPort                       = 8080
+	defaultBindAddr                   = "127.0.0.1"
+	defaultEnableCVMatch              = true
+	defaultWebOnly                    = false
+	defaultCompactAfterDedup          = true
+	defaultEmbeddingRetentionDays     = 30
+	defaultDedupDecisionRetentionDays = 30
+	defaultCrawlRunRetentionDays      = 90
 )
 
 type Config struct {
-	DatabaseURL         string
-	LLMBaseURL          string
-	LLMAPIKey           string
-	LLMModelExtract     string
-	LLMModelMatch       string
-	EmbeddingModel      string
-	EmbeddingDims       int
-	LLMDailyTokenBudget int64
-	USDToVNDRate        int64
-	CrawlSchedule       string
-	CrawlJitterMinutes  int
-	Port                int
-	BindAddr            string
-	APIURL              string
-	AdminToken          string
+	DatabaseURL                string
+	LLMBaseURL                 string
+	LLMAPIKey                  string
+	LLMModelExtract            string
+	LLMModelMatch              string
+	EmbeddingModel             string
+	EmbeddingDims              int
+	LLMDailyTokenBudget        int64
+	USDToVNDRate               int64
+	CrawlSchedule              string
+	CrawlJitterMinutes         int
+	Port                       int
+	BindAddr                   string
+	APIURL                     string
+	AdminToken                 string
+	EnableCVMatch              bool
+	WebOnly                    bool
+	CompactAfterDedup          bool
+	EmbeddingRetentionDays     int
+	DedupDecisionRetentionDays int
+	CrawlRunRetentionDays      int
 }
 
 func Load() (Config, error) {
 	return load(os.Getenv)
+}
+
+func LoadDBOnly() (Config, error) {
+	return loadDBOnly(os.Getenv)
+}
+
+func loadDBOnly(getenv func(string) string) (Config, error) {
+	dbURL := strings.TrimSpace(getenv("DATABASE_URL"))
+	if dbURL == "" {
+		return Config{}, fmt.Errorf("invalid config: %w", errors.New("DATABASE_URL is required"))
+	}
+	return Config{DatabaseURL: dbURL}, nil
 }
 
 func load(getenv func(string) string) (Config, error) {
@@ -48,6 +72,23 @@ func load(getenv func(string) string) (Config, error) {
 		v := strings.TrimSpace(getenv(key))
 		if v == "" {
 			errs = append(errs, fmt.Errorf("%s is required", key))
+		}
+		return v
+	}
+
+	opt := func(key string) string {
+		return strings.TrimSpace(getenv(key))
+	}
+
+	boolVal := func(key string, def bool) bool {
+		raw := strings.TrimSpace(getenv(key))
+		if raw == "" {
+			return def
+		}
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s must be a boolean: %w", key, err))
+			return def
 		}
 		return v
 	}
@@ -86,23 +127,43 @@ func load(getenv func(string) string) (Config, error) {
 		return v
 	}
 
+	enableCVMatch := boolVal("ENABLE_CV_MATCH", defaultEnableCVMatch)
+	webOnly := boolVal("WEB_ONLY", defaultWebOnly)
+	compactAfterDedup := boolVal("COMPACT_AFTER_DEDUP", defaultCompactAfterDedup)
+	requireLLM := !webOnly || enableCVMatch
+
+	llmReq := opt
+	if requireLLM {
+		llmReq = req
+	}
+	matchReq := opt
+	if enableCVMatch {
+		matchReq = req
+	}
+
 	port := intVal("PORT", defaultPort)
 	cfg := Config{
-		DatabaseURL:         req("DATABASE_URL"),
-		LLMBaseURL:          strings.TrimRight(req("LLM_BASE_URL"), "/"),
-		LLMAPIKey:           req("LLM_API_KEY"),
-		LLMModelExtract:     req("LLM_MODEL_EXTRACT"),
-		LLMModelMatch:       req("LLM_MODEL_MATCH"),
-		EmbeddingModel:      req("EMBEDDING_MODEL"),
-		EmbeddingDims:       intVal("EMBEDDING_DIMS", RequiredEmbeddingDims),
-		LLMDailyTokenBudget: int64Val("LLM_DAILY_TOKEN_BUDGET", defaultDailyTokenBudget),
-		USDToVNDRate:        int64Val("USD_TO_VND_RATE", defaultUSDToVNDRate),
-		CrawlSchedule:       strVal("CRAWL_SCHEDULE", defaultCrawlSchedule),
-		CrawlJitterMinutes:  intVal("CRAWL_JITTER_MINUTES", defaultCrawlJitterMinutes),
-		Port:                port,
-		BindAddr:            strVal("BIND_ADDR", defaultBindAddr),
-		APIURL:              strings.TrimRight(strVal("JML_API_URL", "http://127.0.0.1:"+strconv.Itoa(port)), "/"),
-		AdminToken:          strings.TrimSpace(getenv("ADMIN_TOKEN")),
+		DatabaseURL:                req("DATABASE_URL"),
+		LLMBaseURL:                 strings.TrimRight(llmReq("LLM_BASE_URL"), "/"),
+		LLMAPIKey:                  llmReq("LLM_API_KEY"),
+		LLMModelExtract:            llmReq("LLM_MODEL_EXTRACT"),
+		LLMModelMatch:              matchReq("LLM_MODEL_MATCH"),
+		EmbeddingModel:             llmReq("EMBEDDING_MODEL"),
+		EmbeddingDims:              intVal("EMBEDDING_DIMS", RequiredEmbeddingDims),
+		LLMDailyTokenBudget:        int64Val("LLM_DAILY_TOKEN_BUDGET", defaultDailyTokenBudget),
+		USDToVNDRate:               int64Val("USD_TO_VND_RATE", defaultUSDToVNDRate),
+		CrawlSchedule:              strVal("CRAWL_SCHEDULE", defaultCrawlSchedule),
+		CrawlJitterMinutes:         intVal("CRAWL_JITTER_MINUTES", defaultCrawlJitterMinutes),
+		Port:                       port,
+		BindAddr:                   strVal("BIND_ADDR", defaultBindAddr),
+		APIURL:                     strings.TrimRight(strVal("JML_API_URL", "http://127.0.0.1:"+strconv.Itoa(port)), "/"),
+		AdminToken:                 strings.TrimSpace(getenv("ADMIN_TOKEN")),
+		EnableCVMatch:              enableCVMatch,
+		WebOnly:                    webOnly,
+		CompactAfterDedup:          compactAfterDedup,
+		EmbeddingRetentionDays:     intVal("EMBEDDING_RETENTION_DAYS", defaultEmbeddingRetentionDays),
+		DedupDecisionRetentionDays: intVal("DEDUP_DECISION_RETENTION_DAYS", defaultDedupDecisionRetentionDays),
+		CrawlRunRetentionDays:      intVal("CRAWL_RUN_RETENTION_DAYS", defaultCrawlRunRetentionDays),
 	}
 
 	if cfg.LLMBaseURL != "" {
@@ -131,6 +192,15 @@ func load(getenv func(string) string) (Config, error) {
 	}
 	if cfg.Port < 1 || cfg.Port > 65535 {
 		errs = append(errs, fmt.Errorf("PORT must be between 1 and 65535 (got %d)", cfg.Port))
+	}
+	if cfg.EmbeddingRetentionDays < 0 {
+		errs = append(errs, fmt.Errorf("EMBEDDING_RETENTION_DAYS must be non-negative (got %d)", cfg.EmbeddingRetentionDays))
+	}
+	if cfg.DedupDecisionRetentionDays < 0 {
+		errs = append(errs, fmt.Errorf("DEDUP_DECISION_RETENTION_DAYS must be non-negative (got %d)", cfg.DedupDecisionRetentionDays))
+	}
+	if cfg.CrawlRunRetentionDays < 0 {
+		errs = append(errs, fmt.Errorf("CRAWL_RUN_RETENTION_DAYS must be non-negative (got %d)", cfg.CrawlRunRetentionDays))
 	}
 
 	if len(errs) > 0 {

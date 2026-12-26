@@ -4,9 +4,15 @@ export type SalaryCurrency = "VND" | "USD";
 export type CrawlRunStatus = "running" | "success" | "partial" | "failed";
 export type PostedWithinDays = 7 | 14 | 30;
 
+export interface HealthFeatures {
+  cv_match: boolean;
+  in_process_crawl: boolean;
+}
+
 export interface HealthResponse {
   status: string;
   db: string;
+  features?: HealthFeatures;
 }
 
 export interface TrendsSummaryResponse {

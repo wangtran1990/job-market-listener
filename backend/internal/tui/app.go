@@ -128,10 +128,11 @@ type AppModel struct {
 	modal     ModalKind
 
 	// Health & Admin status
-	healthy       bool
-	healthChecked bool
-	healthErr     string
-	adminStatus   adminState
+	healthy        bool
+	healthChecked  bool
+	healthErr      string
+	adminStatus    adminState
+	cvMatchEnabled bool
 
 	// Global background activity indicators
 	cvMatching      bool
@@ -197,6 +198,7 @@ func NewAppWithClient(client *Client, opts Options) *AppModel {
 		mode:               ModeNormal,
 		modal:              ModalNone,
 		adminStatus:        adm,
+		cvMatchEnabled:     true,
 		helpViewport:       viewport.New(60, 16),
 		jobDetailViewport:  viewport.New(60, 16),
 		crawlErrorViewport: viewport.New(60, 16),
@@ -317,7 +319,30 @@ func (m *AppModel) copyOrShowURL(raw string) tea.Cmd {
 	}
 }
 
+func (m *AppModel) enabledTabs() []TabID {
+	if m.cvMatchEnabled {
+		return []TabID{TabDashboard, TabJobs, TabCVMatch, TabOps}
+	}
+	return []TabID{TabDashboard, TabJobs, TabOps}
+}
+
+func (m *AppModel) cycleTab(delta int) TabID {
+	tabs := m.enabledTabs()
+	idx := 0
+	for i, t := range tabs {
+		if t == m.activeTab {
+			idx = i
+			break
+		}
+	}
+	next := (idx + delta + len(tabs)) % len(tabs)
+	return tabs[next]
+}
+
 func (m *AppModel) switchTab(tab TabID) tea.Cmd {
+	if tab == TabCVMatch && !m.cvMatchEnabled {
+		return nil
+	}
 	if m.activeTab == tab {
 		return nil
 	}
@@ -425,6 +450,14 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.healthy = strings.EqualFold(msg.resp.Status, "ok")
 			m.healthErr = ""
+			if msg.resp.Features != nil {
+				m.cvMatchEnabled = msg.resp.Features.CVMatch
+				if !m.cvMatchEnabled && m.activeTab == TabCVMatch {
+					m.activeTab = TabDashboard
+					m.mode = ModeNormal
+					m.syncKeyMapContext()
+				}
+			}
 		}
 		return m, nil
 
@@ -588,13 +621,16 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case key.Matches(msg, m.keys.Tab2):
 			return m, m.switchTab(TabJobs)
 		case key.Matches(msg, m.keys.Tab3):
+			if !m.cvMatchEnabled {
+				return m, nil
+			}
 			return m, m.switchTab(TabCVMatch)
 		case key.Matches(msg, m.keys.Tab4):
 			return m, m.switchTab(TabOps)
 		case key.Matches(msg, m.keys.NextTab):
-			return m, m.switchTab(TabID((int(m.activeTab) + 1) % 4))
+			return m, m.switchTab(m.cycleTab(1))
 		case key.Matches(msg, m.keys.PrevTab):
-			return m, m.switchTab(TabID((int(m.activeTab) + 3) % 4))
+			return m, m.switchTab(m.cycleTab(-1))
 		case key.Matches(msg, m.keys.Refresh):
 			return m, m.refreshActiveTab()
 		}
@@ -974,12 +1010,15 @@ func (m *AppModel) renderTabBar() string {
 		full    string
 		compact string
 	}
-	defs := []tabDef{
-		{TabDashboard, "[1] Tổng quan", "[1] Tổng quan"},
-		{TabJobs, "[2] Khám phá Job", "[2] Jobs"},
-		{TabCVMatch, "[3] Đối chiếu CV", "[3] CV Match"},
-		{TabOps, "[4] Vận hành (Ops)", "[4] Ops"},
+	defs := make([]tabDef, 0, 4)
+	defs = append(defs,
+		tabDef{TabDashboard, "[1] Tổng quan", "[1] Tổng quan"},
+		tabDef{TabJobs, "[2] Khám phá Job", "[2] Jobs"},
+	)
+	if m.cvMatchEnabled {
+		defs = append(defs, tabDef{TabCVMatch, "[3] Đối chiếu CV", "[3] CV Match"})
 	}
+	defs = append(defs, tabDef{TabOps, "[4] Vận hành (Ops)", "[4] Ops"})
 
 	compact := m.width < 95
 	parts := make([]string, len(defs))

@@ -111,6 +111,13 @@ func (a *App) analytics() *analytics.Analytics {
 	return nil
 }
 
+func (a *App) healthFeatures() HealthFeatures {
+	return HealthFeatures{
+		CVMatch:        a.CVMatcher != nil || (a.ops != nil && a.ops.matchCV != nil),
+		InProcessCrawl: a.CrawlRunner != nil || (a.ops != nil && a.ops.triggerCrawlAsync != nil),
+	}
+}
+
 // Server builds the http.Handler with routes and middleware.
 func (a *App) Server() (http.Handler, error) {
 	spa, err := NewSPA()

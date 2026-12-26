@@ -31,10 +31,17 @@ const (
 	crawlHTTPTimeout           = 45 * time.Minute
 )
 
+// HealthFeatures mirrors the feature flags in GET /api/healthz.
+type HealthFeatures struct {
+	CVMatch        bool `json:"cv_match"`
+	InProcessCrawl bool `json:"in_process_crawl"`
+}
+
 // HealthResponse mirrors GET /api/healthz.
 type HealthResponse struct {
-	Status string `json:"status"`
-	DB     string `json:"db"`
+	Status   string          `json:"status"`
+	DB       string          `json:"db"`
+	Features *HealthFeatures `json:"features,omitempty"`
 }
 
 // TrendsSummaryResponse mirrors GET /api/trends/summary.

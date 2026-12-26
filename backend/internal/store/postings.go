@@ -238,6 +238,24 @@ WHERE id = $1
 	return nil
 }
 
+// CompactFinalizedPostings clears raw_payload and extracted_metrics for postings
+// that have finished both extraction and deduplication.
+func (s *Store) CompactFinalizedPostings(ctx context.Context) (int64, error) {
+	const q = `
+UPDATE job_postings
+SET raw_payload = '{}'::jsonb,
+    extracted_metrics = NULL
+WHERE extraction_status = 'done'
+  AND dedup_status IN ('linked', 'canonical_created')
+  AND (raw_payload <> '{}'::jsonb OR extracted_metrics IS NOT NULL)
+`
+	cmd, err := s.pool.Exec(ctx, q)
+	if err != nil {
+		return 0, fmt.Errorf("compact finalized postings: %w", err)
+	}
+	return cmd.RowsAffected(), nil
+}
+
 func (s *Store) RetryDead(ctx context.Context) (int64, error) {
 	const q = `
 UPDATE job_postings

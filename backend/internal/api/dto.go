@@ -2,9 +2,15 @@ package api
 
 import "time"
 
+type HealthFeatures struct {
+	CVMatch        bool `json:"cv_match"`
+	InProcessCrawl bool `json:"in_process_crawl"`
+}
+
 type HealthResponse struct {
-	Status string `json:"status"`
-	DB     string `json:"db"`
+	Status   string         `json:"status"`
+	DB       string         `json:"db"`
+	Features HealthFeatures `json:"features"`
 }
 
 type TrendsSummaryResponse struct {

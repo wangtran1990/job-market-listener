@@ -20,6 +20,7 @@ const maxCrawlRunsLimit = 200
 
 // handleHealthz GET /api/healthz
 func (a *App) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	features := a.healthFeatures()
 	var err error
 	if a.ops != nil && a.ops.ping != nil {
 		err = a.ops.ping(r.Context())
@@ -28,10 +29,10 @@ func (a *App) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		a.log().Error("healthz ping failed", "error", err)
-		respondJSON(w, http.StatusServiceUnavailable, HealthResponse{Status: "degraded", DB: "unavailable"})
+		respondJSON(w, http.StatusServiceUnavailable, HealthResponse{Status: "degraded", DB: "unavailable", Features: features})
 		return
 	}
-	respondJSON(w, http.StatusOK, HealthResponse{Status: "ok", DB: "ok"})
+	respondJSON(w, http.StatusOK, HealthResponse{Status: "ok", DB: "ok", Features: features})
 }
 
 // handleCrawlRuns GET /api/crawl/runs

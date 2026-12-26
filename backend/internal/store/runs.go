@@ -114,6 +114,23 @@ WHERE source = $1
 	return nil
 }
 
+// PruneOldCrawlRuns deletes finished crawl run records older than olderThanDays.
+func (s *Store) PruneOldCrawlRuns(ctx context.Context, olderThanDays int) (int64, error) {
+	if olderThanDays <= 0 {
+		return 0, nil
+	}
+	const q = `
+DELETE FROM crawl_runs
+WHERE started_at < NOW() - make_interval(days => $1)
+  AND status <> 'running'
+`
+	cmd, err := s.pool.Exec(ctx, q, olderThanDays)
+	if err != nil {
+		return 0, fmt.Errorf("prune old crawl runs: %w", err)
+	}
+	return cmd.RowsAffected(), nil
+}
+
 // AdvisoryLock holds a dedicated pgx connection for a PostgreSQL session advisory lock.
 // Unlock is idempotent and concurrency-safe via sync.Once; if unlocking fails,
 // the underlying connection is closed before release to prevent pool poisoning.
