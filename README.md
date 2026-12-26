@@ -138,7 +138,7 @@ JML_API_URL=http://127.0.0.1:8080
 - **`JML_API_URL`**: `jml tui` sử dụng biến này (hoặc cờ `--api`) để kết nối tới `jml serve` qua HTTP REST; mặc định `http://127.0.0.1:<PORT>`.
 
 ### Tinh chỉnh Pipeline & Free-Tier CI (`.github/workflows/crawl.yml`)
-- Workflow crawl định kỳ hàng ngày trên GitHub Actions mặc định `max_pages=10`, `PIPELINE_WORKERS=2`, `LLM_TIMEOUT_SECONDS=90`, `PIPELINE_MAX_CONSECUTIVE_ERRORS=5`, và hỗ trợ 2 secret tùy chọn `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` (để trống sẽ tự dùng `LLM_BASE_URL` / `LLM_API_KEY`).
+- Workflow crawl định kỳ hàng ngày trên GitHub Actions mặc định `max_pages=5` (50 IT jobs/trang), `PIPELINE_WORKERS=2`, `LLM_TIMEOUT_SECONDS=90`, `PIPELINE_MAX_CONSECUTIVE_ERRORS=5`, và hỗ trợ 2 secret tùy chọn `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` (để trống sẽ tự dùng `LLM_BASE_URL` / `LLM_API_KEY`).
 - Nếu provider có giới hạn rate nghiêm ngặt, có thể đặt thêm `LLM_RPM_LIMIT` để tiết lưu request ổn định và tránh chạm circuit breaker.
 - **Kiểm tra DB chỉ đọc (`.github/workflows/db-inspect.yml`)**: Chạy thủ công qua `workflow_dispatch` (`mode`: `full|summary|errors|samples`, `sample_limit`: `1–50`) dùng `secrets.DATABASE_URL` bên trong giao dịch `BEGIN READ ONLY` + `SET LOCAL statement_timeout = '15s'` (tương thích cả Neon direct & pooled endpoint) để xem tổng quan pipeline, dung lượng bảng, lỗi trích xuất/crawl và mẫu metrics chuẩn hóa qua `gh run view --log` mà không xuất nguyên văn JD (`raw_payload`) hay secret.
 - Lưu ý: Trên repository công khai, log GitHub Actions có thể đọc công khai — workflow chỉ xuất số liệu tổng hợp và metrics chuẩn hóa đã lược bỏ nguyên văn JD.

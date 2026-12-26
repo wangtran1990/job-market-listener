@@ -244,3 +244,22 @@ M1 ───────┼──▶ Lane B (@go-specialist): M3 (4 crawlers + f
   - `gofmt`, `go vet ./...`, `go test -race -count=1 ./...` và `go build ./...` pass sạch (bao gồm tests cho circuit breaker, `ReleaseClaimedPosting`, decoupled `MarkExtracted`, config validation, crawler diagnostics, `vietnamworks` & `topdev` fallback/dedup, always-run maintenance).
   - `.github/workflows/crawl.yml` vượt qua kiểm tra cú pháp YAML và khớp chính xác tên biến môi trường của `internal/config`.
   - Đảm bảo ràng buộc `AGENTS.md`: không thêm bảng DB hay migration thừa, `internal/store` & `internal/llm` vẫn là leaf packages, duy nhất 1 interface `crawler.Source`, không rò rỉ secret.
+
+---
+
+## 9. Kế hoạch Phase 14: Crawler JSON Search API (100% IT Jobs) & `NormalizeCompany`
+
+- **Mục tiêu**: Khắc phục tình trạng `vietnamworks` crawl nhầm tin ngoài ngành IT và thiếu `posted_at`, đồng thời khôi phục `topdev` trên GitHub Actions runner bằng cách gọi trực tiếp JSON Search API (50 IT jobs/trang), và sửa lỗi `NormalizeCompany` làm mất từ khóa ngành (`"cong nghiep"`, `"phan mem"`).
+- **Các hạng mục triển khai**:
+  1. **Backend Crawler JSON Helpers & Adapters (`@go-specialist`)**:
+     - Bổ sung `FetchJSON`, `PostJSON`, `HTTPStatusError`, `StripHTML` trong `internal/crawler/crawler.go` (giữ nguyên SSRF `DialContext`, redirect guard và giới hạn 10 MiB, không bật browser fallback).
+     - Sửa `NormalizeCompany` chuyển sang phrase-level stripping để giữ nguyên `"cong nghiep"`, `"phan mem"`.
+     - Nâng cấp `vietnamworks` sang `POST https://ms.vietnamworks.com/job-search/v1.0/search` lọc `jobFunction parentId: 5` (0-based, `hitsPerPage: 50`, `approvedOn`→`posted_at`, bỏ qua tin ẩn danh, `ResolveURL` trên `webBaseURL`).
+     - Nâng cấp `topdev` sang `GET https://api.topdev.vn/td/v2/jobs/search/v2` (page-1 403/404 fallback `/td/v2/jobs`, 1-based `page_size=50`, polymorphic PHP JSON decoding, `DD-MM-YYYY` + relative `since`→`posted_at`, `ResolveURL` trên `webBaseURL`).
+     - Giữ nguyên `itviec` cho chế độ chạy cục bộ/self-hosted.
+  2. **CI Workflow & Tài liệu (`@fixer`)**:
+     - Cập nhật mặc định `max_pages` từ `10` → `5` trong `.github/workflows/crawl.yml` (và `README.md`) để khớp tốc độ 50 IT jobs/trang; đồng bộ `technical-design.md` (§8.6), `implementation-plan.md` (§9), `tracking.md`.
+- **Verification Gates Phase 14**:
+  - `gofmt`, `go vet ./...`, `go test -race -count=1 ./...` và `go build ./...` pass sạch (bao gồm fixture/unit tests cho `FetchJSON`/`PostJSON`, `NormalizeCompany`, `vietnamworks` IT filter/`approvedOn`, `topdev` polymorphic JSON & page-1 fallback).
+  - `.github/workflows/crawl.yml` hợp lệ YAML (`ruby -ryaml`).
+  - Tuân thủ đầy đủ `AGENTS.md` (6 bảng DB, leaf `store`/`llm`, 1 interface `crawler.Source`, không rò rỉ secret).

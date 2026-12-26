@@ -14,7 +14,7 @@ on:
       max_pages:
         description: 'Max pages per source'
         required: false
-        default: '10'
+        default: '5'
         type: string
 
 concurrency:
@@ -79,7 +79,7 @@ jobs:
           CRAWL_SOURCES: ${{ inputs.sources }}
           CRAWL_MAX_PAGES: ${{ inputs.max_pages }}
         run: |
-          MAX_PAGES="${CRAWL_MAX_PAGES:-10}"
+          MAX_PAGES="${CRAWL_MAX_PAGES:-5}"
           ARGS=(--max-pages "$MAX_PAGES")
           if [ -n "$CRAWL_SOURCES" ]; then
             ARGS+=(--source "$CRAWL_SOURCES")

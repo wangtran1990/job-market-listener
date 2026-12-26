@@ -373,3 +373,89 @@ func TestFetcherWithLoggerDiagnostics(t *testing.T) {
 		t.Errorf("log should emit host+path without query string, got:\n%s", out)
 	}
 }
+
+func TestFetcherJSONAndPostJSON(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/get", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("method = %s, want GET", r.Method)
+		}
+		if r.Header.Get("Accept") != "application/json" {
+			t.Errorf("Accept = %q, want application/json", r.Header.Get("Accept"))
+		}
+		if r.Header.Get("Origin") != "https://topdev.vn" {
+			t.Errorf("Origin = %q, want https://topdev.vn", r.Header.Get("Origin"))
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	mux.HandleFunc("/post", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		if r.Header.Get("Content-Type") != "application/json" {
+			t.Errorf("Content-Type = %q, want application/json", r.Header.Get("Content-Type"))
+		}
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"echo":"` + req["q"].(string) + `"}`))
+	})
+	mux.HandleFunc("/challenge", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("<html>Just a moment</html>"))
+	})
+	mux.HandleFunc("/notfound", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"missing"}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	browserCalled := false
+	f := NewFetcher(WithClient(srv.Client()), WithDelays(0, 0), WithLogger(logger))
+	f.browser.newBrowser = func() (*browserHandle, error) {
+		browserCalled = true
+		return nil, errors.New("should not launch browser for json")
+	}
+
+	gotGet, err := f.FetchJSON(context.Background(), srv.URL+"/get", map[string]string{"Origin": "https://topdev.vn"})
+	if err != nil || string(gotGet) != `{"ok":true}` {
+		t.Fatalf("FetchJSON = (%q, %v)", string(gotGet), err)
+	}
+
+	gotPost, err := f.PostJSON(context.Background(), srv.URL+"/post", []byte(`{"q":"it"}`), map[string]string{"Origin": "https://www.vietnamworks.com"})
+	if err != nil || string(gotPost) != `{"echo":"it"}` {
+		t.Fatalf("PostJSON = (%q, %v)", string(gotPost), err)
+	}
+
+	_, err = f.FetchJSON(context.Background(), srv.URL+"/challenge", nil)
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusForbidden || !statusErr.Challenge {
+		t.Fatalf("challenge err = %v, want HTTPStatusError(403, challenge=true)", err)
+	}
+	if browserCalled {
+		t.Fatal("doJSON must not invoke browser fallback")
+	}
+
+	_, err = f.FetchJSON(context.Background(), srv.URL+"/notfound", nil)
+	if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusNotFound || statusErr.Challenge {
+		t.Fatalf("404 err = %v, want HTTPStatusError(404, challenge=false)", err)
+	}
+
+	// SSRF protection must apply to FetchJSON / PostJSON with default transport.
+	ssrfFetcher := NewFetcher(WithDelays(0, 0))
+	if _, err := ssrfFetcher.FetchJSON(context.Background(), srv.URL+"/get", nil); err == nil || !strings.Contains(err.Error(), "ssrf blocked") {
+		t.Fatalf("expected ssrf blocked on FetchJSON, got: %v", err)
+	}
+	if _, err := ssrfFetcher.PostJSON(context.Background(), srv.URL+"/post", []byte(`{}`), nil); err == nil || !strings.Contains(err.Error(), "ssrf blocked") {
+		t.Fatalf("expected ssrf blocked on PostJSON, got: %v", err)
+	}
+
+	if !strings.Contains(logBuf.String(), "crawler json http error response") {
+		t.Errorf("expected WARN log from doJSON, got: %s", logBuf.String())
+	}
+}

@@ -113,12 +113,60 @@ func TestNormalizeCompany(t *testing.T) {
 			in:   "VNG Corporation - Vietnam",
 			want: "vng vietnam",
 		},
+		{
+			name: "preserves cong nghiep after cong ty co phan",
+			in:   "CÔNG TY CỔ PHẦN VẬT TƯ CÔNG NGHIỆP Á CHÂU",
+			want: "vat tu cong nghiep a chau",
+		},
+		{
+			name: "preserves phan mem after cong ty co phan",
+			in:   "Công Ty Cổ Phần Phần Mềm FPT",
+			want: "phan mem fpt",
+		},
+		{
+			name: "strips full vietnamese legal phrases",
+			in:   "Công ty Trách Nhiệm Hữu Hạn Một Thành Viên TM DV Ánh Dương",
+			want: "anh duong",
+		},
+		{
+			name: "strips joint stock phrase only when adjacent",
+			in:   "Vietnam Joint Stock Commercial Bank",
+			want: "vietnam commercial bank",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := NormalizeCompany(tc.in); got != tc.want {
 				t.Errorf("NormalizeCompany(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStripHTML(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "empty", in: "   ", want: ""},
+		{name: "plain text", in: "Build   Go\tservices", want: "Build Go services"},
+		{
+			name: "paragraphs breaks lists and entities",
+			in:   "<h3>Requirements</h3><p>Build &amp; scale<br/>Go &lt;1.27&gt; services</p><ul><li>PostgreSQL</li><li>Redis</li></ul><div>  Extra   spaces  </div>",
+			want: "Requirements\nBuild & scale\nGo <1.27> services\nPostgreSQL\nRedis\nExtra spaces",
+		},
+		{
+			name: "table rows and blank lines",
+			in:   "<table><tr><td>Role</td><td>Backend</td></tr></table><br><br><p>Apply now</p>",
+			want: "Role Backend\nApply now",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := StripHTML(tc.in); got != tc.want {
+				t.Errorf("StripHTML(%q) =\n%q\nwant:\n%q", tc.in, got, tc.want)
 			}
 		})
 	}

@@ -567,3 +567,18 @@ Bổ sung các cơ chế chống chịu lỗi, quan sát vận hành và sửa l
   - `runner.CrawlRunner` phân loại lượt crawl thu được `0` job dù không có exception thành trạng thái `partial` kèm `error_summary` chẩn đoán (`fetched 0 jobs (possible markup change or anti-bot block)`).
   - `vietnamworks`: khử trùng lặp xuyên trang theo `source_job_id` và dừng sớm khi gặp trang lặp/toàn bộ đã biết.
   - `topdev`: chuyển sang danh sách IT tổng quát (`/viec-lam/tim-kiem?page=N`, bỏ filter cố định `keyword=go`), bổ sung parser dự phòng (`__NEXT_DATA__` JSON và trích xuất link `/viec-lam/<slug>-<id>` không phụ thuộc CSS class) kèm khử trùng lặp xuyên trang.
+
+### 8.6. Nâng cấp Crawler JSON Search API & `NormalizeCompany` (Phase 14)
+Chuyển `vietnamworks` và `topdev` sang tiêu thụ trực tiếp JSON Search API công khai để đảm bảo 100% việc làm ngành IT/Telecom, đầy đủ trường `posted_at`/mô tả/kỹ năng/mức lương và miễn nhiễm với đổi HTML markup/Cloudflare trên GitHub Actions runner:
+- **`crawler.Fetcher` JSON helpers (`backend/internal/crawler/crawler.go`)**:
+  - Bổ sung `FetchJSON`, `PostJSON`, `HTTPStatusError` và `StripHTML`; tái sử dụng hoàn toàn `DialContext` chống SSRF DNS-rebinding, `CheckRedirect` (≤ 3 hop cùng host), rate limiter và giới hạn đọc 10 MiB (`io.LimitReader`) mà **không** kích hoạt browser fallback cho endpoint JSON.
+- **`vietnamworks` (`POST https://ms.vietnamworks.com/job-search/v1.0/search`)**:
+  - Lọc chặt theo nhóm ngành IT/Telecom (`jobFunction` `parentId: 5`), phân trang 0-based với `hitsPerPage: 50`, ánh xạ `approvedOn` sang `posted_at`, bỏ qua tin ẩn danh (`isAnonymous`), và chuẩn hóa URL tin gốc qua `ResolveURL` trên `webBaseURL` (`https://www.vietnamworks.com`).
+- **`topdev` (`GET https://api.topdev.vn/td/v2/jobs/search/v2`)**:
+  - Hỗ trợ fallback ở trang 1 sang `/td/v2/jobs` khi gặp HTTP `403`/`404`, phân trang 1-based với `page_size=50`, giải mã JSON đa hình từ backend PHP (mảng rỗng `[]` vs object/string), parse `DD-MM-YYYY` + chuỗi tương đối `since` sang `posted_at`, và chuẩn hóa URL qua `ResolveURL` trên `webBaseURL` (`https://topdev.vn`).
+- **`NormalizeCompany` phrase-level stripping**:
+  - Chuẩn hóa hậu tố/tiền tố pháp nhân theo cụm từ nguyên vẹn thay vì xóa từ đơn lẻ, bảo toàn các cụm từ mang nghĩa ngành nghề như `"cong nghiep"`, `"phan mem"`.
+- **`itviec`**:
+  - Giữ nguyên adapter hiện có cho các lượt chạy cục bộ/self-hosted (trên datacenter IP của GitHub Actions có thể gặp anti-bot và được phân loại `partial`).
+- **Free-Tier CI (`.github/workflows/crawl.yml`)**:
+  - Điều chỉnh mặc định `max_pages` từ `10` xuống `5` (50 IT jobs/trang → tối đa 250 IT jobs/nguồn ≈ 500 IT jobs/lượt) để tối ưu thời gian chạy và hạn mức token LLM hàng ngày; vẫn cho phép override qua `workflow_dispatch`.
