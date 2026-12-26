@@ -1,8 +1,10 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -18,18 +20,23 @@ import (
 
 // fakeLLMServer serves OpenAI-compatible /chat/completions and /embeddings for tests.
 type fakeLLMServer struct {
-	mu           sync.Mutex
-	srv          *httptest.Server
-	chatCalls    int
-	embedCalls   int
-	responses    []string
-	embedVecs    [][]float32
-	failChat     bool
-	failEmbed    bool
-	promptTok    int64
-	compTok      int64
-	chatDelay    time.Duration
-	lastUserBody string
+	mu              sync.Mutex
+	srv             *httptest.Server
+	chatCalls       int
+	embedCalls      int
+	responses       []string
+	embedVecs       [][]float32
+	failChat        bool
+	failChatStatus  int
+	failChatBody    string
+	failEmbed       bool
+	failEmbedStatus int
+	failEmbedBody   string
+	promptTok       int64
+	compTok         int64
+	chatDelay       time.Duration
+	embedDelay      time.Duration
+	lastUserBody    string
 }
 
 func newFakeLLMServer(t *testing.T) (*fakeLLMServer, *llm.Client) {
@@ -52,6 +59,8 @@ func newFakeLLMServer(t *testing.T) (*fakeLLMServer, *llm.Client) {
 			}
 			delay := f.chatDelay
 			fail := f.failChat
+			failStatus := f.failChatStatus
+			failBody := f.failChatBody
 			pt, ct := f.promptTok, f.compTok
 			var resp string
 			if len(f.responses) > 0 {
@@ -71,8 +80,14 @@ func newFakeLLMServer(t *testing.T) (*fakeLLMServer, *llm.Client) {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			if fail {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, `{"error":{"message":"chat boom","type":"invalid_request_error"}}`)
+				if failStatus == 0 {
+					failStatus = http.StatusBadRequest
+				}
+				if failBody == "" {
+					failBody = `{"error":{"message":"chat boom","type":"invalid_request_error"}}`
+				}
+				w.WriteHeader(failStatus)
+				_, _ = io.WriteString(w, failBody)
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -88,7 +103,10 @@ func newFakeLLMServer(t *testing.T) (*fakeLLMServer, *llm.Client) {
 		case "/embeddings":
 			f.mu.Lock()
 			f.embedCalls++
+			delay := f.embedDelay
 			fail := f.failEmbed
+			failStatus := f.failEmbedStatus
+			failBody := f.failEmbedBody
 			var vec []float32
 			if len(f.embedVecs) > 0 {
 				vec = f.embedVecs[0]
@@ -98,10 +116,23 @@ func newFakeLLMServer(t *testing.T) (*fakeLLMServer, *llm.Client) {
 			}
 			f.mu.Unlock()
 
+			if delay > 0 {
+				select {
+				case <-time.After(delay):
+				case <-r.Context().Done():
+					return
+				}
+			}
 			w.Header().Set("Content-Type", "application/json")
 			if fail {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, `{"error":{"message":"embed boom","type":"invalid_request_error"}}`)
+				if failStatus == 0 {
+					failStatus = http.StatusBadRequest
+				}
+				if failBody == "" {
+					failBody = `{"error":{"message":"embed boom","type":"invalid_request_error"}}`
+				}
+				w.WriteHeader(failStatus)
+				_, _ = io.WriteString(w, failBody)
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -129,6 +160,7 @@ type memStore struct {
 	failed        map[int64]int
 	dead          map[int64]bool
 	released      map[int64]int
+	releasedErrs  map[int64]string
 	recovered     int
 	canonicals    map[int64]store.CanonicalJob
 	dedupResults  map[int64]*int64
@@ -147,6 +179,7 @@ func newMemStore() *memStore {
 		failed:       map[int64]int{},
 		dead:         map[int64]bool{},
 		released:     map[int64]int{},
+		releasedErrs: map[int64]string{},
 		canonicals:   map[int64]store.CanonicalJob{},
 		dedupResults: map[int64]*int64{},
 		decisions:    map[[2]int64]store.DedupDecision{},
@@ -205,6 +238,19 @@ func (m *memStore) ops() storeOps {
 			}
 			return nil
 		},
+		releaseClaimedPosting: func(ctx context.Context, id int64, errMsg string) error {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			m.released[id]++
+			m.releasedErrs[id] = errMsg
+			if j, ok := m.postings[id]; ok && j.ExtractionStatus == "processing" {
+				j.ExtractionStatus = "pending"
+				msg := errMsg
+				j.ExtractionError = &msg
+				m.postings[id] = j
+			}
+			return nil
+		},
 		recoverStaleProcessing: func(ctx context.Context, olderThan time.Duration) (int64, error) {
 			m.mu.Lock()
 			defer m.mu.Unlock()
@@ -251,6 +297,7 @@ func (m *memStore) ops() storeOps {
 			defer m.mu.Unlock()
 			m.failed[id]++
 			if j, ok := m.postings[id]; ok {
+				j.ExtractionAttempts++
 				j.ExtractionError = &errMsg
 				if m.failed[id] >= maxAtt {
 					j.ExtractionStatus = "dead"
@@ -325,18 +372,19 @@ func (m *memStore) ops() storeOps {
 
 func newTestPipeline(ms *memStore, client *llm.Client, budget int64) *Pipeline {
 	p := &Pipeline{
-		ops:          ms.ops(),
-		llm:          client,
-		extractModel: "extract-m",
-		embedModel:   "embed-m",
-		dailyBudget:  budget,
-		usdToVND:     25500,
-		workerN:      defaultWorkerN,
-		version:      1,
-		loopInterval: 20 * time.Millisecond,
-		staleAfter:   defaultStaleAfter,
-		wakeCh:       make(chan struct{}, 1),
-		logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ops:                  ms.ops(),
+		llm:                  client,
+		extractModel:         "extract-m",
+		embedModel:           "embed-m",
+		dailyBudget:          budget,
+		usdToVND:             25500,
+		workerN:              defaultWorkerN,
+		maxConsecutiveErrors: defaultMaxConsecutiveErrors,
+		version:              1,
+		loopInterval:         20 * time.Millisecond,
+		staleAfter:           defaultStaleAfter,
+		wakeCh:               make(chan struct{}, 1),
+		logger:               slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	return p
 }
@@ -364,7 +412,8 @@ func TestPipelineBudgetStopsLLM(t *testing.T) {
 func TestPipelineThreeFailuresDead(t *testing.T) {
 	ms := newMemStore()
 	fl, client := newFakeLLMServer(t)
-	fl.failChat = true
+	// Per-posting malformed LLM responses (not provider errors) retry 3 times then go dead.
+	fl.responses = []string{"not json 1", "not json 2", "not json 3"}
 	p := newTestPipeline(ms, client, 1_000_000)
 	ms.AddPosting(store.JobPosting{ID: 1, Source: "x", SourceJobID: "1", RawTitle: "t", URL: "u", URLNorm: "u", ContentHash: "h", ExtractionStatus: "pending", DedupStatus: "pending"})
 
@@ -439,5 +488,246 @@ func TestPipelineSuccessPathSalaryAndBody(t *testing.T) {
 	// FindDedupCandidates received extracted city
 	if ms.lastDedupCity == nil || *ms.lastDedupCity != "Ho Chi Minh" {
 		t.Errorf("dedup city = %v, want Ho Chi Minh", ms.lastDedupCity)
+	}
+}
+
+func TestPipelineMarkExtractedPreservedWhenEmbedFails(t *testing.T) {
+	ms := newMemStore()
+	fl, client := newFakeLLMServer(t)
+	fl.failEmbed = true
+	fl.failEmbedStatus = http.StatusBadRequest
+	fl.failEmbedBody = `{"detail":"DEGRADED function cannot be invoked"}`
+	p := newTestPipeline(ms, client, 1_000_000).WithWorkers(1)
+	ms.AddPosting(store.JobPosting{
+		ID: 1, Source: "itviec", SourceJobID: "1", RawTitle: "Go Dev",
+		URL: "u", URLNorm: "u", ContentHash: "h", LastSeenAt: time.Now(),
+		ExtractionStatus: "pending", DedupStatus: "pending",
+	})
+
+	err := p.Run(context.Background())
+	if !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("Run err = %v, want ErrCircuitOpen", err)
+	}
+	// Extracted metrics MUST be preserved even though Embed() failed.
+	if ms.statusOf(1) != "done" {
+		t.Fatalf("extraction_status = %q, want done", ms.statusOf(1))
+	}
+	if ms.dedupStatusOf(1) != "pending" {
+		t.Fatalf("dedup_status = %q, want pending", ms.dedupStatusOf(1))
+	}
+	if _, ok := ms.extracted[1]; !ok {
+		t.Fatal("expected extracted metrics to be saved before Embed()")
+	}
+	if ms.dead[1] {
+		t.Fatal("posting must not be marked dead on embed failure")
+	}
+
+	// Once embed recovers, a second Run finishes dedup via Phase 2 WITHOUT re-running Chat().
+	fl.mu.Lock()
+	fl.failEmbed = false
+	chatBefore := fl.chatCalls
+	fl.mu.Unlock()
+
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("second Run: %v", err)
+	}
+	fl.mu.Lock()
+	chatAfter := fl.chatCalls
+	fl.mu.Unlock()
+	if chatAfter != chatBefore {
+		t.Errorf("Chat was called again on recovery run: before=%d after=%d", chatBefore, chatAfter)
+	}
+	if ms.dedupStatusOf(1) != "canonical_created" {
+		t.Errorf("dedup_status = %q, want canonical_created", ms.dedupStatusOf(1))
+	}
+}
+
+func TestPipelineCircuitBreakerDEGRADEDReleasesWithoutDead(t *testing.T) {
+	ms := newMemStore()
+	fl, client := newFakeLLMServer(t)
+	fl.failChat = true
+	fl.failChatStatus = http.StatusBadRequest
+	fl.failChatBody = `{"detail":"DEGRADED function cannot be invoked"}`
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	p := newTestPipeline(ms, client, 1_000_000).WithWorkers(2).WithLogger(logger)
+	for i := int64(1); i <= 6; i++ {
+		ms.AddPosting(store.JobPosting{
+			ID: i, Source: "x", SourceJobID: "s", RawTitle: "Go Dev",
+			URL: "u", URLNorm: "u", ContentHash: "h",
+			ExtractionStatus: "pending", DedupStatus: "pending",
+		})
+	}
+
+	err := p.Run(context.Background())
+	if !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("Run err = %v, want ErrCircuitOpen", err)
+	}
+	for i := int64(1); i <= 6; i++ {
+		if st := ms.statusOf(i); st != "pending" {
+			t.Errorf("posting %d status = %q, want pending (not dead or stuck processing)", i, st)
+		}
+		if ms.dead[i] {
+			t.Errorf("posting %d must not be dead", i)
+		}
+		if ms.failed[i] != 0 {
+			t.Errorf("posting %d extraction_attempts incremented (%d), want 0", i, ms.failed[i])
+		}
+	}
+	if !strings.Contains(logBuf.String(), "pipeline circuit breaker opened") {
+		t.Errorf("expected circuit breaker ERROR log, got: %s", logBuf.String())
+	}
+}
+
+func TestPipelineCircuitBreakerConsecutiveTimeouts(t *testing.T) {
+	ms := newMemStore()
+	// Slow server that triggers client timeout on every chat request.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(300 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	client := llm.New(srv.URL, "sk-test", 25*time.Millisecond)
+	p := newTestPipeline(ms, client, 1_000_000).
+		WithWorkers(1).
+		WithMaxConsecutiveErrors(2)
+
+	for i := int64(1); i <= 4; i++ {
+		ms.AddPosting(store.JobPosting{
+			ID: i, Source: "x", SourceJobID: "s", RawTitle: "Go Dev",
+			URL: "u", URLNorm: "u", ContentHash: "h",
+			ExtractionStatus: "pending", DedupStatus: "pending",
+		})
+	}
+
+	err := p.Run(context.Background())
+	if !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("Run err = %v, want ErrCircuitOpen after consecutive timeouts", err)
+	}
+	for i := int64(1); i <= 4; i++ {
+		if ms.dead[i] {
+			t.Errorf("posting %d should not be dead", i)
+		}
+		if st := ms.statusOf(i); st != "pending" {
+			t.Errorf("posting %d status = %q, want pending", i, st)
+		}
+	}
+}
+
+func TestPipelineFailLogsWarnWithFields(t *testing.T) {
+	ms := newMemStore()
+	fl, client := newFakeLLMServer(t)
+	fl.responses = []string{"not valid json"}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	p := newTestPipeline(ms, client, 1_000_000).WithWorkers(1).WithLogger(logger)
+	ms.AddPosting(store.JobPosting{
+		ID: 77, Source: "x", SourceJobID: "77", RawTitle: "t",
+		URL: "u", URLNorm: "u", ContentHash: "h",
+		ExtractionStatus: "pending", DedupStatus: "pending",
+	})
+
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	out := logBuf.String()
+	for _, want := range []string{"level=WARN", "posting_id=77", "stage=parse", "attempt=1", "error="} {
+		if !strings.Contains(out, want) {
+			t.Errorf("fail WARN log missing %q; got:\n%s", want, out)
+		}
+	}
+}
+
+func TestPipelineRunRecoversStaleAndRespectsOptions(t *testing.T) {
+	ms := newMemStore()
+	chatSrv, chatClient := newFakeLLMServer(t)
+	embedSrv, embedClient := newFakeLLMServer(t)
+
+	p := newTestPipeline(ms, chatClient, 1_000_000).
+		WithWorkers(6).
+		WithEmbedClient(embedClient)
+
+	if snap := p.Snapshot(); snap.WorkerCapacity != 6 {
+		t.Fatalf("WorkerCapacity = %d, want 6", snap.WorkerCapacity)
+	}
+
+	// Seed a stale 'processing' row; Pipeline.Run must call recoverStale and process it.
+	ms.AddPosting(store.JobPosting{
+		ID: 10, Source: "x", SourceJobID: "10", RawTitle: "Stale CLI Job",
+		URL: "u", URLNorm: "u", ContentHash: "h", LastSeenAt: time.Now(),
+		ExtractionStatus: "processing", DedupStatus: "pending",
+	})
+
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if ms.recovered == 0 {
+		t.Fatalf("expected recoverStale to be called in Pipeline.Run")
+	}
+	if ms.statusOf(10) != "done" || ms.dedupStatusOf(10) != "canonical_created" {
+		t.Fatalf("stale posting not processed: extraction=%q dedup=%q", ms.statusOf(10), ms.dedupStatusOf(10))
+	}
+	if chatSrv.chatCalls != 1 || chatSrv.embedCalls != 0 {
+		t.Errorf("chatSrv calls: chat=%d embed=%d, want 1/0", chatSrv.chatCalls, chatSrv.embedCalls)
+	}
+	if embedSrv.embedCalls != 1 || embedSrv.chatCalls != 0 {
+		t.Errorf("embedSrv calls: chat=%d embed=%d, want 0/1", embedSrv.chatCalls, embedSrv.embedCalls)
+	}
+}
+
+func TestPipelineTimeBudgetStopsClaimingCleanly(t *testing.T) {
+	ms := newMemStore()
+	fl, client := newFakeLLMServer(t)
+	p := newTestPipeline(ms, client, 1_000_000)
+	ms.AddPosting(store.JobPosting{
+		ID: 1, Source: "x", SourceJobID: "1", RawTitle: "t",
+		URL: "u", URLNorm: "u", ContentHash: "h",
+		ExtractionStatus: "pending", DedupStatus: "pending",
+	})
+
+	// Deadline within the 30s reserve must stop claiming before calling LLM.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := p.Run(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run err = %v, want context.DeadlineExceeded", err)
+	}
+	if fl.chatCalls != 0 {
+		t.Errorf("chatCalls = %d, want 0 when within deadline reserve", fl.chatCalls)
+	}
+	if ms.statusOf(1) != "pending" {
+		t.Errorf("status = %q, want pending", ms.statusOf(1))
+	}
+}
+
+func TestPipelineGenericHTTP400IncrementsAttemptsWithoutFastTrip(t *testing.T) {
+	ms := newMemStore()
+	fl, client := newFakeLLMServer(t)
+	fl.failChat = true
+	fl.failChatStatus = http.StatusBadRequest
+	fl.failChatBody = `{"error":{"message":"context length exceeded","type":"invalid_request_error"}}`
+
+	// Threshold 5 > maxAttempts (3), so a single oversized/bad posting fails 3 times and goes dead
+	// without fast-tripping the circuit breaker on the first generic 400.
+	p := newTestPipeline(ms, client, 1_000_000).WithWorkers(1).WithMaxConsecutiveErrors(5)
+	ms.AddPosting(store.JobPosting{
+		ID: 1, Source: "x", SourceJobID: "1", RawTitle: "Oversized JD",
+		URL: "u", URLNorm: "u", ContentHash: "h",
+		ExtractionStatus: "pending", DedupStatus: "pending",
+	})
+
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run err = %v, want nil (generic 400 should not fast-trip circuit)", err)
+	}
+	if ms.failed[1] != 3 {
+		t.Errorf("failed attempts = %d, want 3", ms.failed[1])
+	}
+	if ms.statusOf(1) != "dead" {
+		t.Errorf("status = %q, want dead after 3 attempts", ms.statusOf(1))
 	}
 }

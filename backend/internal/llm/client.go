@@ -8,10 +8,15 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+
+	"golang.org/x/time/rate"
 )
 
 const (
@@ -20,7 +25,91 @@ const (
 	maxRetryAfter       = 30 * time.Second
 	maxRetryAttempts    = 4
 	maxResponseBodySize = 8 << 20
+	maxErrorBodySize    = 64 << 10
+	maxErrorSnippetLen  = 256
 )
+
+// ErrEmbeddingDims indicates the provider returned fewer embedding dimensions than required.
+var ErrEmbeddingDims = errors.New("llm: embedding dimension mismatch")
+
+// APIError is a typed HTTP error returned by an LLM or embedding provider.
+type APIError struct {
+	StatusCode int
+	Message    string
+	Type       string
+}
+
+func (e *APIError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Message != "" {
+		if e.Type != "" {
+			return fmt.Sprintf("llm: HTTP %d: %s (type=%s)", e.StatusCode, e.Message, e.Type)
+		}
+		return fmt.Sprintf("llm: HTTP %d: %s", e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("llm: HTTP %d", e.StatusCode)
+}
+
+// IsNonRetryable returns true for configuration, auth, billing, missing-model,
+// degraded-function, or embedding dimension shortfall errors that will not resolve by retrying.
+func IsNonRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrEmbeddingDims) {
+		return true
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.StatusCode {
+		case http.StatusUnauthorized,
+			http.StatusPaymentRequired,
+			http.StatusForbidden,
+			http.StatusNotFound:
+			return true
+		}
+		if strings.Contains(strings.ToLower(apiErr.Message), "degraded function cannot be invoked") {
+			return true
+		}
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "degraded function cannot be invoked")
+}
+
+// IsProviderError returns true for HTTP API errors (4xx/5xx), client timeouts,
+// embedding dimension mismatches, and network/transport failures — distinguishing
+// provider outages or misconfiguration from malformed LLM JSON output.
+func IsProviderError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, ErrEmbeddingDims) {
+		return true
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	return false
+}
 
 // Usage tracks token consumption for a single call.
 type Usage struct {
@@ -37,6 +126,7 @@ type Client struct {
 	httpClient  *http.Client
 	baseBackoff time.Duration
 	embedDims   int
+	limiter     *rate.Limiter
 }
 
 // New constructs an OpenAI-compatible LLM client with pooled HTTP transport.
@@ -74,6 +164,20 @@ func (c *Client) WithEmbeddingDims(dims int) *Client {
 		c.embedDims = dims
 	} else {
 		c.embedDims = 0
+	}
+	return c
+}
+
+// WithRPMLimit configures a requests-per-minute rate limit shared across callers
+// of this client. A non-positive value disables rate limiting.
+func (c *Client) WithRPMLimit(rpm int) *Client {
+	if c == nil {
+		return nil
+	}
+	if rpm > 0 {
+		c.limiter = rate.NewLimiter(rate.Limit(float64(rpm)/60.0), 1)
+	} else {
+		c.limiter = nil
 	}
 	return c
 }
@@ -124,8 +228,9 @@ func (c *Client) Embed(ctx context.Context, model string, texts []string) ([][]f
 	var result embedResponse
 	usage, err := c.postJSON(ctx, "/embeddings", data, &result)
 	if err != nil && c.embedDims > 0 {
-		var se *statusError
-		if errors.As(err, &se) && se.status == http.StatusBadRequest {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest &&
+			!strings.Contains(strings.ToLower(apiErr.Message), "degraded function cannot be invoked") {
 			// Some OpenAI-compatible providers reject the optional "dimensions" field with HTTP 400;
 			// retry once without it and apply MRL truncation below.
 			fallbackData, merr := json.Marshal(embedRequest{Model: model, Input: texts})
@@ -144,7 +249,7 @@ func (c *Client) Embed(ctx context.Context, model string, texts []string) ([][]f
 		vec := d.Embedding
 		if c.embedDims > 0 {
 			if len(vec) < c.embedDims {
-				return nil, usage, fmt.Errorf("llm: embedding returned %d dims, expected %d", len(vec), c.embedDims)
+				return nil, usage, fmt.Errorf("%w: returned %d dims, expected %d", ErrEmbeddingDims, len(vec), c.embedDims)
 			}
 			if len(vec) > c.embedDims {
 				vec = truncateAndNormalize(vec, c.embedDims)
@@ -172,13 +277,13 @@ func truncateAndNormalize(vec []float32, dims int) []float32 {
 	return out
 }
 
-type statusError struct {
-	status int
-	err    error
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
-
-func (e *statusError) Error() string { return e.err.Error() }
-func (e *statusError) Unwrap() error { return e.err }
 
 func (c *Client) postJSON(ctx context.Context, path string, data []byte, v any) (Usage, error) {
 	resp, err := c.doWithRetry(ctx, path, data)
@@ -189,11 +294,14 @@ func (c *Client) postJSON(ctx context.Context, path string, data []byte, v any) 
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize))
 	if err != nil {
+		if ctx.Err() == nil && isTimeoutError(err) {
+			return Usage{}, fmt.Errorf("llm request timed out after %s: %w", c.httpClient.Timeout, err)
+		}
 		return Usage{}, fmt.Errorf("read response: %w", err)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return Usage{}, &statusError{status: resp.StatusCode, err: c.handleError(resp.StatusCode, raw)}
+		return Usage{}, c.handleError(resp.StatusCode, raw)
 	}
 
 	if err := json.Unmarshal(raw, v); err != nil {
@@ -210,6 +318,12 @@ func (c *Client) doWithRetry(ctx context.Context, path string, bodyBytes []byte)
 
 	var lastErr error
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
+		if c.limiter != nil {
+			if err := c.limiter.Wait(ctx); err != nil {
+				return nil, err
+			}
+		}
+
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(bodyBytes))
 		if err != nil {
 			return nil, fmt.Errorf("create request: %w", err)
@@ -219,10 +333,13 @@ func (c *Client) doWithRetry(ctx context.Context, path string, bodyBytes []byte)
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			if ctx.Err() != nil {
 				return nil, err
 			}
+			if isTimeoutError(err) {
+				return nil, fmt.Errorf("llm request timed out after %s: %w", c.httpClient.Timeout, err)
+			}
+			lastErr = err
 			if attempt < maxRetryAttempts {
 				if err := sleepCtx(ctx, backoff); err != nil {
 					return nil, err
@@ -234,9 +351,10 @@ func (c *Client) doWithRetry(ctx context.Context, path string, bodyBytes []byte)
 
 		switch resp.StatusCode {
 		case http.StatusTooManyRequests:
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
 			drainBody(resp.Body)
 			resp.Body.Close()
-			lastErr = fmt.Errorf("llm: rate limited (429), attempt %d/%d", attempt, maxRetryAttempts)
+			lastErr = c.handleError(resp.StatusCode, raw)
 			if attempt < maxRetryAttempts {
 				delay := retryAfter(resp.Header)
 				if delay <= 0 {
@@ -248,10 +366,11 @@ func (c *Client) doWithRetry(ctx context.Context, path string, bodyBytes []byte)
 				}
 			}
 			continue
-		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
 			drainBody(resp.Body)
 			resp.Body.Close()
-			lastErr = fmt.Errorf("llm: server error %d, attempt %d/%d", resp.StatusCode, attempt, maxRetryAttempts)
+			lastErr = c.handleError(resp.StatusCode, raw)
 			if attempt < maxRetryAttempts {
 				if err := sleepCtx(ctx, backoff); err != nil {
 					return nil, err
@@ -266,7 +385,7 @@ func (c *Client) doWithRetry(ctx context.Context, path string, bodyBytes []byte)
 			return resp, nil
 		}
 	}
-	return nil, lastErr
+	return nil, fmt.Errorf("llm: exhausted %d attempts: %w", maxRetryAttempts, lastErr)
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -283,8 +402,36 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (c *Client) handleError(status int, raw []byte) error {
-	// Never surface the api key; return a sanitized message.
+func (c *Client) redact(s string) string {
+	if c.apiKey != "" {
+		s = strings.ReplaceAll(s, c.apiKey, "[REDACTED]")
+	}
+	return s
+}
+
+func sanitizeErrText(s string, maxRunes int) string {
+	clean := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	clean = strings.TrimSpace(clean)
+	if maxRunes <= 0 {
+		return clean
+	}
+	r := []rune(clean)
+	if len(r) <= maxRunes {
+		return clean
+	}
+	return string(r[:maxRunes-1]) + "…"
+}
+
+func (c *Client) handleError(status int, raw []byte) *APIError {
+	// Never surface the api key; return a sanitized typed error.
 	var errResp struct {
 		Error struct {
 			Message string `json:"message"`
@@ -293,15 +440,43 @@ func (c *Client) handleError(status int, raw []byte) error {
 		} `json:"error"`
 	}
 	if json.Unmarshal(raw, &errResp) == nil && errResp.Error.Message != "" {
-		msg := errResp.Error.Message
-		errType := errResp.Error.Type
-		if c.apiKey != "" {
-			msg = strings.ReplaceAll(msg, c.apiKey, "[REDACTED]")
-			errType = strings.ReplaceAll(errType, c.apiKey, "[REDACTED]")
+		msg := sanitizeErrText(c.redact(errResp.Error.Message), maxErrorSnippetLen)
+		errType := sanitizeErrText(c.redact(errResp.Error.Type), 80)
+		return &APIError{
+			StatusCode: status,
+			Message:    msg,
+			Type:       errType,
 		}
-		return fmt.Errorf("llm: HTTP %d: %s (type=%s)", status, msg, errType)
 	}
-	return fmt.Errorf("llm: HTTP %d", status)
+	var genericErr struct {
+		Detail  string `json:"detail"`
+		Message string `json:"message"`
+		Title   string `json:"title"`
+		Type    string `json:"type"`
+	}
+	if json.Unmarshal(raw, &genericErr) == nil {
+		msg := strings.TrimSpace(genericErr.Detail)
+		if msg == "" {
+			msg = strings.TrimSpace(genericErr.Message)
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(genericErr.Title)
+		}
+		if msg != "" {
+			return &APIError{
+				StatusCode: status,
+				Message:    sanitizeErrText(c.redact(msg), maxErrorSnippetLen),
+				Type:       sanitizeErrText(c.redact(genericErr.Type), 80),
+			}
+		}
+	}
+	if snippet := sanitizeErrText(c.redact(string(raw)), maxErrorSnippetLen); snippet != "" {
+		return &APIError{
+			StatusCode: status,
+			Message:    snippet,
+		}
+	}
+	return &APIError{StatusCode: status}
 }
 
 func usageFrom(v any) Usage {

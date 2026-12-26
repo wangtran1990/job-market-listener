@@ -35,8 +35,9 @@ type CVMatchResult struct {
 
 // Matcher performs CV-to-JD retrieval and LLM-assisted scoring using concrete store and LLM client.
 type Matcher struct {
-	store *store.Store
-	llm   *llm.Client
+	store       *store.Store
+	llm         *llm.Client
+	embedClient *llm.Client
 
 	// unexported test seams for offline unit tests without live Postgres
 	matchCandidatesFn func(ctx context.Context, embedding []float32, f store.CVMatchFilter, limit int) ([]store.CVMatchCandidate, error)
@@ -46,6 +47,22 @@ type Matcher struct {
 // NewMatcher constructs a concrete CV Matcher.
 func NewMatcher(st *store.Store, llmClient *llm.Client) *Matcher {
 	return &Matcher{store: st, llm: llmClient}
+}
+
+// WithEmbedClient configures a dedicated LLM client for CV embedding requests.
+// When nil, the primary chat LLM client is used.
+func (m *Matcher) WithEmbedClient(c *llm.Client) *Matcher {
+	if m != nil {
+		m.embedClient = c
+	}
+	return m
+}
+
+func (m *Matcher) embedLLM() *llm.Client {
+	if m.embedClient != nil {
+		return m.embedClient
+	}
+	return m.llm
 }
 
 func (m *Matcher) matchCandidates(ctx context.Context, embedding []float32, f store.CVMatchFilter, limit int) ([]store.CVMatchCandidate, error) {
@@ -120,7 +137,7 @@ func (m *Matcher) MatchCV(ctx context.Context, cvText string, f store.CVMatchFil
 
 	go func() {
 		defer prepWG.Done()
-		vecs, usage, err := m.llm.Embed(prepCtx, embedModel, []string{cvText})
+		vecs, usage, err := m.embedLLM().Embed(prepCtx, embedModel, []string{cvText})
 		m.recordUsage(ctx, "cv_embed", embedModel, usage)
 		if err != nil {
 			embedErr = err

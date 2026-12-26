@@ -18,6 +18,7 @@
 - [x] Phase 10: Sửa lỗi thực tế (Embedding 1536 dims, API null slices/Web crashes, gỡ bỏ TopCV & sửa triệt để Bubble Tea TUI)
 - [x] Phase 11: Tối ưu giao diện Ops với tiến độ chi tiết thời gian thực (Web + TUI + Backend Telemetry)
 - [x] Phase 12: Triển khai Free-Tier Low-Storage & Cờ tính năng CV Matching
+- [x] Phase 13: Hardening Pipeline Resilience, Crawler Observability & Free-Tier CI
 
 ## Nhật ký hành động (Step-by-step Action Log)
 
@@ -74,3 +75,7 @@
 | 49 | Phase 12 | Frontend: đọc `features` từ `/api/healthz`, ẩn CV Match khi `cv_match=false` và ẩn nút trigger crawl khi `web_only=true` | `@ts-specialist` | `frontend/src/{api,app,components,features}/` | `[x]` Done |
 | 50 | Phase 12 | Docker & CI/CD: thêm `runtime-web` target trong `Dockerfile` (không Chromium/Poppler) và GitHub Actions workflow daily crawl `0 18 * * *` UTC (`workflow_dispatch`) | `@fixer` | `Dockerfile`, `.github/workflows/crawl.yml` | `[x]` Done |
 | 51 | Phase 12 | Verification & Audit (`go test -count=1`, `go vet`, `tsc --noEmit`, `vite build`, `AGENTS.md` compliance) & commit Phase 12 | `@reviewer`, `@fixer` | Review PASS (15/15 Go packages, `tsc`+`vite build` clean) & Phase 12 commit | `[x]` Done |
+| 52 | Phase 13 | Gói 1 — Pipeline Resilience, LLM/Config & Always-Run Maintenance (`MarkExtracted` trước `Embed`, circuit breaker + fast-fail + `ReleaseClaimedPosting`, 6 env vars tùy chọn, `cv.Matcher.WithEmbedClient`, always-run compaction/retention & stale recovery) | `@go-specialist` | `backend/internal/{config,llm,store,pipeline,cv}/`, `backend/cmd/jml/` | `[x]` Done |
+| 53 | Phase 13 | Gói 2 — Crawler Observability & Adapter Fixes (`Fetcher` warning diagnostics, 0-job `partial` classification, `vietnamworks` cross-page dedup, `topdev` general IT listing + fallback parsers) | `@go-specialist` | `backend/internal/crawler/{crawler.go,vietnamworks/,topdev/}`, `backend/internal/runner/` | `[x]` Done |
+| 54 | Phase 13 | Cập nhật CI workflow (`.github/workflows/crawl.yml` lên Actions v6, `max_pages=10`, pipeline/embedding env vars), `.env.example` & đồng bộ tài liệu (`technical-design.md`, `implementation-plan.md`, `README.md`, `tracking.md`) | `@fixer` | `.github/workflows/crawl.yml`, `.env.example`, `document/*.md`, `README.md` | `[x]` Done |
+| 55 | Phase 13 | Verification & Audit độc lập (`go test -race`, `go vet`, `go build`, YAML validation, `AGENTS.md` compliance) & commit Phase 13 | `@reviewer`, `@fixer` | Review **PASS** (16/16 Go packages `-race`, `gofmt`/`go vet`/`go build` clean, YAML valid, `AGENTS.md` PASS) & Phase 13 commit | `[x]` Done |

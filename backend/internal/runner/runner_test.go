@@ -1,10 +1,12 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -300,5 +302,92 @@ func TestCrawlRunnerSnapshotTelemetry(t *testing.T) {
 	finalSnap := r.Snapshot()
 	if finalSnap.Active || finalSnap.Stage != "idle" || finalSnap.LastFinishedAt == nil || finalSnap.CompletedSources != 2 {
 		t.Fatalf("unexpected final snapshot: %+v", finalSnap)
+	}
+}
+
+func TestCrawlRunnerZeroJobsMarkedPartialAndWarned(t *testing.T) {
+	lock := &testLock{}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	var gotStatus string
+	var gotSummary *string
+
+	r := New(nil, crawler.NewFetcher(crawler.WithDelays(0, 0)), nil, 0, logger)
+	r.tryLockFn = lock.tryLock
+	r.startRunFn = func(ctx context.Context, source string) (int64, error) { return 11, nil }
+	r.finishRunFn = func(ctx context.Context, runID int64, status string, fetched, new_, updated, skipped, failed int, errSummary *string) error {
+		gotStatus = status
+		gotSummary = errSummary
+		return nil
+	}
+	r.upsertFn = func(ctx context.Context, p store.JobPosting) (int64, bool, bool, error) { return 1, true, true, nil }
+	r.drainFn = func(ctx context.Context) error { return nil }
+	r.buildSrcFn = func(name string, f *crawler.Fetcher) crawler.Source {
+		return stubSource{
+			name: name,
+			crawl: func(ctx context.Context, emit func(crawler.RawJob) (bool, error)) error {
+				return nil
+			},
+		}
+	}
+
+	if err := r.Run(context.Background(), []string{"topdev"}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if gotStatus != "partial" {
+		t.Fatalf("status = %q, want partial", gotStatus)
+	}
+	if gotSummary == nil || *gotSummary != zeroJobsErrorSummary {
+		t.Fatalf("error_summary = %v, want %q", gotSummary, zeroJobsErrorSummary)
+	}
+	out := logBuf.String()
+	if !strings.Contains(out, "level=WARN") || !strings.Contains(out, "source crawl returned 0 jobs") {
+		t.Errorf("expected WARN log for 0 jobs, got:\n%s", out)
+	}
+	if !strings.Contains(out, "source crawl complete") || !strings.Contains(out, "error=") {
+		t.Errorf("expected error attribute in source crawl complete log, got:\n%s", out)
+	}
+}
+
+func TestCrawlRunnerLogsErrorOnFailure(t *testing.T) {
+	lock := &testLock{}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	var gotStatus string
+	var gotSummary *string
+
+	r := New(nil, crawler.NewFetcher(crawler.WithDelays(0, 0)), nil, 0, logger)
+	r.tryLockFn = lock.tryLock
+	r.startRunFn = func(ctx context.Context, source string) (int64, error) { return 12, nil }
+	r.finishRunFn = func(ctx context.Context, runID int64, status string, fetched, new_, updated, skipped, failed int, errSummary *string) error {
+		gotStatus = status
+		gotSummary = errSummary
+		return nil
+	}
+	r.upsertFn = func(ctx context.Context, p store.JobPosting) (int64, bool, bool, error) { return 1, true, true, nil }
+	r.drainFn = func(ctx context.Context) error { return nil }
+	r.buildSrcFn = func(name string, f *crawler.Fetcher) crawler.Source {
+		return stubSource{
+			name: name,
+			crawl: func(ctx context.Context, emit func(crawler.RawJob) (bool, error)) error {
+				return errors.New("fetch https://itviec.com/it-jobs?page=1: HTTP 403")
+			},
+		}
+	}
+
+	if err := r.Run(context.Background(), []string{"itviec"}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if gotStatus != "failed" {
+		t.Fatalf("status = %q, want failed", gotStatus)
+	}
+	if gotSummary == nil || !strings.Contains(*gotSummary, "HTTP 403") {
+		t.Fatalf("error_summary = %v, want HTTP 403", gotSummary)
+	}
+	out := logBuf.String()
+	if !strings.Contains(out, "source crawl complete") || !strings.Contains(out, "HTTP 403") {
+		t.Errorf("expected error detail in source crawl complete log, got:\n%s", out)
 	}
 }

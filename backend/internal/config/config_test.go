@@ -73,6 +73,24 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.CrawlRunRetentionDays != 90 {
 		t.Errorf("CrawlRunRetentionDays = %d, want 90", cfg.CrawlRunRetentionDays)
 	}
+	if cfg.PipelineWorkers != 4 {
+		t.Errorf("PipelineWorkers = %d, want 4", cfg.PipelineWorkers)
+	}
+	if cfg.LLMTimeoutSeconds != 60 {
+		t.Errorf("LLMTimeoutSeconds = %d, want 60", cfg.LLMTimeoutSeconds)
+	}
+	if cfg.LLMRPMLimit != 0 {
+		t.Errorf("LLMRPMLimit = %d, want 0", cfg.LLMRPMLimit)
+	}
+	if cfg.PipelineMaxConsecutiveErrors != 5 {
+		t.Errorf("PipelineMaxConsecutiveErrors = %d, want 5", cfg.PipelineMaxConsecutiveErrors)
+	}
+	if cfg.EmbeddingBaseURL != "https://openrouter.ai/api/v1" {
+		t.Errorf("EmbeddingBaseURL = %q, want fallback to LLM_BASE_URL", cfg.EmbeddingBaseURL)
+	}
+	if cfg.EmbeddingAPIKey != "sk-test-key" {
+		t.Errorf("EmbeddingAPIKey = %q, want fallback to LLM_API_KEY", cfg.EmbeddingAPIKey)
+	}
 }
 
 func TestLoad_Overrides(t *testing.T) {
@@ -91,6 +109,12 @@ func TestLoad_Overrides(t *testing.T) {
 	env["EMBEDDING_RETENTION_DAYS"] = "0"
 	env["DEDUP_DECISION_RETENTION_DAYS"] = "14"
 	env["CRAWL_RUN_RETENTION_DAYS"] = "45"
+	env["PIPELINE_WORKERS"] = "8"
+	env["LLM_TIMEOUT_SECONDS"] = "120"
+	env["LLM_RPM_LIMIT"] = "40"
+	env["PIPELINE_MAX_CONSECUTIVE_ERRORS"] = "0"
+	env["EMBEDDING_BASE_URL"] = "https://embed.example.com/v1/"
+	env["EMBEDDING_API_KEY"] = "sk-embed-key"
 
 	cfg, err := load(envLookup(env))
 	if err != nil {
@@ -100,7 +124,10 @@ func TestLoad_Overrides(t *testing.T) {
 		cfg.CrawlJitterMinutes != 0 || cfg.Port != 9090 || cfg.BindAddr != "0.0.0.0" ||
 		cfg.APIURL != "http://127.0.0.1:9090" || cfg.AdminToken != "secret-admin" ||
 		cfg.EnableCVMatch || !cfg.WebOnly || cfg.CompactAfterDedup ||
-		cfg.EmbeddingRetentionDays != 0 || cfg.DedupDecisionRetentionDays != 14 || cfg.CrawlRunRetentionDays != 45 {
+		cfg.EmbeddingRetentionDays != 0 || cfg.DedupDecisionRetentionDays != 14 || cfg.CrawlRunRetentionDays != 45 ||
+		cfg.PipelineWorkers != 8 || cfg.LLMTimeoutSeconds != 120 || cfg.LLMRPMLimit != 40 ||
+		cfg.PipelineMaxConsecutiveErrors != 0 || cfg.EmbeddingBaseURL != "https://embed.example.com/v1" ||
+		cfg.EmbeddingAPIKey != "sk-embed-key" {
 		t.Errorf("unexpected overrides: %+v", cfg)
 	}
 }
@@ -134,6 +161,9 @@ func TestLoad_ModeAwareLLMRequirements(t *testing.T) {
 		if !cfg.WebOnly || cfg.EnableCVMatch {
 			t.Fatalf("unexpected flags: web_only=%v enable_cv_match=%v", cfg.WebOnly, cfg.EnableCVMatch)
 		}
+		if cfg.EmbeddingBaseURL != "" || cfg.EmbeddingAPIKey != "" {
+			t.Fatalf("expected empty embedding fallback in web_only mode, got base=%q key=%q", cfg.EmbeddingBaseURL, cfg.EmbeddingAPIKey)
+		}
 	})
 
 	t.Run("web_only without cv_match still validates LLM_BASE_URL if set", func(t *testing.T) {
@@ -145,6 +175,18 @@ func TestLoad_ModeAwareLLMRequirements(t *testing.T) {
 		}))
 		if err == nil || !strings.Contains(err.Error(), "LLM_BASE_URL must be a valid http(s) URL") {
 			t.Fatalf("expected invalid LLM_BASE_URL error, got %v", err)
+		}
+	})
+
+	t.Run("web_only without cv_match still validates EMBEDDING_BASE_URL if set", func(t *testing.T) {
+		_, err := load(envLookup(map[string]string{
+			"DATABASE_URL":       "postgres://jml:jml@localhost:5432/jml",
+			"WEB_ONLY":           "true",
+			"ENABLE_CV_MATCH":    "false",
+			"EMBEDDING_BASE_URL": "ftp://bad",
+		}))
+		if err == nil || !strings.Contains(err.Error(), "EMBEDDING_BASE_URL must be a valid http(s) URL") {
+			t.Fatalf("expected invalid EMBEDDING_BASE_URL error, got %v", err)
 		}
 	})
 
@@ -195,6 +237,11 @@ func TestLoad_ValidationErrors(t *testing.T) {
 			wantErr: "LLM_BASE_URL must be a valid http(s) URL",
 		},
 		{
+			name:    "invalid EMBEDDING_BASE_URL",
+			mutate:  func(m map[string]string) { m["EMBEDDING_BASE_URL"] = "not-a-url" },
+			wantErr: "EMBEDDING_BASE_URL must be a valid http(s) URL",
+		},
+		{
 			name:    "wrong EMBEDDING_DIMS",
 			mutate:  func(m map[string]string) { m["EMBEDDING_DIMS"] = "3072" },
 			wantErr: "EMBEDDING_DIMS must be 1536",
@@ -203,6 +250,36 @@ func TestLoad_ValidationErrors(t *testing.T) {
 			name:    "non-int EMBEDDING_DIMS",
 			mutate:  func(m map[string]string) { m["EMBEDDING_DIMS"] = "abc" },
 			wantErr: "EMBEDDING_DIMS must be an integer",
+		},
+		{
+			name:    "PIPELINE_WORKERS too low",
+			mutate:  func(m map[string]string) { m["PIPELINE_WORKERS"] = "0" },
+			wantErr: "PIPELINE_WORKERS must be between 1 and 32",
+		},
+		{
+			name:    "PIPELINE_WORKERS too high",
+			mutate:  func(m map[string]string) { m["PIPELINE_WORKERS"] = "33" },
+			wantErr: "PIPELINE_WORKERS must be between 1 and 32",
+		},
+		{
+			name:    "LLM_TIMEOUT_SECONDS too low",
+			mutate:  func(m map[string]string) { m["LLM_TIMEOUT_SECONDS"] = "4" },
+			wantErr: "LLM_TIMEOUT_SECONDS must be between 5 and 600",
+		},
+		{
+			name:    "LLM_TIMEOUT_SECONDS too high",
+			mutate:  func(m map[string]string) { m["LLM_TIMEOUT_SECONDS"] = "601" },
+			wantErr: "LLM_TIMEOUT_SECONDS must be between 5 and 600",
+		},
+		{
+			name:    "negative LLM_RPM_LIMIT",
+			mutate:  func(m map[string]string) { m["LLM_RPM_LIMIT"] = "-1" },
+			wantErr: "LLM_RPM_LIMIT must be non-negative",
+		},
+		{
+			name:    "negative PIPELINE_MAX_CONSECUTIVE_ERRORS",
+			mutate:  func(m map[string]string) { m["PIPELINE_MAX_CONSECUTIVE_ERRORS"] = "-1" },
+			wantErr: "PIPELINE_MAX_CONSECUTIVE_ERRORS must be non-negative",
 		},
 		{
 			name:    "zero token budget",

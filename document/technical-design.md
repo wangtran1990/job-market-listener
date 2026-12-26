@@ -546,3 +546,24 @@ Sau mỗi chu kỳ crawl + dedup (trong `runner` / CLI), thực thi chuỗi truy
 1. **Compact finalized postings** (khi `COMPACT_AFTER_DEDUP=true`): đặt `raw_payload = NULL` và `extracted_metrics = NULL` cho các `job_postings` đã `extraction_status = 'done'` và đã được gán `canonical_job_id IS NOT NULL` (vẫn giữ `content_hash`, `source_job_id`, `source_url`, `first_seen_at`, `last_seen_at` để chặn crawl/extract trùng lặp).
 2. **Prune stale embeddings** (khi `!ENABLE_CV_MATCH` và `EMBEDDING_RETENTION_DAYS > 0`): đặt `embedding = NULL` trên `canonical_jobs` có `COALESCE(posted_at, first_seen_at) < NOW() - make_interval(days => $1)` để thu hồi dung lượng vector sau khi qua cửa sổ dedup xuyên sàn.
 3. **Prune operational logs**: xóa `dedup_decisions` cũ hơn `DEDUP_DECISION_RETENTION_DAYS` và `crawl_runs` cũ hơn `CRAWL_RUN_RETENTION_DAYS`.
+
+### 8.5. Hardening Pipeline Resilience, Observability & Crawler Reliability (Phase 13)
+Bổ sung các cơ chế chống chịu lỗi, quan sát vận hành và sửa lỗi thu thập thực tế cho cả chế độ self-host và Free-Tier CI (không thêm bảng hay migration mới):
+- **Tách `MarkExtracted` trước bước `Embed`**: Sau khi trích xuất metrics thành công từ LLM, pipeline ghi nhận kết quả qua `MarkExtracted` trước khi gọi `Embed`. Nếu bước `Embed` gặp lỗi hoặc timeout, bản ghi đã lưu `extracted_metrics` và sẽ được nối tiếp ở vòng `drainPendingDedup` sau mà không gọi trùng LLM extraction.
+- **Circuit Breaker & Fast-Fail trên lỗi provider không thể retry**:
+  - `llm.Client` phân loại lỗi provider không thể retry (HTTP `401`/`402`/`403`/`404` như sai API key, hết credit, sai tên model) và hỗ trợ rate limit phía client (`LLM_RPM_LIMIT`) cùng timeout tùy chỉnh (`LLM_TIMEOUT_SECONDS`).
+  - Trong `pipeline`, khi gặp lỗi không thể retry hoặc vượt ngưỡng lỗi liên tiếp `PIPELINE_MAX_CONSECUTIVE_ERRORS`, circuit breaker ngắt sớm lượt chạy hiện tại; các bản ghi đang claim được trả về `pending` qua `store.ReleaseClaimedPosting` (ghi `extraction_error` để chẩn đoán nhưng **không** tăng `extraction_attempts` nên không đốt bản ghi thành `dead`).
+- **Biến môi trường tùy chọn mới (`backend/internal/config/config.go`)**:
+  - `PIPELINE_WORKERS` (mặc định `4`, hợp lệ `1–32`): số worker trích xuất/dedup chạy song song.
+  - `LLM_TIMEOUT_SECONDS` (mặc định `60`, hợp lệ `5–600`): timeout HTTP cho mỗi request LLM/Embedding.
+  - `LLM_RPM_LIMIT` (mặc định `0`, không giới hạn): giới hạn requests/phút phía client cho LLM/Embedding.
+  - `PIPELINE_MAX_CONSECUTIVE_ERRORS` (mặc định `5`, `0` để tắt): số lỗi liên tiếp kích hoạt circuit breaker của một lượt chạy.
+  - `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY` (tùy chọn): cho phép tách endpoint/API key riêng cho Embedding; bỏ trống sẽ tự động kế thừa `LLM_BASE_URL` / `LLM_API_KEY`.
+- **Always-Run Post-Crawl Maintenance & Stale Recovery**:
+  - Trong `jml crawl`, tác vụ compaction/retention (`runPostCrawlMaintenance`) luôn chạy trong context mới có timeout riêng (`2m`) ngay cả khi lượt crawl/pipeline bị timeout hoặc ngắt circuit (chỉ bỏ qua nếu process nhận `SIGINT`/`SIGTERM`).
+  - `RunDrain` chủ động chạy `RecoverStaleProcessing` để thu hồi các tin bị kẹt ở trạng thái `processing` từ lần chạy trước bị ngắt đột ngột.
+- **Crawler Diagnostics, 0-Job `partial` & Sửa lỗi Adapter**:
+  - `crawler.Fetcher` bổ sung `WithLogger` ghi log cảnh báo khi gặp HTTP `>= 400`, anti-bot challenge, lỗi khởi tạo/chạy browser fallback hoặc HTML trả về bất thường (`< 512` bytes hoặc còn dấu hiệu challenge).
+  - `runner.CrawlRunner` phân loại lượt crawl thu được `0` job dù không có exception thành trạng thái `partial` kèm `error_summary` chẩn đoán (`fetched 0 jobs (possible markup change or anti-bot block)`).
+  - `vietnamworks`: khử trùng lặp xuyên trang theo `source_job_id` và dừng sớm khi gặp trang lặp/toàn bộ đã biết.
+  - `topdev`: chuyển sang danh sách IT tổng quát (`/viec-lam/tim-kiem?page=N`, bỏ filter cố định `keyword=go`), bổ sung parser dự phòng (`__NEXT_DATA__` JSON và trích xuất link `/viec-lam/<slug>-<id>` không phụ thuộc CSS class) kèm khử trùng lặp xuyên trang.
