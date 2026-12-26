@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -105,7 +106,7 @@ func TestPipelineTier3CacheHit(t *testing.T) {
 	}
 }
 
-func TestPipelineEmbedBudgetReleasesToPending(t *testing.T) {
+func TestPipelineEmbedBudgetPreservesExtracted(t *testing.T) {
 	ms := newMemStore()
 	ms.tokensUsed = 995 // budget - 5
 	fl, client := newFakeLLMServer(t)
@@ -120,12 +121,12 @@ func TestPipelineEmbedBudgetReleasesToPending(t *testing.T) {
 	if fl.embedCalls != 0 {
 		t.Fatalf("embedCalls = %d, want 0 (budget exhausted after extract)", fl.embedCalls)
 	}
-	// Must be released back to pending instead of stuck in 'processing'!
-	if ms.statusOf(1) != "pending" {
-		t.Fatalf("status = %q, want pending (released on budget stop)", ms.statusOf(1))
+	// Extracted metrics are preserved so the next run resumes at dedup without re-extracting.
+	if ms.statusOf(1) != "done" || ms.dedupStatusOf(1) != "pending" {
+		t.Fatalf("status=%q dedup=%q, want done/pending", ms.statusOf(1), ms.dedupStatusOf(1))
 	}
-	if ms.released[1] != 1 {
-		t.Fatalf("released count = %d, want 1", ms.released[1])
+	if _, ok := ms.extracted[1]; !ok {
+		t.Fatalf("expected extracted metrics preserved when budget stops before embed")
 	}
 }
 
@@ -312,21 +313,23 @@ func TestPipelineDrainPendingDedupConcurrentSerialized(t *testing.T) {
 	}
 }
 
-func TestPipelineEmbedFailureDoesNotMarkDone(t *testing.T) {
+func TestPipelineEmbedFailurePreservesExtractedAndTripsCircuit(t *testing.T) {
 	ms := newMemStore()
 	fl, client := newFakeLLMServer(t)
 	fl.failEmbed = true
+	fl.failEmbedStatus = http.StatusUnauthorized
 	p := newTestPipeline(ms, client, 1_000_000)
 	seedPending(ms, 1)
 
-	if err := p.Run(context.Background()); err != nil {
-		t.Fatalf("Run: %v", err)
+	err := p.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), ErrCircuitOpen.Error()) {
+		t.Fatalf("Run err = %v, want ErrCircuitOpen", err)
 	}
-	if ms.statusOf(1) != "dead" {
-		t.Fatalf("status = %q, want dead after embed failures", ms.statusOf(1))
+	if ms.statusOf(1) != "done" || ms.dedupStatusOf(1) != "pending" {
+		t.Fatalf("status=%q dedup=%q, want done/pending when embed fails", ms.statusOf(1), ms.dedupStatusOf(1))
 	}
-	if len(ms.extracted) != 0 {
-		t.Fatalf("extracted map has %d entries, want 0 when embed fails", len(ms.extracted))
+	if len(ms.extracted) != 1 {
+		t.Fatalf("extracted map has %d entries, want 1 (metrics saved before embed)", len(ms.extracted))
 	}
 }
 
@@ -430,7 +433,7 @@ func TestPipelineSnapshotTelemetryLifecycle(t *testing.T) {
 
 	// 2. Failure path updates SessionFailed and sanitizes LastError.
 	fl.chatDelay = 0
-	fl.failChat = true
+	fl.responses = []string{"bad\njson", "bad\njson", "bad\njson"}
 	ms.AddPosting(store.JobPosting{
 		ID: 2, Source: "itviec", SourceJobID: "s-2", RawTitle: "Broken Job",
 		URL: "u2", URLNorm: "u2", ContentHash: "h2", LastSeenAt: time.Now(),

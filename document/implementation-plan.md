@@ -224,3 +224,23 @@ M1 ───────┼──▶ Lane B (@go-specialist): M3 (4 crawlers + f
   - Frontend `npx tsc --noEmit` và `npm run build` pass sạch.
   - Build Docker target `runtime-web` thành công, không chứa Chromium/Poppler; YAML workflow hợp lệ.
   - Kiểm tra ràng buộc `AGENTS.md`: vẫn đúng 6 bảng DB, `internal/store` & `internal/llm` là leaf packages, duy nhất 1 interface `crawler.Source`, không rò rỉ secret.
+
+---
+
+## 8. Kế hoạch Phase 13: Hardening Pipeline Resilience & Crawler Observability
+
+- **Mục tiêu**: Nâng cao khả năng chống chịu lỗi LLM/Embedding cho pipeline chạy tự động (đặc biệt trên Free-Tier CI), tăng khả năng chẩn đoán crawler khi gặp anti-bot/đổi markup, sửa lỗi phân trang/parser ở `vietnamworks` & `topdev`, và cập nhật GitHub Actions workflow sang Node 24 native.
+- **Các hạng mục triển khai**:
+  1. **Gói 1 — Pipeline Resilience, LLM/Config & Maintenance (`@go-specialist`)**:
+     - Tách bước lưu `MarkExtracted` trước khi gọi `Embed` để tránh gọi trùng LLM extraction khi embedding thất bại.
+     - Thêm `store.ReleaseClaimedPosting` và cơ chế circuit breaker + fast-fail cho lỗi provider không thể retry (trả về `pending` mà không tăng `extraction_attempts` thành `dead`).
+     - Thêm 6 biến cấu hình tùy chọn (`PIPELINE_WORKERS`, `LLM_TIMEOUT_SECONDS`, `LLM_RPM_LIMIT`, `PIPELINE_MAX_CONSECUTIVE_ERRORS`, `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`) trong `internal/config` và nối với `llm.Client`, `pipeline`, `cmd/jml`.
+     - Đảm bảo post-crawl maintenance luôn chạy bằng context giới hạn riêng trong `jml crawl` và `RecoverStaleProcessing` trong `RunDrain`.
+  2. **Gói 2 — Crawler Observability, Adapter Fixes & Free-Tier CI (`@go-specialist`, `@fixer`)**:
+     - Thêm structured warning diagnostics trong `crawler.Fetcher` (`WithLogger`) và phân loại lượt crawl `0` job thành `partial` kèm `error_summary` trong `runner`.
+     - Sửa `vietnamworks` (khử trùng lặp xuyên trang, dừng sớm khi trang lặp/toàn bộ đã biết) và `topdev` (chuyển sang listing IT tổng quát bỏ `keyword=go`, thêm fallback `__NEXT_DATA__` và anchor `/viec-lam/<slug>-<id>`, khử trùng lặp xuyên trang).
+     - Cập nhật `.github/workflows/crawl.yml` (`actions/checkout@v6`, `actions/setup-go@v6`, `max_pages` mặc định `10`, thêm env vars tuning/embedding), `.env.example` và đồng bộ tài liệu dự án (`technical-design.md`, `implementation-plan.md`, `README.md`, `tracking.md`).
+- **Verification Gates Phase 13**:
+  - `gofmt`, `go vet ./...`, `go test -race -count=1 ./...` và `go build ./...` pass sạch (bao gồm tests cho circuit breaker, `ReleaseClaimedPosting`, decoupled `MarkExtracted`, config validation, crawler diagnostics, `vietnamworks` & `topdev` fallback/dedup, always-run maintenance).
+  - `.github/workflows/crawl.yml` vượt qua kiểm tra cú pháp YAML và khớp chính xác tên biến môi trường của `internal/config`.
+  - Đảm bảo ràng buộc `AGENTS.md`: không thêm bảng DB hay migration thừa, `internal/store` & `internal/llm` vẫn là leaf packages, duy nhất 1 interface `crawler.Source`, không rò rỉ secret.

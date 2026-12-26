@@ -26,6 +26,8 @@ const (
 	defaultBatch = 20
 	// defaultWorkerN is the pipeline worker pool size.
 	defaultWorkerN = 4
+	// defaultMaxConsecutiveErrors is the consecutive provider error threshold that opens the circuit breaker.
+	defaultMaxConsecutiveErrors = 5
 	// defaultLoopInterval is how often RunLoop polls when idle.
 	defaultLoopInterval = 1 * time.Minute
 	// startupStaleAfter is the shorter age threshold used on startup to quickly recover
@@ -33,15 +35,22 @@ const (
 	startupStaleAfter = 5 * time.Minute
 	// defaultStaleAfter is the age after which a 'processing' posting is recovered periodically.
 	defaultStaleAfter = 15 * time.Minute
-	// releaseTimeout bounds ReleaseToPending on shutdown/budget-stop.
+	// releaseTimeout bounds ReleaseToPending/ReleaseClaimedPosting on shutdown/circuit-trip.
 	releaseTimeout = 5 * time.Second
+	// drainDeadlineReserve stops claiming new batches when remaining context deadline is within this reserve.
+	drainDeadlineReserve = 30 * time.Second
 )
+
+// ErrCircuitOpen is returned by Pipeline.Run when the circuit breaker trips due to
+// a non-retryable provider/configuration error or repeated consecutive provider errors.
+var ErrCircuitOpen = errors.New("pipeline circuit breaker open")
 
 // storeOps holds function seams used in unit tests without live Postgres.
 // In production, every field delegates directly to *store.Store.
 type storeOps struct {
 	claimPendingExtraction func(ctx context.Context, limit int) ([]store.JobPosting, error)
 	releaseToPending       func(ctx context.Context, id int64) error
+	releaseClaimedPosting  func(ctx context.Context, id int64, errMsg string) error
 	recoverStaleProcessing func(ctx context.Context, olderThan time.Duration) (int64, error)
 	listPendingDedup       func(ctx context.Context, limit int) ([]store.JobPosting, error)
 	markExtracted          func(ctx context.Context, id int64, metrics store.ExtractedMetrics, version int) error
@@ -60,6 +69,7 @@ func opsFromStore(st *store.Store) storeOps {
 	return storeOps{
 		claimPendingExtraction: st.ClaimPendingExtraction,
 		releaseToPending:       st.ReleaseToPending,
+		releaseClaimedPosting:  st.ReleaseClaimedPosting,
 		recoverStaleProcessing: st.RecoverStaleProcessing,
 		listPendingDedup:       st.ListPendingDedup,
 		markExtracted:          st.MarkExtracted,
@@ -73,6 +83,114 @@ func opsFromStore(st *store.Store) storeOps {
 		tokensUsedToday:        st.TokensUsedToday,
 		recordLLMUsage:         st.RecordLLMUsage,
 	}
+}
+
+// runCircuit tracks consecutive provider errors and trips fast on non-retryable errors
+// or repeated provider outages across concurrent pipeline workers.
+type runCircuit struct {
+	mu                   sync.Mutex
+	maxConsecutiveErrors int
+	consecutiveErrors    int
+	open                 bool
+	tripErr              error
+	cancel               context.CancelFunc
+	logger               *slog.Logger
+}
+
+func newRunCircuit(maxConsec int, cancel context.CancelFunc, logger *slog.Logger) *runCircuit {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &runCircuit{
+		maxConsecutiveErrors: maxConsec,
+		cancel:               cancel,
+		logger:               logger,
+	}
+}
+
+func (c *runCircuit) recordSuccess() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.consecutiveErrors = 0
+	c.mu.Unlock()
+}
+
+func (c *runCircuit) isOpen() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.open
+}
+
+func (c *runCircuit) err() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tripErr
+}
+
+func (c *runCircuit) setCancel(cancel context.CancelFunc) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.cancel = cancel
+	alreadyOpen := c.open
+	c.mu.Unlock()
+	if alreadyOpen && cancel != nil {
+		cancel()
+	}
+}
+
+func (c *runCircuit) recordError(stage string, postingID int64, err error) (bool, error) {
+	if c == nil || c.maxConsecutiveErrors <= 0 || err == nil {
+		return false, nil
+	}
+	nonRetryable := llm.IsNonRetryable(err)
+	if !nonRetryable && !llm.IsProviderError(err) {
+		return false, nil
+	}
+
+	c.mu.Lock()
+	if c.open {
+		openErr := c.tripErr
+		c.mu.Unlock()
+		return true, openErr
+	}
+	c.consecutiveErrors++
+	if !nonRetryable && c.consecutiveErrors < c.maxConsecutiveErrors {
+		c.mu.Unlock()
+		return false, nil
+	}
+	c.open = true
+	c.tripErr = fmt.Errorf("%w: %v", ErrCircuitOpen, err)
+	openErr := c.tripErr
+	consec := c.consecutiveErrors
+	cancel := c.cancel
+	c.mu.Unlock()
+
+	reason := "consecutive provider errors reached threshold"
+	if nonRetryable {
+		reason = "non-retryable provider or configuration error"
+	}
+	c.logger.Error("pipeline circuit breaker opened; stopping drain",
+		"reason", reason,
+		"stage", stage,
+		"posting_id", postingID,
+		"consecutive_errors", consec,
+		"threshold", c.maxConsecutiveErrors,
+		"error", err,
+	)
+	if cancel != nil {
+		cancel()
+	}
+	return true, openErr
 }
 
 // ActiveWorker describes a single posting currently being processed by a pipeline worker.
@@ -98,23 +216,25 @@ type RuntimeSnapshot struct {
 	LastErrorAt      *time.Time
 }
 
-// Pipeline drives extract → validate → embed → dedup for pending postings.
+// Pipeline drives extract → validate → save → embed → dedup for pending postings.
 type Pipeline struct {
-	store        *store.Store
-	ops          storeOps
-	llm          *llm.Client
-	extractModel string
-	embedModel   string
-	dailyBudget  int64
-	usdToVND     int64
-	workerN      int
-	version      int
-	loopInterval time.Duration
-	staleAfter   time.Duration
-	wakeCh       chan struct{}
-	dedupMu      sync.Mutex
-	runMu        sync.Mutex
-	logger       *slog.Logger
+	store                *store.Store
+	ops                  storeOps
+	llm                  *llm.Client
+	embedLLM             *llm.Client
+	extractModel         string
+	embedModel           string
+	dailyBudget          int64
+	usdToVND             int64
+	workerN              int
+	maxConsecutiveErrors int
+	version              int
+	loopInterval         time.Duration
+	staleAfter           time.Duration
+	wakeCh               chan struct{}
+	dedupMu              sync.Mutex
+	runMu                sync.Mutex
+	logger               *slog.Logger
 
 	progMu           sync.RWMutex
 	active           bool
@@ -134,22 +254,56 @@ func New(st *store.Store, llmClient *llm.Client, extractModel, embedModel string
 		panic("pipeline: store and llm are required")
 	}
 	return &Pipeline{
-		store:        st,
-		ops:          opsFromStore(st),
-		llm:          llmClient,
-		extractModel: extractModel,
-		embedModel:   embedModel,
-		dailyBudget:  dailyBudget,
-		usdToVND:     usdToVND,
-		workerN:      defaultWorkerN,
-		version:      1,
-		loopInterval: defaultLoopInterval,
-		staleAfter:   defaultStaleAfter,
-		wakeCh:       make(chan struct{}, 1),
-		logger:       slog.Default(),
-		stage:        "idle",
-		workers:      make(map[int64]ActiveWorker),
+		store:                st,
+		ops:                  opsFromStore(st),
+		llm:                  llmClient,
+		extractModel:         extractModel,
+		embedModel:           embedModel,
+		dailyBudget:          dailyBudget,
+		usdToVND:             usdToVND,
+		workerN:              defaultWorkerN,
+		maxConsecutiveErrors: defaultMaxConsecutiveErrors,
+		version:              1,
+		loopInterval:         defaultLoopInterval,
+		staleAfter:           defaultStaleAfter,
+		wakeCh:               make(chan struct{}, 1),
+		logger:               slog.Default(),
+		stage:                "idle",
+		workers:              make(map[int64]ActiveWorker),
 	}
+}
+
+// WithWorkers overrides the worker pool concurrency when n > 0.
+func (p *Pipeline) WithWorkers(n int) *Pipeline {
+	if p != nil && n > 0 {
+		p.workerN = n
+	}
+	return p
+}
+
+// WithEmbedClient configures a dedicated LLM client for embedding requests.
+// When nil, the primary chat LLM client is used.
+func (p *Pipeline) WithEmbedClient(c *llm.Client) *Pipeline {
+	if p != nil {
+		p.embedLLM = c
+	}
+	return p
+}
+
+// WithMaxConsecutiveErrors configures the circuit breaker threshold.
+// Setting n == 0 disables the circuit breaker.
+func (p *Pipeline) WithMaxConsecutiveErrors(n int) *Pipeline {
+	if p != nil && n >= 0 {
+		p.maxConsecutiveErrors = n
+	}
+	return p
+}
+
+func (p *Pipeline) embedClient() *llm.Client {
+	if p.embedLLM != nil {
+		return p.embedLLM
+	}
+	return p.llm
 }
 
 // Snapshot returns a concurrency-safe runtime telemetry snapshot of the pipeline.
@@ -259,6 +413,36 @@ func (p *Pipeline) RunDrain(ctx context.Context) error {
 	return p.Run(ctx)
 }
 
+func (p *Pipeline) recoverStale(ctx context.Context) error {
+	if p.ops.recoverStaleProcessing == nil {
+		return nil
+	}
+	olderThan := p.staleAfter
+	if olderThan <= 0 {
+		olderThan = defaultStaleAfter
+	}
+	n, err := p.ops.recoverStaleProcessing(ctx, olderThan)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		p.logger.Warn("recover stale processing failed", "error", err)
+		return nil
+	}
+	if n > 0 {
+		p.logger.Info("recovered stale processing postings", "count", n, "older_than", olderThan)
+	}
+	return nil
+}
+
+func remainingBudgetExceeded(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return false
+	}
+	return time.Until(deadline) <= drainDeadlineReserve
+}
+
 // RunLoop runs continuously in the background for `jml serve`:
 // recovers stale 'processing' rows on startup, drains immediately, and re-runs
 // whenever woken via Wake() or on each periodic tick until ctx is cancelled.
@@ -333,7 +517,7 @@ func (p *Pipeline) Run(ctx context.Context) error {
 	now := time.Now().UTC()
 	p.progMu.Lock()
 	p.active = true
-	p.stage = "extracting"
+	p.stage = "recovering"
 	p.startedAt = &now
 	p.sessionProcessed = 0
 	p.sessionFailed = 0
@@ -354,12 +538,33 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		p.progMu.Unlock()
 	}()
 
-	sem := make(chan struct{}, p.workerN)
+	// Recover any 'processing' rows left behind by a previously hard-killed run.
+	if err := p.recoverStale(ctx); err != nil {
+		return err
+	}
+	p.setStage("extracting")
+
+	workerN := p.workerN
+	if workerN < 1 {
+		workerN = defaultWorkerN
+	}
+	sem := make(chan struct{}, workerN)
+	cb := newRunCircuit(p.maxConsecutiveErrors, nil, p.logger)
 
 	// Phase 1: Drain pending extractions in bounded batches.
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if cerr := cb.err(); cerr != nil {
+			return cerr
+		}
+		if remainingBudgetExceeded(ctx) {
+			p.logger.Warn("pipeline approaching context deadline; stopping extraction drain cleanly", "reserve", drainDeadlineReserve)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return context.DeadlineExceeded
 		}
 		used, err := p.ops.tokensUsedToday(ctx)
 		if err != nil {
@@ -385,6 +590,9 @@ func (p *Pipeline) Run(ctx context.Context) error {
 			break
 		}
 
+		batchCtx, batchCancel := context.WithCancel(ctx)
+		cb.setCancel(batchCancel)
+
 		var wg sync.WaitGroup
 		for _, posting := range batch {
 			wg.Add(1)
@@ -393,21 +601,32 @@ func (p *Pipeline) Run(ctx context.Context) error {
 				select {
 				case sem <- struct{}{}:
 					defer func() { <-sem }()
-				case <-ctx.Done():
+				case <-batchCtx.Done():
 					p.releaseToPending(ctx, j.ID)
 					return
 				}
-				if err := p.processItem(ctx, j); err != nil && !errors.Is(err, context.Canceled) {
+				if err := p.processItem(ctx, batchCtx, cb, j); err != nil &&
+					!errors.Is(err, context.Canceled) &&
+					!errors.Is(err, ErrCircuitOpen) {
 					p.logger.Error("process item failed", "posting_id", j.ID, "error", err)
 				}
 			}(posting)
 		}
 		wg.Wait()
+		batchCancel()
+
+		if cerr := cb.err(); cerr != nil {
+			return cerr
+		}
+	}
+
+	if cerr := cb.err(); cerr != nil {
+		return cerr
 	}
 
 	// Phase 2: Drain any postings with extraction_status='done' AND dedup_status='pending'.
 	p.setStage("deduping")
-	paused, err := p.drainPendingDedupTracked(ctx)
+	paused, err := p.drainPendingDedupTracked(ctx, cb)
 	if paused {
 		budgetPaused = true
 	}
@@ -418,11 +637,12 @@ func (p *Pipeline) Run(ctx context.Context) error {
 }
 
 func (p *Pipeline) drainPendingDedup(ctx context.Context) error {
-	_, err := p.drainPendingDedupTracked(ctx)
+	cb := newRunCircuit(p.maxConsecutiveErrors, nil, p.logger)
+	_, err := p.drainPendingDedupTracked(ctx, cb)
 	return err
 }
 
-func (p *Pipeline) drainPendingDedupTracked(ctx context.Context) (bool, error) {
+func (p *Pipeline) drainPendingDedupTracked(ctx context.Context, cb *runCircuit) (bool, error) {
 	if p.ops.listPendingDedup == nil {
 		return false, nil
 	}
@@ -433,6 +653,16 @@ func (p *Pipeline) drainPendingDedupTracked(ctx context.Context) (bool, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return false, err
+		}
+		if cerr := cb.err(); cerr != nil {
+			return false, cerr
+		}
+		if remainingBudgetExceeded(ctx) {
+			p.logger.Warn("pipeline approaching context deadline; stopping dedup drain cleanly", "reserve", drainDeadlineReserve)
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			return false, context.DeadlineExceeded
 		}
 		used, err := p.ops.tokensUsedToday(ctx)
 		if err != nil {
@@ -463,9 +693,16 @@ func (p *Pipeline) drainPendingDedupTracked(ctx context.Context) (bool, error) {
 			}
 			seen[j.ID] = struct{}{}
 			progress = true
-			if err := p.dedupExtractedPosting(ctx, j); err != nil {
+			if err := p.dedupExtractedPosting(ctx, cb, j); err != nil {
+				if errors.Is(err, ErrCircuitOpen) {
+					return false, err
+				}
 				if ctx.Err() != nil {
 					return false, ctx.Err()
+				}
+				if llm.IsProviderError(err) {
+					p.logger.Warn("pending dedup deferred after provider error", "posting_id", j.ID, "error", err)
+					continue
 				}
 				p.logger.Error("pending dedup failed", "posting_id", j.ID, "error", err)
 				_ = p.ops.markDedupResult(ctx, j.ID, nil, "failed")
@@ -477,7 +714,7 @@ func (p *Pipeline) drainPendingDedupTracked(ctx context.Context) (bool, error) {
 	}
 }
 
-func (p *Pipeline) dedupExtractedPosting(ctx context.Context, j store.JobPosting) error {
+func (p *Pipeline) dedupExtractedPosting(ctx context.Context, cb *runCircuit, j store.JobPosting) error {
 	defer p.clearWorker(j.ID)
 	title := sanitizeTitle(j.RawTitle)
 	p.setWorker(j.ID, j.Source, title, "deduplicating")
@@ -487,13 +724,24 @@ func (p *Pipeline) dedupExtractedPosting(ctx context.Context, j store.JobPosting
 	}
 	m := j.ExtractedMetrics
 	vecText := buildEmbeddingText(j.RawTitle, m)
-	vecs, usage, err := p.llm.Embed(ctx, p.embedModel, []string{vecText})
+	vecs, usage, err := p.embedClient().Embed(ctx, p.embedModel, []string{vecText})
 	if err != nil {
-		if ctx.Err() == nil {
-			p.recordFailure(err.Error())
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		p.recordFailure(err.Error())
+		p.logger.Warn("posting processing failed",
+			"posting_id", j.ID,
+			"stage", "dedup_embed",
+			"attempt", j.ExtractionAttempts+1,
+			"error", sanitizeError(err.Error(), 300),
+		)
+		if tripped, openErr := cb.recordError("dedup_embed", j.ID, err); tripped {
+			return openErr
 		}
 		return fmt.Errorf("embed for pending dedup: %w", err)
 	}
+	cb.recordSuccess()
 	if err := p.ops.recordLLMUsage(ctx, "embed", p.embedModel, usage.PromptTokens, usage.CompletionTokens); err != nil {
 		if ctx.Err() == nil {
 			p.recordFailure(err.Error())
@@ -506,8 +754,8 @@ func (p *Pipeline) dedupExtractedPosting(ctx context.Context, j store.JobPosting
 		return err
 	}
 	city := pickCity(m.City, j.City)
-	if err := p.dedupItem(ctx, j, orEmpty(j.CompanyNorm), city, j.PostedAt, vecs[0], m.Skills); err != nil {
-		if ctx.Err() == nil {
+	if err := p.dedupItem(ctx, cb, j, orEmpty(j.CompanyNorm), city, j.PostedAt, vecs[0], m.Skills); err != nil {
+		if ctx.Err() == nil && !errors.Is(err, ErrCircuitOpen) {
 			p.recordFailure(err.Error())
 		}
 		return err
@@ -527,12 +775,28 @@ func (p *Pipeline) releaseToPending(ctx context.Context, id int64) {
 	}
 }
 
-// processItem handles one posting: extract → validate → embed → dedup.
-func (p *Pipeline) processItem(ctx context.Context, j store.JobPosting) error {
+func (p *Pipeline) releaseClaimedPosting(ctx context.Context, id int64, errMsg string) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
+	if p.ops.releaseClaimedPosting != nil {
+		if err := p.ops.releaseClaimedPosting(rctx, id, errMsg); err != nil {
+			p.logger.Error("release claimed posting failed", "posting_id", id, "error", err)
+		}
+		return
+	}
+	if p.ops.releaseToPending != nil {
+		if err := p.ops.releaseToPending(rctx, id); err != nil {
+			p.logger.Error("release to pending failed", "posting_id", id, "error", err)
+		}
+	}
+}
+
+// processItem handles one posting: extract → validate → save metrics → embed → dedup.
+func (p *Pipeline) processItem(parentCtx, batchCtx context.Context, cb *runCircuit, j store.JobPosting) error {
 	defer p.clearWorker(j.ID)
-	if ctx.Err() != nil {
-		p.releaseToPending(ctx, j.ID)
-		return ctx.Err()
+	if batchCtx.Err() != nil {
+		p.releaseToPending(parentCtx, j.ID)
+		return batchCtx.Err()
 	}
 
 	title := sanitizeTitle(j.RawTitle)
@@ -541,30 +805,38 @@ func (p *Pipeline) processItem(ctx context.Context, j store.JobPosting) error {
 	p.setWorker(j.ID, j.Source, title, "extracting_llm")
 	system, err := readPrompt("extract_jd.txt")
 	if err != nil {
-		return p.fail(ctx, j.ID, fmt.Sprintf("prompt load: %v", err))
+		return p.fail(parentCtx, j, "prompt", fmt.Sprintf("prompt load: %v", err))
 	}
-	content, usage, err := p.llm.Chat(ctx, p.extractModel, system, postingBody(j), true)
+	content, usage, err := p.llm.Chat(batchCtx, p.extractModel, system, postingBody(j), true)
 	if err != nil {
-		if ctx.Err() != nil {
-			p.releaseToPending(ctx, j.ID)
-			return ctx.Err()
+		if parentCtx.Err() != nil || cb.isOpen() || batchCtx.Err() != nil {
+			p.releaseToPending(parentCtx, j.ID)
+			return batchCtx.Err()
 		}
-		return p.fail(ctx, j.ID, fmt.Sprintf("extract llm: %v", err))
+		errMsg := fmt.Sprintf("extract llm: %v", err)
+		if tripped, openErr := cb.recordError("extract", j.ID, err); tripped {
+			p.recordFailure(errMsg)
+			p.releaseClaimedPosting(parentCtx, j.ID, errMsg)
+			return openErr
+		}
+		return p.fail(parentCtx, j, "extract", errMsg)
 	}
-	if err := p.ops.recordLLMUsage(ctx, "extract", p.extractModel, usage.PromptTokens, usage.CompletionTokens); err != nil {
-		p.releaseToPending(ctx, j.ID)
+	cb.recordSuccess()
+
+	if err := p.ops.recordLLMUsage(parentCtx, "extract", p.extractModel, usage.PromptTokens, usage.CompletionTokens); err != nil {
+		p.releaseToPending(parentCtx, j.ID)
 		p.recordFailure(err.Error())
 		return fmt.Errorf("record extract usage: %w", err)
 	}
 
 	var metrics store.ExtractedMetrics
 	if err := json.Unmarshal([]byte(llm.TrimJSONFence(content)), &metrics); err != nil {
-		return p.fail(ctx, j.ID, fmt.Sprintf("invalid extract JSON: %v", err))
+		return p.fail(parentCtx, j, "parse", fmt.Sprintf("invalid extract JSON: %v", err))
 	}
 
 	// --- Validate & normalize experience range ---
 	if err := validateAndSanitizeMetrics(&metrics); err != nil {
-		return p.fail(ctx, j.ID, fmt.Sprintf("validation: %v", err))
+		return p.fail(parentCtx, j, "validate", fmt.Sprintf("validation: %v", err))
 	}
 
 	// Salary normalization → VND monthly, respecting salary_period.
@@ -580,62 +852,86 @@ func (p *Pipeline) processItem(ctx context.Context, j store.JobPosting) error {
 		p.usdToVND,
 	)
 	if err != nil {
-		return p.fail(ctx, j.ID, fmt.Sprintf("salary normalize: %v", err))
+		return p.fail(parentCtx, j, "salary", fmt.Sprintf("salary normalize: %v", err))
 	}
 	metrics.SalaryMinVND = minVND
 	metrics.SalaryMaxVND = maxVND
 
+	// --- Save extracted metrics immediately BEFORE Embed() ---
+	// If Embed() fails or budget/circuit trips later, extracted_metrics is preserved
+	// and Phase 2 / future runs will resume from dedup_status='pending' without re-extracting.
+	p.setWorker(j.ID, j.Source, title, "saving")
+	if err := p.ops.markExtracted(parentCtx, j.ID, metrics, p.version); err != nil {
+		if parentCtx.Err() != nil {
+			p.releaseToPending(parentCtx, j.ID)
+			return parentCtx.Err()
+		}
+		p.recordFailure(err.Error())
+		return fmt.Errorf("mark extracted: %w", err)
+	}
+	j.ExtractedMetrics = &metrics
+	j.ExtractionStatus = "done"
+
+	if batchCtx.Err() != nil {
+		return batchCtx.Err()
+	}
+
 	// Budget check before the embed LLM call.
-	used, err := p.ops.tokensUsedToday(ctx)
+	used, err := p.ops.tokensUsedToday(parentCtx)
 	if err != nil {
-		p.releaseToPending(ctx, j.ID)
 		p.recordFailure(err.Error())
 		return fmt.Errorf("tokens used today: %w", err)
 	}
 	if used >= p.dailyBudget {
-		p.logger.Warn("daily LLM budget exceeded before embed; releasing posting to pending",
+		p.logger.Warn("daily LLM budget exceeded before embed; keeping extracted metrics for pending dedup",
 			"posting_id", j.ID)
-		p.releaseToPending(ctx, j.ID)
 		return nil
 	}
 
 	// --- Embed (EMBEDDING_MODEL) ---
 	p.setWorker(j.ID, j.Source, title, "embedding")
 	vecText := buildEmbeddingText(j.RawTitle, &metrics)
-	vecs, usage, err := p.llm.Embed(ctx, p.embedModel, []string{vecText})
+	vecs, usage, err := p.embedClient().Embed(batchCtx, p.embedModel, []string{vecText})
 	if err != nil {
-		if ctx.Err() != nil {
-			p.releaseToPending(ctx, j.ID)
-			return ctx.Err()
+		if parentCtx.Err() != nil || cb.isOpen() || batchCtx.Err() != nil {
+			return batchCtx.Err()
 		}
-		return p.fail(ctx, j.ID, fmt.Sprintf("embed llm: %v", err))
+		errMsg := fmt.Sprintf("embed llm: %v", err)
+		p.recordFailure(errMsg)
+		p.logger.Warn("posting processing failed",
+			"posting_id", j.ID,
+			"stage", "embed",
+			"attempt", j.ExtractionAttempts+1,
+			"error", sanitizeError(errMsg, 300),
+		)
+		if tripped, openErr := cb.recordError("embed", j.ID, err); tripped {
+			return openErr
+		}
+		// Leave posting in extraction_status='done', dedup_status='pending' so Phase 2 or a future run retries embed.
+		return nil
 	}
-	if err := p.ops.recordLLMUsage(ctx, "embed", p.embedModel, usage.PromptTokens, usage.CompletionTokens); err != nil {
-		p.releaseToPending(ctx, j.ID)
+	cb.recordSuccess()
+
+	if err := p.ops.recordLLMUsage(parentCtx, "embed", p.embedModel, usage.PromptTokens, usage.CompletionTokens); err != nil {
 		p.recordFailure(err.Error())
 		return fmt.Errorf("record embed usage: %w", err)
 	}
 	if len(vecs) == 0 || len(vecs[0]) == 0 {
-		return p.fail(ctx, j.ID, "empty embedding")
+		p.recordFailure("empty embedding")
+		p.logger.Warn("posting processing failed",
+			"posting_id", j.ID,
+			"stage", "embed",
+			"attempt", j.ExtractionAttempts+1,
+			"error", "empty embedding",
+		)
+		return nil
 	}
-
-	// --- Mark extracted (only after embed succeeds so 'done' postings never lack embeddings) ---
-	p.setWorker(j.ID, j.Source, title, "saving")
-	if err := p.ops.markExtracted(ctx, j.ID, metrics, p.version); err != nil {
-		if ctx.Err() != nil {
-			p.releaseToPending(ctx, j.ID)
-			return ctx.Err()
-		}
-		p.recordFailure(err.Error())
-		return fmt.Errorf("mark extracted: %w", err)
-	}
-	j.ExtractedMetrics = &metrics
 
 	// --- Dedup (Tier 2 + Tier 3) ---
 	p.setWorker(j.ID, j.Source, title, "deduplicating")
 	city := pickCity(metrics.City, j.City)
-	if err := p.dedupItem(ctx, j, orEmpty(j.CompanyNorm), city, j.PostedAt, vecs[0], metrics.Skills); err != nil {
-		if ctx.Err() == nil {
+	if err := p.dedupItem(batchCtx, cb, j, orEmpty(j.CompanyNorm), city, j.PostedAt, vecs[0], metrics.Skills); err != nil {
+		if parentCtx.Err() == nil && !errors.Is(err, ErrCircuitOpen) {
 			p.recordFailure(err.Error())
 		}
 		return err
@@ -664,7 +960,7 @@ func pickCity(extracted, raw *string) *string {
 	return raw
 }
 
-func (p *Pipeline) dedupItem(ctx context.Context, j store.JobPosting, companyNorm string, city *string, postedAt *time.Time, embedding []float32, skills []string) error {
+func (p *Pipeline) dedupItem(ctx context.Context, cb *runCircuit, j store.JobPosting, companyNorm string, city *string, postedAt *time.Time, embedding []float32, skills []string) error {
 	candidates, err := p.ops.findDedupCandidates(ctx, j.RawTitle, embedding, companyNorm, city, postedAt, j.Source)
 	if err != nil {
 		return fmt.Errorf("find dedup candidates: %w", err)
@@ -691,12 +987,12 @@ func (p *Pipeline) dedupItem(ctx context.Context, j store.JobPosting, companyNor
 			return fmt.Errorf("mark dedup result: %w", err)
 		}
 	case dedup.ActionTier3:
-		return p.tier3(ctx, j, candidates, embedding, skills)
+		return p.tier3(ctx, cb, j, candidates, embedding, skills)
 	}
 	return nil
 }
 
-func (p *Pipeline) tier3(ctx context.Context, j store.JobPosting, candidates []store.DedupCandidate, embedding []float32, skills []string) error {
+func (p *Pipeline) tier3(ctx context.Context, cb *runCircuit, j store.JobPosting, candidates []store.DedupCandidate, embedding []float32, skills []string) error {
 	if len(candidates) == 0 {
 		canonicalID, err := p.createCanonical(ctx, j, embedding, skills)
 		if err != nil {
@@ -749,8 +1045,16 @@ func (p *Pipeline) tier3(ctx context.Context, j store.JobPosting, candidates []s
 			}
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if tripped, openErr := cb.recordError("tier3", j.ID, err); tripped {
+				p.recordFailure(fmt.Sprintf("tier3 llm: %v", err))
+				return openErr
+			}
 			p.logger.Warn("tier3 llm adjudication failed; treating as uncertain", "posting_id", j.ID, "error", err)
 		} else {
+			cb.recordSuccess()
 			reasonCopy := dec.Reason
 			if saveErr := p.ops.saveDedupDecision(ctx, store.DedupDecision{
 				JobPostingID:         j.ID,
@@ -824,9 +1128,15 @@ func (p *Pipeline) createCanonical(ctx context.Context, j store.JobPosting, embe
 	return p.ops.createCanonical(ctx, c, embedding)
 }
 
-func (p *Pipeline) fail(ctx context.Context, id int64, msg string) error {
+func (p *Pipeline) fail(ctx context.Context, j store.JobPosting, stage, msg string) error {
 	p.recordFailure(msg)
-	if err := p.ops.markExtractFailed(ctx, id, msg, maxAttempts); err != nil {
+	p.logger.Warn("posting processing failed",
+		"posting_id", j.ID,
+		"stage", stage,
+		"attempt", j.ExtractionAttempts+1,
+		"error", sanitizeError(msg, 300),
+	)
+	if err := p.ops.markExtractFailed(ctx, j.ID, msg, maxAttempts); err != nil {
 		return fmt.Errorf("mark extract failed: %w", err)
 	}
 	return nil

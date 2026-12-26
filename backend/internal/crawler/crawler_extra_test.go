@@ -1,9 +1,11 @@
 package crawler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -316,5 +318,58 @@ func TestRawJobToPosting(t *testing.T) {
 	p2 := rawJobToPosting("x", 0, RawJob{URL: "u", Title: "t"})
 	if p2.CompanyNorm != nil || p2.City != nil || p2.LastCrawlRunID != nil {
 		t.Fatalf("empty optional fields should be nil: %+v", p2)
+	}
+}
+
+func TestFetcherWithLoggerDiagnostics(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/bad", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("not found"))
+	})
+	mux.HandleFunc("/challenge", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("<html>Just a moment...</html>"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	f := NewFetcher(WithClient(srv.Client()), WithDelays(0, 0), WithLogger(logger))
+	f.browser.newBrowser = func() (*browserHandle, error) {
+		return &browserHandle{
+			fetchHTML: func(ctx context.Context, rawURL string) (string, error) {
+				return "<html>cf-chl still blocked</html>", nil
+			},
+			close: func() error { return nil },
+		}, nil
+	}
+
+	clone := f.CloneForSource()
+	if _, _, err := clone.Fetch(context.Background(), srv.URL+"/bad?secret=1"); err == nil {
+		t.Fatal("expected 404 error")
+	}
+	if _, _, err := clone.Fetch(context.Background(), srv.URL+"/challenge"); err != nil {
+		t.Fatalf("challenge fallback err: %v", err)
+	}
+
+	out := logBuf.String()
+	for _, want := range []string{
+		"crawler http error response",
+		"status=404",
+		"browser_fallback=false",
+		"crawler challenge response detected",
+		"status=403",
+		"browser_fallback=true",
+		"crawler browser fallback returned suspicious html",
+		"challenge_marker=true",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in logs, got:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "secret=1") {
+		t.Errorf("log should emit host+path without query string, got:\n%s", out)
 	}
 }

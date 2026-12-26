@@ -123,11 +123,23 @@ JML_API_URL=http://127.0.0.1:8080
 | `BIND_ADDR` | `127.0.0.1` | Địa chỉ lắng nghe của HTTP server *(xem giải thích bên dưới)* |
 | `ADMIN_TOKEN` | *(khuyến nghị chuỗi ngẫu nhiên dài)* | Bearer token bảo vệ `/api/crawl/*`, `/api/pipeline/*`, `/api/sources`. Nếu để trống, các endpoint quản trị sẽ fail-closed trả `503` |
 | `JML_API_URL` | `http://127.0.0.1:8080` | URL REST API mà `jml tui` kết nối tới |
+| `PIPELINE_WORKERS` | `4` *(tùy chọn, `1–32`)* | Số worker trích xuất/dedup chạy song song |
+| `LLM_TIMEOUT_SECONDS` | `60` *(tùy chọn, `5–600`)* | Timeout HTTP (giây) cho mỗi request LLM/Embedding |
+| `LLM_RPM_LIMIT` | `0` *(tùy chọn, `0` = không giới hạn)* | Giới hạn requests/phút phía client cho LLM/Embedding |
+| `PIPELINE_MAX_CONSECUTIVE_ERRORS` | `5` *(tùy chọn, `0` = tắt)* | Số lỗi retryable liên tiếp trước khi circuit breaker ngắt sớm lượt chạy (trả tin về `pending`, không đốt `dead`) |
+| `EMBEDDING_BASE_URL` | *(tùy chọn, mặc định `LLM_BASE_URL`)* | Base URL OpenAI-compatible riêng cho Embedding nếu tách provider |
+| `EMBEDDING_API_KEY` | *(tùy chọn, mặc định `LLM_API_KEY`)* | API key riêng cho Embedding khi cấu hình `EMBEDDING_BASE_URL` khác |
+
+*(Các biến tùy chọn cho chế độ Free-Tier web-only & retention như `ENABLE_CV_MATCH`, `WEB_ONLY`, `COMPACT_AFTER_DEDUP`, `EMBEDDING_RETENTION_DAYS`, `DEDUP_DECISION_RETENTION_DAYS`, `CRAWL_RUN_RETENTION_DAYS` được ghi chú đầy đủ trong [`.env.example`](./.env.example).)*
 
 ### Lưu ý về `BIND_ADDR` và `JML_API_URL`
 - **Chạy trực tiếp trên host (`./bin/jml serve`)**: `BIND_ADDR` mặc định là `127.0.0.1`, chỉ cho phép kết nối từ loopback trên máy cục bộ, tránh lộ dịch vụ ra mạng LAN/Internet.
 - **Chạy trong Docker Compose (`docker-compose.yml`)**: Container `app` thiết lập `BIND_ADDR=0.0.0.0` ở tầng environment của container để nhận kết nối đi qua bridge network của Docker, kết hợp với port mapping `127.0.0.1:8080:8080` trên host. Nhờ vậy trình duyệt và `jml tui` trên host truy cập được `http://127.0.0.1:8080` trong khi cổng `8080` vẫn không bị mở ra bên ngoài host.
 - **`JML_API_URL`**: `jml tui` sử dụng biến này (hoặc cờ `--api`) để kết nối tới `jml serve` qua HTTP REST; mặc định `http://127.0.0.1:<PORT>`.
+
+### Tinh chỉnh Pipeline & Free-Tier CI (`.github/workflows/crawl.yml`)
+- Workflow crawl định kỳ hàng ngày trên GitHub Actions mặc định `max_pages=10`, `PIPELINE_WORKERS=2`, `LLM_TIMEOUT_SECONDS=90`, `PIPELINE_MAX_CONSECUTIVE_ERRORS=5`, và hỗ trợ 2 secret tùy chọn `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` (để trống sẽ tự dùng `LLM_BASE_URL` / `LLM_API_KEY`).
+- Nếu provider có giới hạn rate nghiêm ngặt, có thể đặt thêm `LLM_RPM_LIMIT` để tiết lưu request ổn định và tránh chạm circuit breaker.
 
 ---
 

@@ -113,6 +113,23 @@ WHERE id = $1
 	return nil
 }
 
+// ReleaseClaimedPosting returns a claimed 'processing' posting back to 'pending'
+// while recording extraction_error for diagnostics, without incrementing extraction_attempts.
+func (s *Store) ReleaseClaimedPosting(ctx context.Context, id int64, errMsg string) error {
+	const q = `
+UPDATE job_postings
+SET extraction_status = 'pending',
+    claimed_at = NULL,
+    extraction_error = $2
+WHERE id = $1
+  AND extraction_status = 'processing'
+`
+	if _, err := s.pool.Exec(ctx, q, id, errMsg); err != nil {
+		return fmt.Errorf("release claimed posting: %w", err)
+	}
+	return nil
+}
+
 // RecoverStaleProcessing resets postings stuck in 'processing' longer than olderThan back to 'pending'.
 func (s *Store) RecoverStaleProcessing(ctx context.Context, olderThan time.Duration) (int64, error) {
 	if olderThan <= 0 {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -347,10 +348,20 @@ type Fetcher struct {
 	ua            string
 	allowLoopback bool
 	browser       *sharedBrowser
+	logger        *slog.Logger
 }
 
 // FetcherOption configures a Fetcher.
 type FetcherOption func(*Fetcher)
+
+// WithLogger sets a custom logger for crawler fetch diagnostics.
+func WithLogger(l *slog.Logger) FetcherOption {
+	return func(f *Fetcher) {
+		if l != nil {
+			f.logger = l
+		}
+	}
+}
 
 // WithClient sets a custom HTTP client (useful for tests).
 func WithClient(c *http.Client) FetcherOption {
@@ -469,6 +480,7 @@ func NewFetcher(opts ...FetcherOption) *Fetcher {
 		maxListPages: DefaultMaxListPages,
 		limiter:      newDelayLimiter(defaultMinDelay),
 		browser:      &sharedBrowser{},
+		logger:       slog.Default(),
 	}
 	for _, o := range opts {
 		o(f)
@@ -506,7 +518,26 @@ func (f *Fetcher) CloneForSource() *Fetcher {
 		ua:            f.ua,
 		allowLoopback: f.allowLoopback,
 		browser:       f.browser,
+		logger:        f.logger,
 	}
+}
+
+func (f *Fetcher) log() *slog.Logger {
+	if f != nil && f.logger != nil {
+		return f.logger
+	}
+	return slog.Default()
+}
+
+func urlHostPath(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return rawURL
+	}
+	if u.Path == "" {
+		return u.Host + "/"
+	}
+	return u.Host + u.Path
 }
 
 // MaxListPages returns the configured per-source pagination limit.
@@ -575,13 +606,27 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) ([]byte, string, err
 	}
 
 	if isChallenge(resp, body) {
+		f.log().Warn("crawler challenge response detected",
+			"url", urlHostPath(rawURL),
+			"status", resp.StatusCode,
+			"bytes", len(body),
+			"browser_fallback", true,
+		)
 		return f.fetchViaBrowser(ctx, rawURL)
 	}
 	if resp.StatusCode >= 400 {
+		f.log().Warn("crawler http error response",
+			"url", urlHostPath(rawURL),
+			"status", resp.StatusCode,
+			"bytes", len(body),
+			"browser_fallback", false,
+		)
 		return nil, "", fmt.Errorf("fetch %s: HTTP %d", rawURL, resp.StatusCode)
 	}
 	return body, resp.Header.Get("Content-Type"), nil
 }
+
+const minExpectedBrowserHTMLBytes = 512
 
 func (f *Fetcher) fetchViaBrowser(ctx context.Context, rawURL string) ([]byte, string, error) {
 	if err := ctx.Err(); err != nil {
@@ -592,11 +637,27 @@ func (f *Fetcher) fetchViaBrowser(ctx context.Context, rawURL string) ([]byte, s
 	}
 	b, err := f.browser.get()
 	if err != nil {
+		f.log().Warn("crawler browser fallback init failed",
+			"url", urlHostPath(rawURL),
+			"error", err,
+		)
 		return nil, "", fmt.Errorf("browser init: %w", err)
 	}
 	html, err := b.fetchHTML(ctx, rawURL)
 	if err != nil {
+		f.log().Warn("crawler browser fallback failed",
+			"url", urlHostPath(rawURL),
+			"error", err,
+		)
 		return nil, "", err
+	}
+	hasChallenge := containsChallengeMarker(html)
+	if len(html) < minExpectedBrowserHTMLBytes || hasChallenge {
+		f.log().Warn("crawler browser fallback returned suspicious html",
+			"url", urlHostPath(rawURL),
+			"bytes", len(html),
+			"challenge_marker", hasChallenge,
+		)
 	}
 	return []byte(html), "text/html", nil
 }
@@ -609,17 +670,21 @@ func (f *Fetcher) Close() error {
 	return f.browser.close()
 }
 
-func isChallenge(resp *http.Response, body []byte) bool {
-	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusServiceUnavailable {
-		return false
-	}
-	s := strings.ToLower(string(body))
+func containsChallengeMarker(body string) bool {
+	s := strings.ToLower(body)
 	for _, m := range challengeMarkers {
 		if strings.Contains(s, m) {
 			return true
 		}
 	}
 	return false
+}
+
+func isChallenge(resp *http.Response, body []byte) bool {
+	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusServiceUnavailable {
+		return false
+	}
+	return containsChallengeMarker(string(body))
 }
 
 func isAllowedBrowserRequest(ctx context.Context, u, target *url.URL) bool {

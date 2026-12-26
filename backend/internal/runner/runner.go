@@ -324,6 +324,8 @@ func (r *CrawlRunner) RunLocked(ctx context.Context, sources []string) error {
 	return ctx.Err()
 }
 
+const zeroJobsErrorSummary = "fetched 0 jobs (possible markup change or anti-bot block)"
+
 func (r *CrawlRunner) runOneSource(ctx context.Context, src crawler.Source, upsert crawler.UpsertFunc) {
 	r.progMu.Lock()
 	if r.activeSources == nil {
@@ -365,7 +367,15 @@ func (r *CrawlRunner) runOneSource(ctx context.Context, src crawler.Source, upse
 
 	res = crawler.RunSource(ctx, src, runID, nil, upsert)
 	status = classifyRunStatus(res)
-	r.log.Info("source crawl complete",
+	if res.Fetched == 0 && res.Failed == 0 && res.Error == "" {
+		res.Error = zeroJobsErrorSummary
+		r.log.Warn("source crawl returned 0 jobs",
+			"source", src.Name(),
+			"run_id", runID,
+			"dur", res.Duration,
+		)
+	}
+	logArgs := []any{
 		"source", src.Name(),
 		"run_id", runID,
 		"status", status,
@@ -375,12 +385,19 @@ func (r *CrawlRunner) runOneSource(ctx context.Context, src crawler.Source, upse
 		"skipped", res.Skipped,
 		"failed", res.Failed,
 		"dur", res.Duration,
-	)
+	}
+	if res.Error != "" {
+		logArgs = append(logArgs, "error", res.Error)
+	}
+	r.log.Info("source crawl complete", logArgs...)
 }
 
 func classifyRunStatus(res crawler.RunResult) string {
 	hasErr := res.Failed > 0 || res.Error != ""
 	if !hasErr {
+		if res.Fetched == 0 {
+			return "partial"
+		}
 		return "success"
 	}
 	if res.New+res.Updated == 0 {

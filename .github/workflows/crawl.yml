@@ -14,7 +14,7 @@ on:
       max_pages:
         description: 'Max pages per source'
         required: false
-        default: '50'
+        default: '10'
         type: string
 
 concurrency:
@@ -27,10 +27,10 @@ jobs:
     timeout-minutes: 50
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
@@ -64,8 +64,13 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          EMBEDDING_BASE_URL: ${{ secrets.EMBEDDING_BASE_URL }}
+          EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
           LLM_MODEL_EXTRACT: ${{ secrets.LLM_MODEL_EXTRACT }}
           EMBEDDING_MODEL: ${{ secrets.EMBEDDING_MODEL }}
+          PIPELINE_WORKERS: "2"
+          LLM_TIMEOUT_SECONDS: "90"
+          PIPELINE_MAX_CONSECUTIVE_ERRORS: "5"
           ENABLE_CV_MATCH: "false"
           COMPACT_AFTER_DEDUP: "true"
           EMBEDDING_RETENTION_DAYS: "30"
@@ -74,7 +79,7 @@ jobs:
           CRAWL_SOURCES: ${{ inputs.sources }}
           CRAWL_MAX_PAGES: ${{ inputs.max_pages }}
         run: |
-          MAX_PAGES="${CRAWL_MAX_PAGES:-50}"
+          MAX_PAGES="${CRAWL_MAX_PAGES:-10}"
           ARGS=(--max-pages "$MAX_PAGES")
           if [ -n "$CRAWL_SOURCES" ]; then
             ARGS+=(--source "$CRAWL_SOURCES")

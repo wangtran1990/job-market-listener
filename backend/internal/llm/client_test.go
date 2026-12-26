@@ -408,4 +408,217 @@ func TestEmbedDimensionsAndMRL(t *testing.T) {
 			t.Fatalf("L2 norm = %v, want ~1.0", math.Sqrt(sumSq))
 		}
 	})
+
+	t.Run("DEGRADED 400 does not trigger dimensions fallback and is non-retryable", func(t *testing.T) {
+		var calls int
+		srv := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"title":"Bad Request","detail":"DEGRADED function cannot be invoked"}`)
+		})
+		defer srv.Close()
+
+		c := New(srv.URL, "sk-test", 10*time.Second).WithEmbeddingDims(1536)
+		_, _, err := c.Embed(context.Background(), "embed-m", []string{"hello"})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if calls != 1 {
+			t.Fatalf("calls = %d, want 1 (no fallback on DEGRADED)", calls)
+		}
+		if !IsNonRetryable(err) {
+			t.Errorf("IsNonRetryable(%v) = false, want true", err)
+		}
+		if !IsProviderError(err) {
+			t.Errorf("IsProviderError(%v) = false, want true", err)
+		}
+	})
+}
+
+func TestExhaustedRetriesPreserveSanitizedBody(t *testing.T) {
+	const secret = "sk-leak-check-999"
+	for _, code := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var calls int
+			srv := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(code)
+				_, _ = io.WriteString(w, `{"error":{"message":"quota exhausted for `+secret+`","type":"rate_limit_error"}}`)
+			})
+			defer srv.Close()
+
+			c := New(srv.URL, secret, 10*time.Second)
+			c.baseBackoff = 1 * time.Millisecond
+			_, _, err := c.Chat(context.Background(), "m", "", "hi", false)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if calls != maxRetryAttempts {
+				t.Fatalf("calls = %d, want %d", calls, maxRetryAttempts)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("error leaked secret: %v", err)
+			}
+			if !strings.Contains(err.Error(), "quota exhausted") || !strings.Contains(err.Error(), "[REDACTED]") {
+				t.Fatalf("expected sanitized body in error, got: %v", err)
+			}
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != code {
+				t.Fatalf("expected APIError status %d, got err=%v", code, err)
+			}
+			if !IsProviderError(err) {
+				t.Errorf("IsProviderError = false, want true")
+			}
+			if IsNonRetryable(err) {
+				t.Errorf("IsNonRetryable = true, want false for %d", code)
+			}
+		})
+	}
+}
+
+func TestWithRPMLimitPacesAndRespectsContext(t *testing.T) {
+	srv := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(chatResponse{
+			Choices: []struct {
+				Message struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"message"`
+			}{{Message: struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			}{Role: "assistant", Content: "ok"}}},
+		})
+	})
+	defer srv.Close()
+
+	// 1200 RPM = 20 req/sec -> 50ms between consecutive requests.
+	c := New(srv.URL, "sk-test", 5*time.Second).WithRPMLimit(1200)
+	start := time.Now()
+	if _, _, err := c.Chat(context.Background(), "m", "", "1", false); err != nil {
+		t.Fatalf("chat 1: %v", err)
+	}
+	if _, _, err := c.Chat(context.Background(), "m", "", "2", false); err != nil {
+		t.Fatalf("chat 2: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 40*time.Millisecond {
+		t.Errorf("RPM limiter did not pace requests: elapsed=%v, want >= 40ms", elapsed)
+	}
+
+	// Context cancellation during rate-limit wait returns immediately.
+	slow := New(srv.URL, "sk-test", 5*time.Second).WithRPMLimit(1)
+	if _, _, err := slow.Chat(context.Background(), "m", "", "1", false); err != nil {
+		t.Fatalf("slow chat 1: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, _, err := slow.Chat(ctx, "m", "", "2", false); err == nil {
+		t.Fatal("expected context error while waiting on RPM limiter")
+	}
+}
+
+func TestTimeoutErrorWrapping(t *testing.T) {
+	t.Run("header timeout wraps clearly", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(500 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+		}))
+		defer srv.Close()
+
+		c := New(srv.URL, "sk-secret", 40*time.Millisecond)
+		_, _, err := c.Chat(context.Background(), "m", "", "hi", false)
+		if err == nil {
+			t.Fatal("expected timeout error")
+		}
+		if !strings.Contains(err.Error(), "llm request timed out after") {
+			t.Fatalf("expected timeout wrapper message, got: %v", err)
+		}
+		if !IsProviderError(err) {
+			t.Errorf("IsProviderError = false, want true")
+		}
+		if IsNonRetryable(err) {
+			t.Errorf("IsNonRetryable = true, want false")
+		}
+	})
+
+	t.Run("body read timeout wraps clearly", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-time.After(500 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+		}))
+		defer srv.Close()
+
+		c := New(srv.URL, "sk-secret", 40*time.Millisecond)
+		_, _, err := c.Chat(context.Background(), "m", "", "hi", false)
+		if err == nil {
+			t.Fatal("expected body timeout error")
+		}
+		if !strings.Contains(err.Error(), "llm request timed out after") {
+			t.Fatalf("expected timeout wrapper message, got: %v", err)
+		}
+		if !IsProviderError(err) {
+			t.Errorf("IsProviderError = false, want true")
+		}
+	})
+}
+
+func TestErrorClassifiers(t *testing.T) {
+	for _, code := range []int{401, 402, 403, 404} {
+		err := &APIError{StatusCode: code, Message: "bad"}
+		if !IsNonRetryable(err) {
+			t.Errorf("HTTP %d should be non-retryable", code)
+		}
+		if !IsProviderError(err) {
+			t.Errorf("HTTP %d should be provider error", code)
+		}
+	}
+	generic400 := &APIError{StatusCode: 400, Message: "input too long"}
+	if IsNonRetryable(generic400) {
+		t.Errorf("generic HTTP 400 should not be non-retryable")
+	}
+	if !IsProviderError(generic400) {
+		t.Errorf("generic HTTP 400 should be provider error")
+	}
+	degraded400 := &APIError{StatusCode: 400, Message: "DEGRADED function cannot be invoked"}
+	if !IsNonRetryable(degraded400) || !IsProviderError(degraded400) {
+		t.Errorf("HTTP 400 DEGRADED should be non-retryable and provider error")
+	}
+	for _, code := range []int{429, 500, 502, 503, 504} {
+		err := &APIError{StatusCode: code, Message: "transient"}
+		if IsNonRetryable(err) {
+			t.Errorf("HTTP %d should be retryable", code)
+		}
+		if !IsProviderError(err) {
+			t.Errorf("HTTP %d should be provider error", code)
+		}
+	}
+	degraded500 := &APIError{StatusCode: 500, Message: "DEGRADED function cannot be invoked"}
+	if !IsNonRetryable(degraded500) {
+		t.Errorf("DEGRADED error should be non-retryable")
+	}
+	if !IsNonRetryable(ErrEmbeddingDims) || !IsProviderError(ErrEmbeddingDims) {
+		t.Errorf("ErrEmbeddingDims should be both non-retryable and provider error")
+	}
+
+	var syntaxErr error
+	var dummy map[string]any
+	syntaxErr = json.Unmarshal([]byte("{bad"), &dummy)
+	if IsNonRetryable(syntaxErr) || IsProviderError(syntaxErr) {
+		t.Errorf("json syntax error should not be provider/non-retryable error: %v", syntaxErr)
+	}
+	if IsProviderError(context.Canceled) {
+		t.Errorf("context.Canceled should not be a provider error")
+	}
 }

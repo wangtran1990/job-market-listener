@@ -31,7 +31,10 @@ import (
 	"job-market-listener/backend/migrations"
 )
 
-const crawlTimeout = 45 * time.Minute
+const (
+	crawlTimeout       = 40 * time.Minute
+	maintenanceTimeout = 2 * time.Minute
+)
 
 func main() {
 	ctx, stop := api.NotifyContext()
@@ -125,14 +128,14 @@ func runServe(ctx context.Context) error {
 	}
 	defer st.Close()
 
-	var llmClient *llm.Client
+	var llmClient, embedClient *llm.Client
 	if !cfg.WebOnly || cfg.EnableCVMatch {
-		llmClient = llm.New(cfg.LLMBaseURL, cfg.LLMAPIKey, 60*time.Second).WithEmbeddingDims(cfg.EmbeddingDims)
+		llmClient, embedClient = buildLLMClients(cfg)
 	}
 
 	var cvMatcher *cv.Matcher
 	if cfg.EnableCVMatch {
-		cvMatcher = cv.NewMatcher(st, llmClient)
+		cvMatcher = cv.NewMatcher(st, llmClient).WithEmbedClient(embedClient)
 	}
 
 	var (
@@ -141,8 +144,8 @@ func runServe(ctx context.Context) error {
 		sched    *scheduler.Scheduler
 	)
 	if !cfg.WebOnly {
-		pip = pipeline.New(st, llmClient, cfg.LLMModelExtract, cfg.EmbeddingModel, cfg.LLMDailyTokenBudget, cfg.USDToVNDRate).WithLogger(log)
-		crawlRun = runner.New(st, crawler.NewFetcher(crawler.WithRealBrowser()), pip, scheduler.DefaultLockKey, log)
+		pip = buildPipeline(st, llmClient, embedClient, cfg, log)
+		crawlRun = runner.New(st, crawler.NewFetcher(crawler.WithRealBrowser(), crawler.WithLogger(log)), pip, scheduler.DefaultLockKey, log)
 		defer func() { _ = crawlRun.Close() }()
 
 		sched = scheduler.New(schedule, st, scheduler.DefaultLockKey, func(ctx context.Context) error {
@@ -186,48 +189,33 @@ func runServe(ctx context.Context) error {
 	return err
 }
 
-func runCrawl(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("crawl", flag.ContinueOnError)
-	sourcesFlag := fs.String("source", "", "comma-separated sources to crawl (default: all enabled)")
-	maxPagesFlag := fs.Int("max-pages", crawler.DefaultMaxListPages, "max list pages per source")
-	if err := fs.Parse(args); err != nil {
-		return err
+func buildLLMClients(cfg config.Config) (chatClient, embedClient *llm.Client) {
+	timeout := time.Duration(cfg.LLMTimeoutSeconds) * time.Second
+	chatClient = llm.New(cfg.LLMBaseURL, cfg.LLMAPIKey, timeout).
+		WithEmbeddingDims(cfg.EmbeddingDims).
+		WithRPMLimit(cfg.LLMRPMLimit)
+	if cfg.EmbeddingBaseURL != cfg.LLMBaseURL || cfg.EmbeddingAPIKey != cfg.LLMAPIKey {
+		embedClient = llm.New(cfg.EmbeddingBaseURL, cfg.EmbeddingAPIKey, timeout).
+			WithEmbeddingDims(cfg.EmbeddingDims).
+			WithRPMLimit(cfg.LLMRPMLimit)
+	} else {
+		embedClient = chatClient
 	}
+	return chatClient, embedClient
+}
 
-	cfg, err := config.Load()
-	if err != nil {
-		return err
+func buildPipeline(st *store.Store, chatClient, embedClient *llm.Client, cfg config.Config, log *slog.Logger) *pipeline.Pipeline {
+	return pipeline.New(st, chatClient, cfg.LLMModelExtract, cfg.EmbeddingModel, cfg.LLMDailyTokenBudget, cfg.USDToVNDRate).
+		WithEmbedClient(embedClient).
+		WithWorkers(cfg.PipelineWorkers).
+		WithMaxConsecutiveErrors(cfg.PipelineMaxConsecutiveErrors).
+		WithLogger(log)
+}
+
+func runPostCrawlMaintenance(ctx context.Context, st *store.Store, cfg config.Config, log *slog.Logger) {
+	if ctx.Err() != nil {
+		return
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-
-	st, err := store.New(ctx, cfg.DatabaseURL)
-	if err != nil {
-		return fmt.Errorf("open store: %w", err)
-	}
-	defer st.Close()
-
-	ctx, cancel := context.WithTimeout(ctx, crawlTimeout)
-	defer cancel()
-
-	llmClient := llm.New(cfg.LLMBaseURL, cfg.LLMAPIKey, 60*time.Second).WithEmbeddingDims(cfg.EmbeddingDims)
-	pip := pipeline.New(st, llmClient, cfg.LLMModelExtract, cfg.EmbeddingModel, cfg.LLMDailyTokenBudget, cfg.USDToVNDRate).WithLogger(log)
-
-	fetcher := crawler.NewFetcher(crawler.WithRealBrowser(), crawler.WithMaxListPages(*maxPagesFlag))
-	crawlRun := runner.New(st, fetcher, pip, scheduler.DefaultLockKey, log)
-	defer func() { _ = crawlRun.Close() }()
-
-	var sources []string
-	if *sourcesFlag != "" {
-		for _, s := range strings.Split(*sourcesFlag, ",") {
-			if s = strings.TrimSpace(s); s != "" {
-				sources = append(sources, s)
-			}
-		}
-	}
-	if err := crawlRun.Run(ctx, sources); err != nil {
-		return err
-	}
-
 	if cfg.CompactAfterDedup {
 		if n, err := st.CompactFinalizedPostings(ctx); err != nil {
 			log.Warn("compact finalized postings failed", "error", err)
@@ -255,6 +243,59 @@ func runCrawl(ctx context.Context, args []string) error {
 		} else {
 			log.Info("pruned old crawl runs", "count", n, "retention_days", cfg.CrawlRunRetentionDays)
 		}
+	}
+}
+
+func runCrawl(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("crawl", flag.ContinueOnError)
+	sourcesFlag := fs.String("source", "", "comma-separated sources to crawl (default: all enabled)")
+	maxPagesFlag := fs.Int("max-pages", crawler.DefaultMaxListPages, "max list pages per source")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+
+	st, err := store.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
+	defer st.Close()
+
+	crawlCtx, cancel := context.WithTimeout(ctx, crawlTimeout)
+	defer cancel()
+
+	llmClient, embedClient := buildLLMClients(cfg)
+	pip := buildPipeline(st, llmClient, embedClient, cfg, log)
+
+	fetcher := crawler.NewFetcher(crawler.WithRealBrowser(), crawler.WithMaxListPages(*maxPagesFlag), crawler.WithLogger(log))
+	crawlRun := runner.New(st, fetcher, pip, scheduler.DefaultLockKey, log)
+	defer func() { _ = crawlRun.Close() }()
+
+	var sources []string
+	if *sourcesFlag != "" {
+		for _, s := range strings.Split(*sourcesFlag, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				sources = append(sources, s)
+			}
+		}
+	}
+	crawlErr := crawlRun.Run(crawlCtx, sources)
+
+	// Always run post-crawl maintenance (even after crawl/pipeline timeout or circuit trip)
+	// using a fresh bounded context canceled only if parent SIGINT/SIGTERM ctx was canceled.
+	if ctx.Err() == nil {
+		maintCtx, maintCancel := context.WithTimeout(ctx, maintenanceTimeout)
+		defer maintCancel()
+		runPostCrawlMaintenance(maintCtx, st, cfg, log)
+	}
+
+	if crawlErr != nil {
+		return crawlErr
 	}
 
 	log.Info("crawl complete")

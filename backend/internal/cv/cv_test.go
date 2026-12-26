@@ -373,6 +373,32 @@ func TestMatchCVConcurrencyLimit(t *testing.T) {
 	}
 }
 
+func TestMatchCVUsesSeparateEmbedClient(t *testing.T) {
+	chatSrv, chatClient := newFakeCVLLM(t)
+	embedSrv, embedClient := newFakeCVLLM(t)
+
+	m := NewMatcher(nil, chatClient).WithEmbedClient(embedClient)
+	m.matchCandidatesFn = func(ctx context.Context, embedding []float32, f store.CVMatchFilter, limit int) ([]store.CVMatchCandidate, error) {
+		return []store.CVMatchCandidate{
+			mkCandidate(1, "Go Engineer", "VNG", "HCM", []string{"go"}, 0.9),
+		}, nil
+	}
+
+	res, err := m.MatchCV(context.Background(), "Senior Go engineer", store.CVMatchFilter{}, "match-m", "embed-m", "extract-m")
+	if err != nil {
+		t.Fatalf("MatchCV: %v", err)
+	}
+	if len(res) != 1 {
+		t.Fatalf("len(res) = %d, want 1", len(res))
+	}
+	if chatSrv.chatCalls != 2 || chatSrv.embedCalls != 0 {
+		t.Errorf("chatSrv calls: chat=%d embed=%d, want 2/0", chatSrv.chatCalls, chatSrv.embedCalls)
+	}
+	if embedSrv.embedCalls != 1 || embedSrv.chatCalls != 0 {
+		t.Errorf("embedSrv calls: chat=%d embed=%d, want 0/1", embedSrv.chatCalls, embedSrv.embedCalls)
+	}
+}
+
 // ----- helpers -----
 
 func makeDocx(paragraphs []string, tables [][]string) ([]byte, error) {

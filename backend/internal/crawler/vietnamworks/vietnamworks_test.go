@@ -150,3 +150,56 @@ func TestAdapterRejectsForeignHostURL(t *testing.T) {
 		t.Fatalf("expected foreign-host job to be rejected, got %+v", jobs)
 	}
 }
+
+func TestAdapterCrawlStopsImmediatelyOnDuplicatePage(t *testing.T) {
+	list := readFixture(t, "list.html")
+
+	var pageRequests int
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pageRequests++
+		rewritten := strings.ReplaceAll(list, "https://www.vietnamworks.com", srv.URL)
+		_, _ = w.Write([]byte(rewritten))
+	}))
+	defer srv.Close()
+
+	f := crawler.NewFetcher(crawler.WithClient(srv.Client()), crawler.WithDelays(0, 0), crawler.WithMaxListPages(10))
+	a := New(f)
+	a.baseURL = srv.URL
+
+	var got []crawler.RawJob
+	err := a.Crawl(context.Background(), func(rj crawler.RawJob) (bool, error) {
+		got = append(got, rj)
+		// Return known=false so early-stop MUST come from duplicate-page seen tracking.
+		return false, nil
+	})
+	if err != nil {
+		t.Fatalf("Crawl: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("emitted %d jobs, want 2 (no duplicates re-emitted on page 2)", len(got))
+	}
+	if pageRequests != 2 {
+		t.Fatalf("pageRequests = %d, want 2 (stop immediately once page 2 yields 0 unseen IDs)", pageRequests)
+	}
+}
+
+func TestAdapterParseListJobsAndDates(t *testing.T) {
+	html := `<script id="__NEXT_DATA__">{"props":{"pageProps":{"jobsData":{"bestJobs":[{"title":"Go Dev","company":"VNG","jobId":101,"url":"https://www.vietnamworks.com/go-101-jd","approvedOn":"2026-12-20T08:00:00Z"}],"jobs":[{"title":"Go Dev","company":"VNG","jobId":101,"url":"https://www.vietnamworks.com/go-101-jd"},{"title":"Rust Dev","company":"FPT","jobId":102,"url":"https://www.vietnamworks.com/rust-102-jd","onlineDate":"2026-12-21"}]}}}}</script>`
+	jobs, hasNext, err := parseList(html, "https://www.vietnamworks.com")
+	if err != nil {
+		t.Fatalf("parseList: %v", err)
+	}
+	if !hasNext {
+		t.Fatal("expected hasNext=true")
+	}
+	if len(jobs) != 2 {
+		t.Fatalf("got %d jobs, want 2 deduplicated", len(jobs))
+	}
+	if jobs[0].PostedAt == nil || jobs[0].PostedAt.Format("2006-01-02") != "2026-12-20" {
+		t.Errorf("jobs[0].PostedAt = %v, want 2026-12-20", jobs[0].PostedAt)
+	}
+	if jobs[1].SourceJobID != "102" || jobs[1].PostedAt == nil || jobs[1].PostedAt.Format("2006-01-02") != "2026-12-21" {
+		t.Errorf("jobs[1] = %+v", jobs[1])
+	}
+}
