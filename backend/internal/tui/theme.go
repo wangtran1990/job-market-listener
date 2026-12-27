@@ -323,6 +323,12 @@ func ShortSource(src string) string {
 		return "tdev"
 	case "itviec":
 		return "itv"
+	case "greenhouse":
+		return "gh"
+	case "smartrecruiters":
+		return "sr"
+	case "ashby":
+		return "ashby"
 	default:
 		return TruncateANSI(src, 6)
 	}

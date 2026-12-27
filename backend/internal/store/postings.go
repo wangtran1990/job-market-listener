@@ -291,6 +291,90 @@ WHERE extraction_status = 'dead'
 	return cmd.RowsAffected(), nil
 }
 
+// ListKnownPostingTimestamps returns source_job_id -> COALESCE(posted_at, first_seen_at)
+// for already-extracted postings of a source so adapters can skip redundant detail fetches.
+func (s *Store) ListKnownPostingTimestamps(ctx context.Context, source string) (map[string]time.Time, error) {
+	const q = `
+SELECT source_job_id, COALESCE(posted_at, first_seen_at)
+FROM job_postings
+WHERE source = $1
+  AND extraction_status = 'done'
+`
+	rows, err := s.pool.Query(ctx, q, source)
+	if err != nil {
+		return nil, fmt.Errorf("list known posting timestamps: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]time.Time)
+	for rows.Next() {
+		var id string
+		var ts time.Time
+		if err := rows.Scan(&id, &ts); err != nil {
+			return nil, fmt.Errorf("scan known posting timestamp: %w", err)
+		}
+		out[id] = ts
+	}
+	return out, rows.Err()
+}
+
+// TouchPostingsLastSeen refreshes last_seen_at and last_crawl_run_id for known postings
+// skipped during incremental crawling, and advances linked canonical_jobs.last_seen_at.
+func (s *Store) TouchPostingsLastSeen(ctx context.Context, source string, runID int64, sourceJobIDs []string) (int64, error) {
+	if len(sourceJobIDs) == 0 {
+		return 0, nil
+	}
+	var touched int64
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		var runIDArg *int64
+		if runID > 0 {
+			runIDArg = &runID
+		}
+		const qPostings = `
+UPDATE job_postings
+SET last_seen_at = GREATEST(last_seen_at, now()),
+    last_crawl_run_id = COALESCE($2, last_crawl_run_id)
+WHERE source = $1
+  AND source_job_id = ANY($3::text[])
+`
+		cmd, err := tx.Exec(ctx, qPostings, source, runIDArg, sourceJobIDs)
+		if err != nil {
+			return fmt.Errorf("touch job_postings last_seen_at: %w", err)
+		}
+		touched = cmd.RowsAffected()
+
+		const qCanon = `
+WITH target AS (
+    SELECT DISTINCT jp.canonical_job_id AS id
+    FROM job_postings jp
+    WHERE jp.source = $1
+      AND jp.source_job_id = ANY($2::text[])
+      AND jp.canonical_job_id IS NOT NULL
+),
+locked AS (
+    SELECT c.id
+    FROM canonical_jobs c
+    JOIN target t ON t.id = c.id
+    ORDER BY c.id
+    FOR NO KEY UPDATE
+)
+UPDATE canonical_jobs c
+SET last_seen_at = GREATEST(c.last_seen_at, now()),
+    updated_at   = now()
+FROM locked l
+WHERE c.id = l.id
+`
+		if _, err := tx.Exec(ctx, qCanon, source, sourceJobIDs); err != nil {
+			return fmt.Errorf("touch canonical_jobs last_seen_at: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return touched, nil
+}
+
 func (s *Store) GetPipelineStatus(ctx context.Context, dailyBudget int64) (PipelineStatus, error) {
 	const q = `
 SELECT

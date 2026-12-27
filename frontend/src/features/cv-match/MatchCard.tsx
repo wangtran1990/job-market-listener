@@ -1,5 +1,5 @@
 import type { CVMatchItemDTO } from "../../api/types";
-import { formatSalaryVND, formatWorkMode } from "../../utils/format";
+import { formatSalaryVND, formatWorkMode, getSourceLabel } from "../../utils/format";
 import { getSafeExternalUrl } from "../../utils/url";
 
 interface MatchCardProps {
@@ -109,7 +109,7 @@ export function MatchCard({ item, index }: MatchCardProps) {
                     rel="noopener noreferrer"
                     className="source-link"
                   >
-                    {sl.source} → Mở trang gốc
+                    {getSourceLabel(sl.source)} → Mở trang gốc
                   </a>
                 </li>
               ))}

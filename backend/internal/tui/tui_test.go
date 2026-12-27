@@ -133,7 +133,8 @@ func TestFormattersAndVisualHelpers(t *testing.T) {
 		t.Fatal("expected invalid salary shortcut to return false")
 	}
 
-	if ShortSource("vietnamworks") != "vnw" || ShortSource("topdev") != "tdev" || ShortSource("itviec") != "itv" {
+	if ShortSource("vietnamworks") != "vnw" || ShortSource("topdev") != "tdev" || ShortSource("itviec") != "itv" ||
+		ShortSource("greenhouse") != "gh" || ShortSource("smartrecruiters") != "sr" || ShortSource("ashby") != "ashby" {
 		t.Fatal("ShortSource mismatch")
 	}
 

@@ -172,3 +172,92 @@ func derefI64(p *int64) int64 {
 	}
 	return *p
 }
+
+func TestNormalizeCity(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"Hà Nội", "Hanoi"},
+		{"Ha Noi, Vietnam", "Hanoi"},
+		{"HN", "Hanoi"},
+		{"Hanoi City (Vietnam)", "Hanoi"},
+		{"TP.HCM", "Ho Chi Minh"},
+		{"HCMC - Vietnam", "Ho Chi Minh"},
+		{"HCM", "Ho Chi Minh"},
+		{"Ho Chi Minh City, VN", "Ho Chi Minh"},
+		{"Hồ Chí Minh", "Ho Chi Minh"},
+		{"Sài Gòn", "Ho Chi Minh"},
+		{"Saigon", "Ho Chi Minh"},
+		{"Đà Nẵng, Vietnam", "Da Nang"},
+		{"Danang", "Da Nang"},
+		{"Cần Thơ", "Can Tho"},
+		{"Hải Phòng", "Hai Phong"},
+		{"Bắc Ninh", "Bac Ninh"},
+		{"Bình Dương", "Binh Duong"},
+		{"Đồng Nai", "Dong Nai"},
+		{"Hưng Yên", "Hung Yen"},
+		{"Hải Dương", "Hai Duong"},
+		{"Quảng Ninh", "Quang Ninh"},
+		{"Phú Thọ", "Phu Tho"},
+		{"Hà Nam", "Ha Nam"},
+		{"Sóc Trăng", "Soc Trang"},
+		{"Nghệ An", "Nghe An"},
+		{"Khánh Hòa", "Nha Trang"},
+		{"Nha Trang, Vietnam", "Nha Trang"},
+		{"Thừa Thiên Huế", "Hue"},
+		{"Huế", "Hue"},
+		{"Remote", "Remote"},
+		{"WFH", "Remote"},
+		{"Work from home", "Remote"},
+		{"Vung Tau, Vietnam", "Vung Tau"},
+	}
+	for _, tc := range tests {
+		if got := NormalizeCity(tc.in); got != tc.want {
+			t.Errorf("NormalizeCity(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestNormalizeLevel(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"  ", ""},
+		{"Intern", "Intern"},
+		{"Thực tập sinh", "Intern"},
+		{"Fresher", "Fresher"},
+		{"Entry-level", "Fresher"},
+		{"Junior", "Junior"},
+		{"Jr.", "Junior"},
+		{"Mid", "Mid-level"},
+		{"Middle", "Mid-level"},
+		{"Intermediate", "Mid-level"},
+		{"Experienced", "Mid-level"},
+		{"Experienced (non-manager)", "Mid-level"},
+		{"Senior (non-manager)", "Senior"},
+		{"Sr.", "Senior"},
+		{"Senior", "Senior"},
+		{"Tech Lead", "Lead"},
+		{"Staff", "Lead"},
+		{"Principal", "Lead"},
+		{"EM", "Manager"},
+		{"Head", "Manager"},
+		{"Head of Engineering", "Manager"},
+		{"Supervisor", "Manager"},
+		{"VP", "Director"},
+		{"C-level", "Director"},
+		{"Executive", "Director"},
+		{"Director", "Director"},
+		{"International Specialist", ""},
+	}
+	for _, tc := range tests {
+		if got := NormalizeLevel(tc.in); got != tc.want {
+			t.Errorf("NormalizeLevel(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

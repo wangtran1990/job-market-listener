@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,4 +62,24 @@ func TestCrawlAndMaintenanceTimeouts(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	runPostCrawlMaintenance(ctx, nil, config.Config{CompactAfterDedup: true}, nil)
+}
+
+func TestBoardConfigFromCfgAndReprocessDeadOnlyFlag(t *testing.T) {
+	bc := boardConfigFromCfg(config.Config{
+		GreenhouseBoards:      []string{"axon"},
+		SmartRecruitersBoards: []string{"Grab"},
+		AshbyBoards:           []string{"doit"},
+	})
+	if !slices.Equal(bc.Greenhouse, []string{"axon"}) ||
+		!slices.Equal(bc.SmartRecruiters, []string{"Grab"}) ||
+		!slices.Equal(bc.Ashby, []string{"doit"}) {
+		t.Fatalf("unexpected boardConfig: %+v", bc)
+	}
+
+	// Verify --dead-only parses cleanly and proceeds to LoadDBOnly check (no unknown flag error).
+	t.Setenv("DATABASE_URL", "")
+	err := runReprocess(context.Background(), []string{"--dead-only"})
+	if err == nil || !strings.Contains(err.Error(), "DATABASE_URL is required") {
+		t.Fatalf("runReprocess(--dead-only) err = %v, want DATABASE_URL is required", err)
+	}
 }

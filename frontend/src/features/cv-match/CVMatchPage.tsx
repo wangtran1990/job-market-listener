@@ -9,7 +9,7 @@ import type {
   PostedWithinDays,
   WorkMode,
 } from "../../api/types";
-import { WORK_MODE_LABELS } from "../../utils/format";
+import { getSourceLabel, WORK_MODE_LABELS } from "../../utils/format";
 import { FileDropzone } from "./FileDropzone";
 import { MatchCard } from "./MatchCard";
 
@@ -259,7 +259,7 @@ export function CVMatchPage() {
                   <option value="">Tất cả</option>
                   {facetsData.sources.map((s) => (
                     <option key={s} value={s}>
-                      {s}
+                      {getSourceLabel(s)}
                     </option>
                   ))}
                 </select>

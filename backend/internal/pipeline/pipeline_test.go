@@ -731,3 +731,60 @@ func TestPipelineGenericHTTP400IncrementsAttemptsWithoutFastTrip(t *testing.T) {
 		t.Errorf("status = %q, want dead after 3 attempts", ms.statusOf(1))
 	}
 }
+
+func TestPipelineFloatExpYearsAndCityLevelNormalization(t *testing.T) {
+	ms := newMemStore()
+	fl, client := newFakeLLMServer(t)
+	fl.responses = []string{
+		`{"role":"Backend Engineer","level":"Experienced (non-manager)","skills":["Go"],"salary_negotiable":true,"city":"TP.HCM, Vietnam","work_mode":"hybrid","exp_years_min":0.5,"exp_years_max":2.6,"summary":"Go role"}`,
+		`{"role":"Data Engineer","level":"Tech Lead","skills":["Python"],"salary_negotiable":true,"city":null,"work_mode":"onsite","exp_years_min":-2,"exp_years_max":99,"summary":"Data role"}`,
+	}
+	p := newTestPipeline(ms, client, 1_000_000).WithWorkers(1)
+	ms.AddPosting(store.JobPosting{
+		ID: 1, Source: "vietnamworks", SourceJobID: "1", RawTitle: "Go Dev",
+		URL: "u1", URLNorm: "u1", ContentHash: "h1", LastSeenAt: time.Now(),
+		ExtractionStatus: "pending", DedupStatus: "pending",
+	})
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run posting 1: %v", err)
+	}
+
+	rawCity := "Hà Nội, Vietnam"
+	ms.AddPosting(store.JobPosting{
+		ID: 2, Source: "greenhouse", SourceJobID: "2", RawTitle: "Data Lead",
+		City: &rawCity, URL: "u2", URLNorm: "u2", ContentHash: "h2", LastSeenAt: time.Now(),
+		ExtractionStatus: "pending", DedupStatus: "pending",
+	})
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run posting 2: %v", err)
+	}
+
+	m1 := ms.extracted[1]
+	if m1.ExpYearsMin == nil || *m1.ExpYearsMin != 1 || m1.ExpYearsMax == nil || *m1.ExpYearsMax != 3 {
+		t.Errorf("posting 1 exp_years = %v..%v, want 1..3", m1.ExpYearsMin, m1.ExpYearsMax)
+	}
+	if m1.City == nil || *m1.City != "Ho Chi Minh" {
+		t.Errorf("posting 1 city = %v, want Ho Chi Minh", m1.City)
+	}
+	if m1.Level == nil || *m1.Level != "Mid-level" {
+		t.Errorf("posting 1 level = %v, want Mid-level", m1.Level)
+	}
+
+	m2 := ms.extracted[2]
+	if m2.ExpYearsMin != nil || m2.ExpYearsMax != nil {
+		t.Errorf("posting 2 out-of-range exp_years should be nil, got %v..%v", m2.ExpYearsMin, m2.ExpYearsMax)
+	}
+	if m2.Level == nil || *m2.Level != "Lead" {
+		t.Errorf("posting 2 level = %v, want Lead", m2.Level)
+	}
+	// Canonical created for posting 2 should normalize fallback raw City "Hà Nội, Vietnam" -> "Hanoi".
+	foundHanoi := false
+	for _, c := range ms.canonicals {
+		if c.Title == "Data Lead" && c.City != nil && *c.City == "Hanoi" {
+			foundHanoi = true
+		}
+	}
+	if !foundHanoi {
+		t.Errorf("expected canonical for Data Lead with normalized fallback city Hanoi, got %+v", ms.canonicals)
+	}
+}

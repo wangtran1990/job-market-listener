@@ -129,6 +129,7 @@ JML_API_URL=http://127.0.0.1:8080
 | `PIPELINE_MAX_CONSECUTIVE_ERRORS` | `5` *(tùy chọn, `0` = tắt)* | Số lỗi retryable liên tiếp trước khi circuit breaker ngắt sớm lượt chạy (trả tin về `pending`, không đốt `dead`) |
 | `EMBEDDING_BASE_URL` | *(tùy chọn, mặc định `LLM_BASE_URL`)* | Base URL OpenAI-compatible riêng cho Embedding nếu tách provider |
 | `EMBEDDING_API_KEY` | *(tùy chọn, mặc định `LLM_API_KEY`)* | API key riêng cho Embedding khi cấu hình `EMBEDDING_BASE_URL` khác |
+| `GREENHOUSE_BOARDS`, `SMARTRECRUITERS_BOARDS`, `ASHBY_BOARDS` | *(tùy chọn, mặc định danh sách VN tech tích hợp)* | Danh sách board token/slug phân tách bằng dấu phẩy để tùy chỉnh nguồn ATS chính thức |
 
 *(Các biến tùy chọn cho chế độ Free-Tier web-only & retention như `ENABLE_CV_MATCH`, `WEB_ONLY`, `COMPACT_AFTER_DEDUP`, `EMBEDDING_RETENTION_DAYS`, `DEDUP_DECISION_RETENTION_DAYS`, `CRAWL_RUN_RETENTION_DAYS` được ghi chú đầy đủ trong [`.env.example`](./.env.example).)*
 
@@ -138,8 +139,8 @@ JML_API_URL=http://127.0.0.1:8080
 - **`JML_API_URL`**: `jml tui` sử dụng biến này (hoặc cờ `--api`) để kết nối tới `jml serve` qua HTTP REST; mặc định `http://127.0.0.1:<PORT>`.
 
 ### Tinh chỉnh Pipeline & Free-Tier CI (`.github/workflows/crawl.yml`)
-- Workflow crawl định kỳ hàng ngày trên GitHub Actions mặc định `max_pages=5` (50 IT jobs/trang), `PIPELINE_WORKERS=2`, `LLM_TIMEOUT_SECONDS=90`, `PIPELINE_MAX_CONSECUTIVE_ERRORS=5`, và hỗ trợ 2 secret tùy chọn `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` (để trống sẽ tự dùng `LLM_BASE_URL` / `LLM_API_KEY`).
-- Nếu provider có giới hạn rate nghiêm ngặt, có thể đặt thêm `LLM_RPM_LIMIT` để tiết lưu request ổn định và tránh chạm circuit breaker.
+- Workflow crawl định kỳ hàng ngày trên GitHub Actions chạy lúc `23 18 * * *` UTC (`01:23` giờ Việt Nam — phút off-peak tránh nghẽn hàng đợi `:00`), mặc định nguồn CI-safe JSON API `vietnamworks,greenhouse,smartrecruiters,ashby` (`topdev` và `itviec` vẫn giữ nguyên cho chế độ chạy cục bộ/self-hosted), `max_pages=5`, `PIPELINE_WORKERS=2`, `LLM_TIMEOUT_SECONDS=90`, `PIPELINE_MAX_CONSECUTIVE_ERRORS=5`.
+- Hỗ trợ `workflow_dispatch` inputs (`sources`, `max_pages`, `retry_dead` chạy `jml reprocess --dead-only` trước khi crawl), 2 secret tùy chọn `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` và 3 repository vars tùy chọn `GREENHOUSE_BOARDS` / `SMARTRECRUITERS_BOARDS` / `ASHBY_BOARDS`.
 - **Kiểm tra DB chỉ đọc (`.github/workflows/db-inspect.yml`)**: Chạy thủ công qua `workflow_dispatch` (`mode`: `full|summary|errors|samples`, `sample_limit`: `1–50`) dùng `secrets.DATABASE_URL` bên trong giao dịch `BEGIN READ ONLY` + `SET LOCAL statement_timeout = '15s'` (tương thích cả Neon direct & pooled endpoint) để xem tổng quan pipeline, dung lượng bảng, lỗi trích xuất/crawl và mẫu metrics chuẩn hóa qua `gh run view --log` mà không xuất nguyên văn JD (`raw_payload`) hay secret.
 - Lưu ý: Trên repository công khai, log GitHub Actions có thể đọc công khai — workflow chỉ xuất số liệu tổng hợp và metrics chuẩn hóa đã lược bỏ nguyên văn JD.
 
@@ -306,7 +307,7 @@ jml <serve|tui|crawl|reprocess|migrate> [args]
 | `jml serve` | Khởi động HTTP API, phục vụ Web Dashboard SPA, chạy nền worker pool (`pipeline`) và bộ lập lịch `scheduler` |
 | `jml tui [--api URL] [--token TOKEN]` | Khởi động Terminal UI (Bubble Tea) kết nối tới `JML_API_URL` (mặc định `http://127.0.0.1:<PORT>`) |
 | `jml crawl [--source s1,s2] [--max-pages N]` | Chạy crawl một lần (mặc định tất cả nguồn đang bật; `--max-pages` mặc định `50`) |
-| `jml reprocess [--since RFC3339]` | Reset trạng thái các `job_postings` (có `last_seen_at >= --since` nếu truyền) về `pending` để trích xuất/dedup lại |
+| `jml reprocess [--since RFC3339] [--dead-only]` | Reset trạng thái các `job_postings` (có `last_seen_at >= --since` nếu truyền; hoặc chỉ tin `dead`/`failed` khi truyền `--dead-only`) về `pending` để trích xuất/dedup lại |
 | `jml migrate <up\|down\|status>` | Thực thi hoặc kiểm tra trạng thái database migrations (`goose`) |
 
 Ví dụ qua Docker Compose:

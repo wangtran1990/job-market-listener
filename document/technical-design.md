@@ -582,3 +582,18 @@ Chuyển `vietnamworks` và `topdev` sang tiêu thụ trực tiếp JSON Search 
   - Giữ nguyên adapter hiện có cho các lượt chạy cục bộ/self-hosted (trên datacenter IP của GitHub Actions có thể gặp anti-bot và được phân loại `partial`).
 - **Free-Tier CI (`.github/workflows/crawl.yml`)**:
   - Điều chỉnh mặc định `max_pages` từ `10` xuống `5` (50 IT jobs/trang → tối đa 250 IT jobs/nguồn ≈ 500 IT jobs/lượt) để tối ưu thời gian chạy và hạn mức token LLM hàng ngày; vẫn cho phép override qua `workflow_dispatch`.
+
+### 8.7. Tối ưu Chất lượng Dữ liệu & Mở rộng Nguồn ATS Chính thức (Phase 15)
+Nâng cao tính nhất quán của dữ liệu trích xuất (M15.1) và mở rộng thêm 3 nguồn ATS JSON API công khai, thân thiện với GitHub Actions runner mà không thêm bảng DB mới (M15.3):
+- **M15.1 — Chất lượng dữ liệu, CLI & Lịch chạy off-peak**:
+  - **Làm tròn `exp_years` float**: hỗ trợ parse giá trị thập phân từ LLM (ví dụ `1.5` → `2`) an toàn trước khi lưu vào `SMALLINT`.
+  - **Chuẩn hóa `NormalizeCity` & `NormalizeLevel` (`internal/pipeline/normalize.go`)**: hợp nhất biến thể tên tỉnh/thành phố (ví dụ `Ha Noi`/`Hà Nội` → `Hanoi`, `TP.HCM`/`HCM` → `Ho Chi Minh`) và chuẩn hóa taxonomy `level` (`Intern`, `Fresher`, `Junior`, `Mid-level`, `Senior`, `Lead`, `Manager`, `Director`) đồng bộ với prompt `extract_jd.txt`.
+  - **Cờ `jml reprocess --dead-only`**: cho phép reset có chọn lọc các bản ghi `dead`/`failed` về `pending` (dùng trực tiếp từ CLI hoặc qua input `retry_dead` trên GitHub Actions).
+  - **Lịch chạy off-peak `23 18 * * *` UTC (`01:23` giờ Việt Nam)**: dịch khỏi phút `:00` để tránh hàng đợi chậm của GitHub Actions.
+- **M15.3 — 3 Nguồn ATS Chính thức (`greenhouse`, `smartrecruiters`, `ashby`)**:
+  - **Bộ lọc VN + IT dùng chung (`internal/crawler/atsfilter.go`)**: lọc tin tuyển dụng tại Việt Nam và thuộc nhóm kỹ thuật/IT, chuẩn hóa city/work_mode nhất quán trước khi phát `RawJob`.
+  - **3 Adapters tuân thủ duy nhất interface `crawler.Source`**:
+    - `greenhouse`, `smartrecruiters`, `ashby` gọi trực tiếp JSON public board APIs (qua `Fetcher.FetchJSON` chống SSRF), hỗ trợ cấu hình danh sách board tùy chọn qua `GREENHOUSE_BOARDS`, `SMARTRECRUITERS_BOARDS`, `ASHBY_BOARDS` (mặc định dùng danh sách các công ty công nghệ tại Việt Nam đã chọn lọc).
+  - **Tối ưu skipping khi tin ATS không đổi (`ListKnownPostingTimestamps`, `TouchPostingsLastSeen`)**: đối chiếu mốc `updated_at` trên board với DB để bỏ qua việc tải lại chi tiết tin chưa thay đổi và chỉ cập nhật hàng loạt `last_seen_at`.
+  - **Migration `00005_add_ats_sources.sql`**: seed 3 dòng `greenhouse`, `smartrecruiters`, `ashby` vào bảng `source_configs` (`SET lock_timeout = '3s'`, `ON CONFLICT DO NOTHING`; giữ nguyên đúng 6 bảng cốt lõi).
+  - **CI mặc định & UI/TUI**: `.github/workflows/crawl.yml` đặt nguồn mặc định `vietnamworks,greenhouse,smartrecruiters,ashby` (giữ `topdev`, `itviec` cho chế độ chạy cục bộ/self-hosted), hỗ trợ `vars.{GREENHOUSE,SMARTRECRUITERS,ASHBY}_BOARDS` và input `retry_dead`; Web Dashboard và Bubble Tea TUI bổ sung nhãn/badge màu và bộ lọc cho 3 nguồn ATS mới.

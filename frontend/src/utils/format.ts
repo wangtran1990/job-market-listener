@@ -25,6 +25,39 @@ export function formatWorkMode(mode: WorkMode | string | null | undefined): stri
   }
 }
 
+export const SOURCE_LABELS: Record<string, string> = {
+  itviec: "ITviec",
+  vietnamworks: "VietnamWorks",
+  topdev: "TopDev",
+  greenhouse: "Greenhouse",
+  smartrecruiters: "SmartRecruiters",
+  ashby: "Ashby",
+};
+
+const KNOWN_SOURCE_BADGES = new Set<string>([
+  "itviec",
+  "vietnamworks",
+  "topdev",
+  "greenhouse",
+  "smartrecruiters",
+  "ashby",
+]);
+
+export function getSourceLabel(source: string | null | undefined): string {
+  if (!source) return "—";
+  const normalized = source.trim().toLowerCase();
+  return SOURCE_LABELS[normalized] ?? source;
+}
+
+export function getSourceBadgeModifier(source: string | null | undefined): string {
+  if (!source) return "source-badge--default";
+  const normalized = source.trim().toLowerCase();
+  if (KNOWN_SOURCE_BADGES.has(normalized)) {
+    return `source-badge--${normalized}`;
+  }
+  return "source-badge--default";
+}
+
 export function formatSalaryVND(
   minVnd: number | null | undefined,
   maxVnd: number | null | undefined,

@@ -82,6 +82,9 @@ func TestOfflineGuards(t *testing.T) {
 	if _, err := s.GetTrendsSeries(ctx, "invalid", time.Now()); !errors.Is(err, ErrInvalidPeriod) {
 		t.Errorf("GetTrendsSeries invalid err = %v, want ErrInvalidPeriod", err)
 	}
+	if n, err := s.TouchPostingsLastSeen(ctx, "smartrecruiters", 1, nil); err != nil || n != 0 {
+		t.Errorf("TouchPostingsLastSeen(nil) = (%d, %v), want (0, nil)", n, err)
+	}
 
 	// Nil and zero AdvisoryLock Unlock should be safe & idempotent.
 	var nilLock *AdvisoryLock

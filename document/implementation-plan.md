@@ -263,3 +263,25 @@ M1 ───────┼──▶ Lane B (@go-specialist): M3 (4 crawlers + f
   - `gofmt`, `go vet ./...`, `go test -race -count=1 ./...` và `go build ./...` pass sạch (bao gồm fixture/unit tests cho `FetchJSON`/`PostJSON`, `NormalizeCompany`, `vietnamworks` IT filter/`approvedOn`, `topdev` polymorphic JSON & page-1 fallback).
   - `.github/workflows/crawl.yml` hợp lệ YAML (`ruby -ryaml`).
   - Tuân thủ đầy đủ `AGENTS.md` (6 bảng DB, leaf `store`/`llm`, 1 interface `crawler.Source`, không rò rỉ secret).
+
+---
+
+## 10. Kế hoạch Phase 15: Chất lượng Dữ liệu & Nguồn ATS Chính thức
+
+- **Mục tiêu**: Chuẩn hóa nhất quán `city`, `level`, `exp_years` trong pipeline trích xuất, bổ sung `jml reprocess --dead-only`, dời cron CI sang phút off-peak `23 18 * * *`, và mở rộng thêm 3 nguồn JSON API chính thức ổn định trên GitHub Actions (`greenhouse`, `smartrecruiters`, `ashby`).
+- **Các hạng mục triển khai**:
+  1. **M15.1 — Chất lượng dữ liệu & CLI (`@go-specialist`)**:
+     - Làm tròn `exp_years` float an toàn, bổ sung `NormalizeCity` & `NormalizeLevel` trong `internal/pipeline/normalize.go` và tinh chỉnh `backend/prompts/extract_jd.txt`.
+     - Thêm cờ `--dead-only` cho `jml reprocess` trong `backend/cmd/jml/main.go`.
+  2. **M15.3 — 3 Nguồn ATS Chính thức, Migration & TUI/Web UI (`@go-specialist`, `@ts-specialist`)**:
+     - Tạo `internal/crawler/atsfilter.go` và 3 adapter `greenhouse`, `smartrecruiters`, `ashby` (kèm biến tùy chọn `GREENHOUSE_BOARDS`, `SMARTRECRUITERS_BOARDS`, `ASHBY_BOARDS` trong `internal/config`).
+     - Thêm `ListKnownPostingTimestamps` và `TouchPostingsLastSeen` trong `internal/store/postings.go`, kết nối trong `internal/runner/runner.go`.
+     - Thêm migration `00005_add_ats_sources.sql` seed 3 nguồn mới vào `source_configs` (vẫn đúng 6 bảng DB).
+     - Cập nhật filter & source badges/styles trên Web Frontend (`frontend/src/`) và Bubble Tea TUI (`backend/internal/tui/`).
+  3. **CI Workflow, `.env.example` & Tài liệu (`@fixer`)**:
+     - Cập nhật `.github/workflows/crawl.yml`: cron `23 18 * * *`, input `retry_dead`, vars `GREENHOUSE_BOARDS`/`SMARTRECRUITERS_BOARDS`/`ASHBY_BOARDS`, nguồn CI mặc định `vietnamworks,greenhouse,smartrecruiters,ashby`.
+     - Đồng bộ `.env.example`, `README.md`, `document/technical-design.md` (§8.7), `document/implementation-plan.md` (§10), `document/tracking.md`.
+- **Verification Gates Phase 15**:
+  - `gofmt`, `go vet ./...`, `go test -race -count=1 ./...`, `go build ./...` pass sạch; Frontend `npx tsc --noEmit` & `npm run build` pass sạch.
+  - `@db-reviewer` xác nhận migration `00005_add_ats_sources.sql` an toàn (`lock_timeout = '3s'`, idempotent, đúng 6 bảng DB).
+  - `.github/workflows/crawl.yml` hợp lệ YAML (`ruby -ryaml`) và `bash -n`; tuân thủ đầy đủ `AGENTS.md`.

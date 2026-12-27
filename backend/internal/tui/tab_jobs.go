@@ -458,7 +458,7 @@ func (j *jobsState) activateFilterChip(app *AppModel) tea.Cmd {
 	case 4: // Source
 		opts := j.facets.Sources
 		if len(opts) == 0 {
-			opts = []string{"vietnamworks", "topdev", "itviec"}
+			opts = []string{"vietnamworks", "topdev", "itviec", "greenhouse", "smartrecruiters", "ashby"}
 		}
 		j.query.Source = cycleStringOption(j.query.Source, opts)
 	case 5: // Skill inline textinput
