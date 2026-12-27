@@ -210,6 +210,12 @@ func (a *Adapter) crawlBoard(ctx context.Context, slug string, seen map[string]s
 			}
 		}
 
+		postedAt := parseTimestamp(j.FirstPublished, j.UpdatedAt)
+		if !crawler.IsRecentPosting(postedAt, crawler.DefaultMaxATSPostingAge) {
+			skipped++
+			continue
+		}
+
 		bodyText := buildBody(j, company, dept)
 		rawJob := crawler.RawJob{
 			Source:      name,
@@ -219,7 +225,7 @@ func (a *Adapter) crawlBoard(ctx context.Context, slug string, seen map[string]s
 			CompanyRaw:  company,
 			City:        crawler.ExtractVietnamCity(j.Location.Name),
 			Body:        bodyText,
-			PostedAt:    parseTimestamp(j.FirstPublished, j.UpdatedAt),
+			PostedAt:    postedAt,
 		}
 		known, eerr := emit(rawJob)
 		if eerr != nil {

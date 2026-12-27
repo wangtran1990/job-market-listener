@@ -8,11 +8,16 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"job-market-listener/backend/internal/crawler"
 )
 
 func TestAdapterCrawlFiltersDoubleUnescapesAndIsolatesErrors(t *testing.T) {
+	recentDay := time.Now().UTC().AddDate(0, 0, -5).Truncate(time.Second)
+	recentPub := recentDay.Format(time.RFC3339)
+	recentUpd := time.Now().UTC().AddDate(0, 0, -4).Truncate(time.Second).Format(time.RFC3339)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/boards/axon/jobs", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("content") != "true" {
@@ -24,8 +29,8 @@ func TestAdapterCrawlFiltersDoubleUnescapesAndIsolatesErrors(t *testing.T) {
 					"id": 5001,
 					"title": "Senior Backend Engineer (Go)",
 					"company_name": "Axon",
-					"first_published": "2026-12-20T08:00:00Z",
-					"updated_at": "2026-12-21T08:00:00Z",
+					"first_published": "` + recentPub + `",
+					"updated_at": "` + recentUpd + `",
 					"location": {"name": "Ho Chi Minh City, Vietnam"},
 					"departments": [{"name": "Software Engineering"}],
 					"content": "&amp;lt;p&amp;gt;Build &amp;amp; scale Go services&amp;lt;/p&amp;gt;&amp;lt;ul&amp;gt;&amp;lt;li&amp;gt;PostgreSQL&amp;lt;/li&amp;gt;&amp;lt;/ul&amp;gt;"
@@ -33,6 +38,7 @@ func TestAdapterCrawlFiltersDoubleUnescapesAndIsolatesErrors(t *testing.T) {
 				{
 					"id": 5002,
 					"title": "Senior Backend Engineer",
+					"first_published": "` + recentPub + `",
 					"location": {"name": "Seattle, WA, USA"},
 					"departments": [{"name": "Engineering"}],
 					"content": "<p>US role</p>"
@@ -40,9 +46,18 @@ func TestAdapterCrawlFiltersDoubleUnescapesAndIsolatesErrors(t *testing.T) {
 				{
 					"id": 5003,
 					"title": "Technical Recruiter",
+					"first_published": "` + recentPub + `",
 					"location": {"name": "Ho Chi Minh City, Vietnam"},
 					"departments": [{"name": "Engineering"}],
 					"content": "<p>Recruiting</p>"
+				},
+				{
+					"id": 5004,
+					"title": "Stale Legacy Backend Engineer",
+					"first_published": "2021-01-10T08:00:00Z",
+					"location": {"name": "Ho Chi Minh City, Vietnam"},
+					"departments": [{"name": "Engineering"}],
+					"content": "<p>Old zombie posting</p>"
 				}
 			]
 		}`))
@@ -69,7 +84,7 @@ func TestAdapterCrawlFiltersDoubleUnescapesAndIsolatesErrors(t *testing.T) {
 		t.Fatalf("Crawl should succeed when at least one board succeeds: %v", err)
 	}
 	if len(got) != 1 {
-		t.Fatalf("got %d jobs, want 1 (VN + IT only): %+v", len(got), got)
+		t.Fatalf("got %d jobs, want 1 (VN + IT + recent only): %+v", len(got), got)
 	}
 
 	j := got[0]
@@ -79,8 +94,8 @@ func TestAdapterCrawlFiltersDoubleUnescapesAndIsolatesErrors(t *testing.T) {
 	if j.URL != srv.URL+"/axon/jobs/5001" {
 		t.Errorf("URL = %q, want %s/axon/jobs/5001", j.URL, srv.URL)
 	}
-	if j.PostedAt == nil || j.PostedAt.Format("2006-01-02") != "2026-12-20" {
-		t.Errorf("PostedAt = %v, want 2026-12-20", j.PostedAt)
+	if j.PostedAt == nil || !j.PostedAt.Equal(recentDay) {
+		t.Errorf("PostedAt = %v, want %v", j.PostedAt, recentDay)
 	}
 	if !strings.Contains(j.Body, "Build & scale Go services") || !strings.Contains(j.Body, "PostgreSQL") || strings.Contains(j.Body, "&lt;") {
 		t.Errorf("double HTML unescape / StripHTML failed: %q", j.Body)

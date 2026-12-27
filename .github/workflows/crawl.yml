@@ -75,6 +75,7 @@ jobs:
           EMBEDDING_MODEL: ${{ secrets.EMBEDDING_MODEL }}
           PIPELINE_WORKERS: "2"
           LLM_TIMEOUT_SECONDS: "90"
+          LLM_DAILY_TOKEN_BUDGET: ${{ vars.LLM_DAILY_TOKEN_BUDGET || '2000000' }}
           PIPELINE_MAX_CONSECUTIVE_ERRORS: "5"
           ENABLE_CV_MATCH: "false"
           COMPACT_AFTER_DEDUP: "true"

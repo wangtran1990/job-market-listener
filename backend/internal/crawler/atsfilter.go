@@ -3,7 +3,24 @@ package crawler
 import (
 	"regexp"
 	"strings"
+	"time"
 )
+
+// DefaultMaxATSPostingAge skips abandoned/zombie ATS postings older than 180 days.
+const DefaultMaxATSPostingAge = 180 * 24 * time.Hour
+
+// IsRecentPosting reports whether postedAt is within maxAge of the current UTC time.
+func IsRecentPosting(postedAt *time.Time, maxAge time.Duration) bool {
+	return IsRecentPostingAt(postedAt, time.Now().UTC(), maxAge)
+}
+
+// IsRecentPostingAt reports whether postedAt is nil, maxAge <= 0, or postedAt is within maxAge of now.
+func IsRecentPostingAt(postedAt *time.Time, now time.Time, maxAge time.Duration) bool {
+	if postedAt == nil || maxAge <= 0 {
+		return true
+	}
+	return now.Sub(*postedAt) <= maxAge
+}
 
 var atsPunctRe = regexp.MustCompile(`[^a-z0-9]+`)
 
@@ -126,6 +143,9 @@ var nonITTitleBlocklist = []string{
 	"sales executive",
 	"sales intern",
 	"sales engineer",
+	"sales development",
+	"academic partnerships",
+	"territory ecosystem",
 	"business development",
 	"store manager",
 	"chef",

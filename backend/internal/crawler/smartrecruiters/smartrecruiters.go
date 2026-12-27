@@ -26,7 +26,7 @@ const (
 	maxBodyRunes      = 6000
 )
 
-// DefaultBoards is the curated list of Vietnam IT SmartRecruiters company identifiers.
+// DefaultBoards is the curated list of active Vietnam IT SmartRecruiters company identifiers.
 var DefaultBoards = []string{
 	"Grab",
 	"BoschGroup",
@@ -34,11 +34,7 @@ var DefaultBoards = []string{
 	"CarousellGroup",
 	"SMGSwissMarketplaceGroup",
 	"SmartDev1",
-	"SmartOSC",
 	"SAPITBusinessSysteme",
-	"LecleVietnam1",
-	"KVYTECHNOLOGY",
-	"XeniaTech",
 }
 
 type listResponse struct {
@@ -238,6 +234,10 @@ func (a *Adapter) crawlBoard(ctx context.Context, slug string, seen map[string]s
 			seen[sourceJobID] = struct{}{}
 
 			releasedAt := parseRFC3339(item.ReleasedDate)
+			if !crawler.IsRecentPosting(releasedAt, crawler.DefaultMaxATSPostingAge) {
+				skipped++
+				continue
+			}
 			if a.skipKnown != nil && a.skipKnown(sourceJobID, releasedAt) {
 				skipped++
 				continue

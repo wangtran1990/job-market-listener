@@ -752,11 +752,15 @@ func (f *Fetcher) doJSON(ctx context.Context, method, rawURL string, payload []b
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	const maxBody = 10 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
+		if len(body) > maxBody {
+			body = body[:maxBody]
+		}
 		challenge := isChallenge(resp, body)
 		f.log().Warn("crawler json http error response",
 			"url", urlHostPath(rawURL),
@@ -769,6 +773,13 @@ func (f *Fetcher) doJSON(ctx context.Context, method, rawURL string, payload []b
 			URL:        rawURL,
 			Challenge:  challenge,
 		}
+	}
+	if len(body) > maxBody {
+		f.log().Warn("crawler json response exceeded size limit",
+			"url", urlHostPath(rawURL),
+			"limit_bytes", maxBody,
+		)
+		return nil, fmt.Errorf("response body exceeded %d byte limit", maxBody)
 	}
 	return body, nil
 }
