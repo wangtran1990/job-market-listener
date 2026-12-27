@@ -57,6 +57,9 @@ type Config struct {
 	EmbeddingRetentionDays       int
 	DedupDecisionRetentionDays   int
 	CrawlRunRetentionDays        int
+	GreenhouseBoards             []string
+	SmartRecruitersBoards        []string
+	AshbyBoards                  []string
 }
 
 func Load() (Config, error) {
@@ -163,6 +166,27 @@ func load(getenv func(string) string) (Config, error) {
 		embeddingAPIKey = llmAPIKey
 	}
 
+	csvVal := func(key string) []string {
+		raw := strings.TrimSpace(getenv(key))
+		if raw == "" {
+			return nil
+		}
+		var out []string
+		seen := make(map[string]struct{})
+		for _, part := range strings.Split(raw, ",") {
+			v := strings.TrimSpace(part)
+			if v == "" {
+				continue
+			}
+			if _, dup := seen[v]; dup {
+				continue
+			}
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+		return out
+	}
+
 	port := intVal("PORT", defaultPort)
 	cfg := Config{
 		DatabaseURL:                  req("DATABASE_URL"),
@@ -192,6 +216,9 @@ func load(getenv func(string) string) (Config, error) {
 		EmbeddingRetentionDays:       intVal("EMBEDDING_RETENTION_DAYS", defaultEmbeddingRetentionDays),
 		DedupDecisionRetentionDays:   intVal("DEDUP_DECISION_RETENTION_DAYS", defaultDedupDecisionRetentionDays),
 		CrawlRunRetentionDays:        intVal("CRAWL_RUN_RETENTION_DAYS", defaultCrawlRunRetentionDays),
+		GreenhouseBoards:             csvVal("GREENHOUSE_BOARDS"),
+		SmartRecruitersBoards:        csvVal("SMARTRECRUITERS_BOARDS"),
+		AshbyBoards:                  csvVal("ASHBY_BOARDS"),
 	}
 
 	if cfg.LLMBaseURL != "" {

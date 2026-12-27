@@ -27,6 +27,8 @@ import {
   formatDuration,
   formatNextSchedule,
   formatTimeHMS,
+  getSourceBadgeModifier,
+  getSourceLabel,
   viNumberFormatter,
 } from "../../utils/format";
 import { SourceToggle } from "./SourceToggle";
@@ -47,31 +49,12 @@ const WORKER_STEP_LABELS: Record<string, string> = {
   save: "Lưu DB",
 };
 
-const SOURCE_LABELS: Record<string, string> = {
-  itviec: "ITviec",
-  vietnamworks: "VietnamWorks",
-  topdev: "TopDev",
-};
-
 type StepStatus = "is-active" | "is-done" | "is-paused" | "is-idle";
 
 function getWorkerStepLabel(step: string | null | undefined): string {
   if (!step) return "Đang xử lý";
   const normalized = step.trim().toLowerCase();
   return WORKER_STEP_LABELS[normalized] ?? step;
-}
-
-function getSourceLabel(source: string): string {
-  const normalized = source.trim().toLowerCase();
-  return SOURCE_LABELS[normalized] ?? source;
-}
-
-function getSourceBadgeModifier(source: string): string {
-  const normalized = source.trim().toLowerCase();
-  if (normalized === "itviec" || normalized === "vietnamworks" || normalized === "topdev") {
-    return `source-badge--${normalized}`;
-  }
-  return "source-badge--default";
 }
 
 function computeElapsedSeconds(
@@ -1049,7 +1032,11 @@ export function OpsPage() {
                       #{r.id}
                     </td>
                     <td data-label="Nguồn" className="ops-runs__cell">
-                      {r.source}
+                      <span
+                        className={`source-badge ${getSourceBadgeModifier(r.source)}`}
+                      >
+                        {getSourceLabel(r.source)}
+                      </span>
                     </td>
                     <td data-label="Trạng thái" className="ops-runs__cell">
                       <span className={`run-status run-status--${r.status}`}>

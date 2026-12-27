@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -829,10 +830,11 @@ func (p *Pipeline) processItem(parentCtx, batchCtx context.Context, cb *runCircu
 		return fmt.Errorf("record extract usage: %w", err)
 	}
 
-	var metrics store.ExtractedMetrics
-	if err := json.Unmarshal([]byte(llm.TrimJSONFence(content)), &metrics); err != nil {
+	var wire extractedMetricsWire
+	if err := json.Unmarshal([]byte(llm.TrimJSONFence(content)), &wire); err != nil {
 		return p.fail(parentCtx, j, "parse", fmt.Sprintf("invalid extract JSON: %v", err))
 	}
+	metrics := wire.toStoreMetrics()
 
 	// --- Validate & normalize experience range ---
 	if err := validateAndSanitizeMetrics(&metrics); err != nil {
@@ -954,10 +956,17 @@ func buildEmbeddingText(rawTitle string, m *store.ExtractedMetrics) string {
 }
 
 func pickCity(extracted, raw *string) *string {
-	if extracted != nil && strings.TrimSpace(*extracted) != "" {
-		return extracted
+	if extracted != nil {
+		if c := NormalizeCity(*extracted); c != "" {
+			return &c
+		}
 	}
-	return raw
+	if raw != nil {
+		if c := NormalizeCity(*raw); c != "" {
+			return &c
+		}
+	}
+	return nil
 }
 
 func (p *Pipeline) dedupItem(ctx context.Context, cb *runCircuit, j store.JobPosting, companyNorm string, city *string, postedAt *time.Time, embedding []float32, skills []string) error {
@@ -1276,7 +1285,47 @@ func readPrompt(name string) (string, error) {
 	return string(b), nil
 }
 
+// extractedMetricsWire accepts float64 exp_years from LLMs (e.g. 0.5 or 1.5)
+// and rounds them into int16 for store.ExtractedMetrics without failing JSON unmarshal.
+type extractedMetricsWire struct {
+	store.ExtractedMetrics
+	ExpYearsMin *float64 `json:"exp_years_min,omitempty"`
+	ExpYearsMax *float64 `json:"exp_years_max,omitempty"`
+}
+
+func roundExpYears(v *float64) *int16 {
+	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 || *v > 50 {
+		return nil
+	}
+	r := int16(math.Round(*v))
+	return &r
+}
+
+func (w extractedMetricsWire) toStoreMetrics() store.ExtractedMetrics {
+	m := w.ExtractedMetrics
+	m.ExpYearsMin = roundExpYears(w.ExpYearsMin)
+	m.ExpYearsMax = roundExpYears(w.ExpYearsMax)
+	return m
+}
+
 func validateAndSanitizeMetrics(m *store.ExtractedMetrics) error {
+	if m.City != nil {
+		c := NormalizeCity(*m.City)
+		if c == "" {
+			m.City = nil
+		} else {
+			m.City = &c
+		}
+	}
+	if m.Level != nil {
+		lvl := NormalizeLevel(*m.Level)
+		if lvl == "" {
+			m.Level = nil
+		} else {
+			m.Level = &lvl
+		}
+	}
+
 	mm := map[string]any{}
 	if m.WorkMode != nil {
 		mm["work_mode"] = *m.WorkMode

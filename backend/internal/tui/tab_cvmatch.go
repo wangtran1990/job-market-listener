@@ -451,7 +451,7 @@ func (c *cvMatchState) activateFilterChip(app *AppModel) tea.Cmd {
 	case 5: // Source
 		opts := c.facets.Sources
 		if len(opts) == 0 {
-			opts = []string{"vietnamworks", "topdev", "itviec"}
+			opts = []string{"vietnamworks", "topdev", "itviec", "greenhouse", "smartrecruiters", "ashby"}
 		}
 		c.filter.Source = cyclePtrOption(c.filter.Source, opts)
 	case 6: // MinSalary

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -91,6 +92,9 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.EmbeddingAPIKey != "sk-test-key" {
 		t.Errorf("EmbeddingAPIKey = %q, want fallback to LLM_API_KEY", cfg.EmbeddingAPIKey)
 	}
+	if len(cfg.GreenhouseBoards) != 0 || len(cfg.SmartRecruitersBoards) != 0 || len(cfg.AshbyBoards) != 0 {
+		t.Errorf("expected empty default ATS board overrides, got gh=%v sr=%v ashby=%v", cfg.GreenhouseBoards, cfg.SmartRecruitersBoards, cfg.AshbyBoards)
+	}
 }
 
 func TestLoad_Overrides(t *testing.T) {
@@ -115,6 +119,9 @@ func TestLoad_Overrides(t *testing.T) {
 	env["PIPELINE_MAX_CONSECUTIVE_ERRORS"] = "0"
 	env["EMBEDDING_BASE_URL"] = "https://embed.example.com/v1/"
 	env["EMBEDDING_API_KEY"] = "sk-embed-key"
+	env["GREENHOUSE_BOARDS"] = "axon, opswat, axon"
+	env["SMARTRECRUITERS_BOARDS"] = "Grab,BoschGroup"
+	env["ASHBY_BOARDS"] = "doit, Infinite Lambda"
 
 	cfg, err := load(envLookup(env))
 	if err != nil {
@@ -129,6 +136,11 @@ func TestLoad_Overrides(t *testing.T) {
 		cfg.PipelineMaxConsecutiveErrors != 0 || cfg.EmbeddingBaseURL != "https://embed.example.com/v1" ||
 		cfg.EmbeddingAPIKey != "sk-embed-key" {
 		t.Errorf("unexpected overrides: %+v", cfg)
+	}
+	if !slices.Equal(cfg.GreenhouseBoards, []string{"axon", "opswat"}) ||
+		!slices.Equal(cfg.SmartRecruitersBoards, []string{"Grab", "BoschGroup"}) ||
+		!slices.Equal(cfg.AshbyBoards, []string{"doit", "Infinite Lambda"}) {
+		t.Errorf("unexpected ATS board overrides: gh=%v sr=%v ashby=%v", cfg.GreenhouseBoards, cfg.SmartRecruitersBoards, cfg.AshbyBoards)
 	}
 }
 

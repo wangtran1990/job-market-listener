@@ -20,6 +20,7 @@
 - [x] Phase 12: Triển khai Free-Tier Low-Storage & Cờ tính năng CV Matching
 - [x] Phase 13: Hardening Pipeline Resilience, Crawler Observability & Free-Tier CI
 - [x] Phase 14: Nâng cấp Crawler VietnamWorks & TopDev sang JSON Search API (100% IT) & sửa NormalizeCompany
+- [x] Phase 15: Tối ưu Chất lượng Dữ liệu & Mở rộng 3 Nguồn ATS Chính thức (Greenhouse, SmartRecruiters, Ashby)
 
 ## Nhật ký hành động (Step-by-step Action Log)
 
@@ -83,3 +84,7 @@
 | 56 | Phase 14 | Nâng cấp `crawler.Fetcher` (`FetchJSON`/`PostJSON`/`HTTPStatusError`/`StripHTML`), sửa `NormalizeCompany` phrase-level stripping, chuyển `vietnamworks` & `topdev` sang JSON Search API (100% IT, `posted_at`, 50 jobs/trang) và giữ nguyên `itviec` | `@go-specialist` | `backend/internal/crawler/{crawler.go,vietnamworks/,topdev/}` & tests | `[x]` Done |
 | 57 | Phase 14 | Cập nhật `.github/workflows/crawl.yml` (`max_pages=5`), `README.md` và tài liệu thiết kế/kế hoạch/tracking (`technical-design.md`, `implementation-plan.md`, `tracking.md`) | `@fixer` | `.github/workflows/crawl.yml`, `README.md`, `document/*.md` | `[x]` Done |
 | 58 | Phase 14 | Verification & Audit độc lập (`go test -race`, `go vet`, `go build`, YAML validation, `AGENTS.md` compliance), commit & PR Phase 14 | `@reviewer`, `@fixer` | Review **PASS** (16/16 Go packages `-race`, `gofmt`/`go vet`/`go build` clean, YAML valid, `AGENTS.md` PASS) & Phase 14 commit/PR | `[x]` Done |
+| 59 | Phase 15 | M15.1 — Chất lượng dữ liệu & CLI (`exp_years` float rounding, `NormalizeCity`/`NormalizeLevel`, prompt `extract_jd.txt`, `jml reprocess --dead-only`) | `@go-specialist` | `backend/internal/pipeline/`, `backend/prompts/extract_jd.txt`, `backend/cmd/jml/` | `[x]` Done |
+| 60 | Phase 15 | M15.3 — 3 nguồn ATS chính thức (`atsfilter.go`, `greenhouse`/`smartrecruiters`/`ashby`, `ListKnownPostingTimestamps`/`TouchPostingsLastSeen`, migration `00005_add_ats_sources.sql`, config & TUI/Web UI badges/filters) | `@go-specialist`, `@ts-specialist` | `backend/internal/{crawler,config,store,runner,tui}/`, `backend/migrations/00005_add_ats_sources.sql`, `frontend/src/` | `[x]` Done |
+| 61 | Phase 15 | Cập nhật `.github/workflows/crawl.yml` (cron `23 18 * * *`, `retry_dead`, ATS board vars, default CI sources), `.env.example`, `README.md` & tài liệu (`technical-design.md`, `implementation-plan.md`, `tracking.md`) | `@fixer` | `.github/workflows/crawl.yml`, `.env.example`, `README.md`, `document/*.md` | `[x]` Done |
+| 62 | Phase 15 | Verification & Audit độc lập (`@reviewer`, `@db-reviewer`: `go test -race`, `tsc`/`vite build`, migration `00005`, YAML/`bash -n`, `AGENTS.md`), commit & PR Phase 15 | `@reviewer`, `@db-reviewer`, `@fixer` | Review **PASS** (`@reviewer` + `@db-reviewer`: 19/19 Go packages `-race`, `tsc`+`vite build` clean, migration `00005` PASS, `AGENTS.md` PASS) & Phase 15 commit/PR | `[x]` Done |

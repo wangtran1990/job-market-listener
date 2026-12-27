@@ -13,7 +13,10 @@ import (
 	"time"
 
 	"job-market-listener/backend/internal/crawler"
+	"job-market-listener/backend/internal/crawler/ashby"
+	"job-market-listener/backend/internal/crawler/greenhouse"
 	"job-market-listener/backend/internal/crawler/itviec"
+	"job-market-listener/backend/internal/crawler/smartrecruiters"
 	"job-market-listener/backend/internal/crawler/topdev"
 	"job-market-listener/backend/internal/crawler/vietnamworks"
 	"job-market-listener/backend/internal/pipeline"
@@ -34,6 +37,13 @@ type CrawlSnapshot struct {
 	ActiveSources    []string // sorted ascending
 }
 
+// BoardConfig holds optional per-ATS board slug overrides.
+type BoardConfig struct {
+	Greenhouse      []string
+	SmartRecruiters []string
+	Ashby           []string
+}
+
 // CrawlRunner coordinates multi-source crawling and pipeline draining.
 // Concurrency is protected by PostgreSQL advisory locks, a local mutex for
 // lifecycle transitions, and a WaitGroup tracking background runs.
@@ -43,6 +53,7 @@ type CrawlRunner struct {
 	pip     *pipeline.Pipeline
 	lockKey int64
 	log     *slog.Logger
+	boards  BoardConfig
 
 	mu     sync.Mutex
 	closed bool
@@ -58,13 +69,15 @@ type CrawlRunner struct {
 	activeSources    map[string]struct{}
 
 	// unexported test seams for offline unit testing without live Postgres
-	tryLockFn   func(ctx context.Context, key int64) (unlock func(context.Context) error, acquired bool, err error)
-	listSrcFn   func(ctx context.Context) ([]store.SourceConfig, error)
-	startRunFn  func(ctx context.Context, source string) (int64, error)
-	finishRunFn func(ctx context.Context, runID int64, status string, fetched, new_, updated, skipped, failed int, errorSummary *string) error
-	upsertFn    crawler.UpsertFunc
-	buildSrcFn  func(name string, f *crawler.Fetcher) crawler.Source
-	drainFn     func(ctx context.Context) error
+	tryLockFn     func(ctx context.Context, key int64) (unlock func(context.Context) error, acquired bool, err error)
+	listSrcFn     func(ctx context.Context) ([]store.SourceConfig, error)
+	startRunFn    func(ctx context.Context, source string) (int64, error)
+	finishRunFn   func(ctx context.Context, runID int64, status string, fetched, new_, updated, skipped, failed int, errorSummary *string) error
+	upsertFn      crawler.UpsertFunc
+	buildSrcFn    func(name string, f *crawler.Fetcher) crawler.Source
+	drainFn       func(ctx context.Context) error
+	listKnownTSFn func(ctx context.Context, source string) (map[string]time.Time, error)
+	touchLastFn   func(ctx context.Context, source string, runID int64, sourceJobIDs []string) (int64, error)
 }
 
 // New constructs a CrawlRunner wired to concrete store, fetcher, and pipeline.
@@ -132,6 +145,34 @@ func (r *CrawlRunner) upsertPosting() crawler.UpsertFunc {
 	return r.store.UpsertPosting
 }
 
+// WithBoardConfig sets optional per-ATS curated board slug overrides.
+func (r *CrawlRunner) WithBoardConfig(bc BoardConfig) *CrawlRunner {
+	if r != nil {
+		r.boards = bc
+	}
+	return r
+}
+
+func (r *CrawlRunner) listKnownTimestamps(ctx context.Context, source string) (map[string]time.Time, error) {
+	if r.listKnownTSFn != nil {
+		return r.listKnownTSFn(ctx, source)
+	}
+	if r.store == nil {
+		return nil, nil
+	}
+	return r.store.ListKnownPostingTimestamps(ctx, source)
+}
+
+func (r *CrawlRunner) touchLastSeen(ctx context.Context, source string, runID int64, sourceJobIDs []string) (int64, error) {
+	if r.touchLastFn != nil {
+		return r.touchLastFn(ctx, source, runID, sourceJobIDs)
+	}
+	if r.store == nil {
+		return 0, nil
+	}
+	return r.store.TouchPostingsLastSeen(ctx, source, runID, sourceJobIDs)
+}
+
 func (r *CrawlRunner) buildAdapter(name string, f *crawler.Fetcher) crawler.Source {
 	if r.buildSrcFn != nil {
 		return r.buildSrcFn(name, f)
@@ -143,6 +184,12 @@ func (r *CrawlRunner) buildAdapter(name string, f *crawler.Fetcher) crawler.Sour
 		return topdev.New(f)
 	case "itviec":
 		return itviec.New(f)
+	case "greenhouse":
+		return greenhouse.New(f).WithBoards(r.boards.Greenhouse).WithLogger(r.log)
+	case "smartrecruiters":
+		return smartrecruiters.New(f).WithBoards(r.boards.SmartRecruiters).WithLogger(r.log)
+	case "ashby":
+		return ashby.New(f).WithBoards(r.boards.Ashby).WithLogger(r.log)
 	default:
 		return nil
 	}
@@ -365,7 +412,44 @@ func (r *CrawlRunner) runOneSource(ctx context.Context, src crawler.Source, upse
 		}
 	}()
 
+	var (
+		skippedMu  sync.Mutex
+		skippedIDs []string
+	)
+	if sr, ok := src.(*smartrecruiters.Adapter); ok {
+		knownTS, kerr := r.listKnownTimestamps(ctx, src.Name())
+		if kerr != nil {
+			r.log.Warn("list known posting timestamps failed; crawling without skip cache",
+				"source", src.Name(), "error", kerr)
+		} else if len(knownTS) > 0 {
+			sr.WithSkipKnown(func(sourceJobID string, releasedAt *time.Time) bool {
+				ts, exists := knownTS[sourceJobID]
+				if !exists {
+					return false
+				}
+				if releasedAt == nil || !releasedAt.Truncate(time.Second).After(ts.Truncate(time.Second)) {
+					skippedMu.Lock()
+					skippedIDs = append(skippedIDs, sourceJobID)
+					skippedMu.Unlock()
+					return true
+				}
+				return false
+			})
+		}
+	}
+
 	res = crawler.RunSource(ctx, src, runID, nil, upsert)
+	if len(skippedIDs) > 0 {
+		touchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishRunTimeout)
+		if _, terr := r.touchLastSeen(touchCtx, src.Name(), runID, skippedIDs); terr != nil {
+			r.log.Warn("touch skipped postings last_seen failed",
+				"source", src.Name(), "run_id", runID, "count", len(skippedIDs), "error", terr)
+		}
+		cancel()
+		res.Fetched += len(skippedIDs)
+		res.Skipped += len(skippedIDs)
+	}
+
 	status = classifyRunStatus(res)
 	if res.Fetched == 0 && res.Failed == 0 && res.Error == "" {
 		res.Error = zeroJobsErrorSummary

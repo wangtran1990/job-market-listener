@@ -2,12 +2,12 @@ name: Scheduled Crawl
 
 on:
   schedule:
-    # 01:00 Asia/Ho_Chi_Minh (18:00 UTC), once daily
-    - cron: '0 18 * * *'
+    # 01:23 Asia/Ho_Chi_Minh (18:23 UTC), once daily (off-peak minute)
+    - cron: '23 18 * * *'
   workflow_dispatch:
     inputs:
       sources:
-        description: 'Comma-separated sources (empty = all enabled)'
+        description: 'Comma-separated sources (empty = default CI sources: vietnamworks,greenhouse,smartrecruiters,ashby)'
         required: false
         default: ''
         type: string
@@ -16,6 +16,11 @@ on:
         required: false
         default: '5'
         type: string
+      retry_dead:
+        description: 'Reset dead/failed postings before crawl (jml reprocess --dead-only)'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: jml-crawl
@@ -76,12 +81,19 @@ jobs:
           EMBEDDING_RETENTION_DAYS: "30"
           DEDUP_DECISION_RETENTION_DAYS: "30"
           CRAWL_RUN_RETENTION_DAYS: "90"
+          GREENHOUSE_BOARDS: ${{ vars.GREENHOUSE_BOARDS }}
+          SMARTRECRUITERS_BOARDS: ${{ vars.SMARTRECRUITERS_BOARDS }}
+          ASHBY_BOARDS: ${{ vars.ASHBY_BOARDS }}
           CRAWL_SOURCES: ${{ inputs.sources }}
           CRAWL_MAX_PAGES: ${{ inputs.max_pages }}
+          RETRY_DEAD: ${{ inputs.retry_dead }}
         run: |
-          MAX_PAGES="${CRAWL_MAX_PAGES:-5}"
-          ARGS=(--max-pages "$MAX_PAGES")
-          if [ -n "$CRAWL_SOURCES" ]; then
-            ARGS+=(--source "$CRAWL_SOURCES")
+          if [ "${RETRY_DEAD:-false}" = "true" ]; then
+            ./jml reprocess --dead-only
           fi
-          ./jml crawl "${ARGS[@]}"
+          MAX_PAGES="${CRAWL_MAX_PAGES:-5}"
+          SOURCES="${CRAWL_SOURCES:-vietnamworks,greenhouse,smartrecruiters,ashby}"
+          if [ -z "${SOURCES// /}" ]; then
+            SOURCES="vietnamworks,greenhouse,smartrecruiters,ashby"
+          fi
+          ./jml crawl --max-pages "$MAX_PAGES" --source "$SOURCES"

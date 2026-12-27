@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -389,5 +391,130 @@ func TestCrawlRunnerLogsErrorOnFailure(t *testing.T) {
 	out := logBuf.String()
 	if !strings.Contains(out, "source crawl complete") || !strings.Contains(out, "HTTP 403") {
 		t.Errorf("expected error detail in source crawl complete log, got:\n%s", out)
+	}
+}
+
+func TestCrawlRunnerBuildsATSAdapters(t *testing.T) {
+	r := New(nil, crawler.NewFetcher(crawler.WithDelays(0, 0)), nil, 0, slog.New(slog.NewTextHandler(io.Discard, nil))).
+		WithBoardConfig(BoardConfig{
+			Greenhouse:      []string{"axon"},
+			SmartRecruiters: []string{"Grab"},
+			Ashby:           []string{"doit"},
+		})
+	for _, src := range []string{"vietnamworks", "topdev", "itviec", "greenhouse", "smartrecruiters", "ashby"} {
+		a := r.buildAdapter(src, r.fetcher.CloneForSource())
+		if a == nil || a.Name() != src {
+			t.Errorf("buildAdapter(%q) = %v, want non-nil adapter with Name()=%q", src, a, src)
+		}
+	}
+	if a := r.buildAdapter("unknown", r.fetcher.CloneForSource()); a != nil {
+		t.Errorf("buildAdapter(unknown) = %v, want nil", a)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCrawlRunnerSmartRecruitersSkipKnownAndTouch(t *testing.T) {
+	lock := &testLock{}
+	var detailCalls int32
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/v1/companies/Grab/postings":
+				body := `{
+					"totalFound": 2,
+					"offset": 0,
+					"limit": 100,
+					"content": [
+						{
+							"id": "known-1",
+							"name": "Senior Go Engineer",
+							"ref": "https://api.smartrecruiters.com/v1/companies/Grab/postings/known-1",
+							"releasedDate": "2026-12-20T10:00:00Z",
+							"location": {"city": "Ho Chi Minh", "country": "vn"},
+							"company": {"name": "Grab"},
+							"department": {"label": "Engineering"}
+						},
+						{
+							"id": "new-2",
+							"name": "Staff Backend Engineer",
+							"ref": "https://api.smartrecruiters.com/v1/companies/Grab/postings/new-2",
+							"releasedDate": "2026-12-25T10:00:00Z",
+							"location": {"city": "Ho Chi Minh", "country": "vn"},
+							"company": {"name": "Grab"},
+							"department": {"label": "Engineering"}
+						}
+					]
+				}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			case "/v1/companies/Grab/postings/new-2":
+				atomic.AddInt32(&detailCalls, 1)
+				body := `{"jobAd":{"sections":{"jobDescription":{"text":"<p>Build Go systems</p>"}}}}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			default:
+				t.Errorf("unexpected HTTP request to %s (known-1 detail must be skipped!)", req.URL.String())
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
+			}
+		}),
+	}
+
+	var (
+		gotStatus     string
+		gotFetched    int
+		gotNew        int
+		gotSkipped    int
+		touchedSource string
+		touchedRunID  int64
+		touchedJobIDs []string
+	)
+	f := crawler.NewFetcher(crawler.WithClient(client), crawler.WithDelays(0, 0))
+	r := New(nil, f, nil, 0, slog.New(slog.NewTextHandler(io.Discard, nil))).
+		WithBoardConfig(BoardConfig{SmartRecruiters: []string{"Grab"}})
+	r.tryLockFn = lock.tryLock
+	r.startRunFn = func(ctx context.Context, source string) (int64, error) { return 55, nil }
+	r.finishRunFn = func(ctx context.Context, runID int64, status string, fetched, new_, updated, skipped, failed int, errSummary *string) error {
+		gotStatus = status
+		gotFetched = fetched
+		gotNew = new_
+		gotSkipped = skipped
+		return nil
+	}
+	r.upsertFn = func(ctx context.Context, p store.JobPosting) (int64, bool, bool, error) {
+		return 1, true, true, nil
+	}
+	r.drainFn = func(ctx context.Context) error { return nil }
+	r.listKnownTSFn = func(ctx context.Context, source string) (map[string]time.Time, error) {
+		return map[string]time.Time{
+			"Grab:known-1": time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC),
+		}, nil
+	}
+	r.touchLastFn = func(ctx context.Context, source string, runID int64, sourceJobIDs []string) (int64, error) {
+		touchedSource = source
+		touchedRunID = runID
+		touchedJobIDs = append([]string(nil), sourceJobIDs...)
+		return int64(len(sourceJobIDs)), nil
+	}
+
+	if err := r.Run(context.Background(), []string{"smartrecruiters"}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if atomic.LoadInt32(&detailCalls) != 1 {
+		t.Errorf("detailCalls = %d, want 1 (only new-2 fetched)", detailCalls)
+	}
+	if touchedSource != "smartrecruiters" || touchedRunID != 55 || !slices.Equal(touchedJobIDs, []string{"Grab:known-1"}) {
+		t.Errorf("touchLastSeen = (%q, %d, %v), want (smartrecruiters, 55, [Grab:known-1])", touchedSource, touchedRunID, touchedJobIDs)
+	}
+	if gotStatus != "success" || gotFetched != 2 || gotNew != 1 || gotSkipped != 1 {
+		t.Errorf("finishRun = status=%q fetched=%d new=%d skipped=%d, want success/2/1/1", gotStatus, gotFetched, gotNew, gotSkipped)
 	}
 }

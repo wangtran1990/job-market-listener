@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "react-router";
 import type { FacetsResponse, WorkMode } from "../../api/types";
-import { WORK_MODE_LABELS } from "../../utils/format";
+import { getSourceLabel, WORK_MODE_LABELS } from "../../utils/format";
 
 interface JobFiltersProps {
   facets: FacetsResponse;
@@ -184,7 +184,7 @@ export function JobFilters({ facets, onChange }: JobFiltersProps) {
             <option value="">Tất cả</option>
             {sources.map((s) => (
               <option key={s} value={s}>
-                {s}
+                {getSourceLabel(s)}
               </option>
             ))}
           </select>

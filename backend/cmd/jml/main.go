@@ -145,7 +145,8 @@ func runServe(ctx context.Context) error {
 	)
 	if !cfg.WebOnly {
 		pip = buildPipeline(st, llmClient, embedClient, cfg, log)
-		crawlRun = runner.New(st, crawler.NewFetcher(crawler.WithRealBrowser(), crawler.WithLogger(log)), pip, scheduler.DefaultLockKey, log)
+		crawlRun = runner.New(st, crawler.NewFetcher(crawler.WithRealBrowser(), crawler.WithLogger(log)), pip, scheduler.DefaultLockKey, log).
+			WithBoardConfig(boardConfigFromCfg(cfg))
 		defer func() { _ = crawlRun.Close() }()
 
 		sched = scheduler.New(schedule, st, scheduler.DefaultLockKey, func(ctx context.Context) error {
@@ -202,6 +203,14 @@ func buildLLMClients(cfg config.Config) (chatClient, embedClient *llm.Client) {
 		embedClient = chatClient
 	}
 	return chatClient, embedClient
+}
+
+func boardConfigFromCfg(cfg config.Config) runner.BoardConfig {
+	return runner.BoardConfig{
+		Greenhouse:      cfg.GreenhouseBoards,
+		SmartRecruiters: cfg.SmartRecruitersBoards,
+		Ashby:           cfg.AshbyBoards,
+	}
 }
 
 func buildPipeline(st *store.Store, chatClient, embedClient *llm.Client, cfg config.Config, log *slog.Logger) *pipeline.Pipeline {
@@ -273,7 +282,8 @@ func runCrawl(ctx context.Context, args []string) error {
 	pip := buildPipeline(st, llmClient, embedClient, cfg, log)
 
 	fetcher := crawler.NewFetcher(crawler.WithRealBrowser(), crawler.WithMaxListPages(*maxPagesFlag), crawler.WithLogger(log))
-	crawlRun := runner.New(st, fetcher, pip, scheduler.DefaultLockKey, log)
+	crawlRun := runner.New(st, fetcher, pip, scheduler.DefaultLockKey, log).
+		WithBoardConfig(boardConfigFromCfg(cfg))
 	defer func() { _ = crawlRun.Close() }()
 
 	var sources []string
@@ -305,6 +315,7 @@ func runCrawl(ctx context.Context, args []string) error {
 func runReprocess(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("reprocess", flag.ContinueOnError)
 	sinceFlag := fs.String("since", "", "only reset postings last_seen_at >= RFC3339 timestamp")
+	deadOnlyFlag := fs.Bool("dead-only", false, "only retry dead/failed postings without touching done postings")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -327,7 +338,12 @@ func runReprocess(ctx context.Context, args []string) error {
 	}
 	defer st.Close()
 
-	n, err := st.ResetForReprocess(ctx, since)
+	var n int64
+	if *deadOnlyFlag {
+		n, err = st.RetryDead(ctx)
+	} else {
+		n, err = st.ResetForReprocess(ctx, since)
+	}
 	if err != nil {
 		return fmt.Errorf("reprocess: %w", err)
 	}

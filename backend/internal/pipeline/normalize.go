@@ -226,3 +226,159 @@ func asInt(v any) (int, bool) {
 }
 
 func ptrI64(v int64) *int64 { return &v }
+
+var vnCityDiacritics = strings.NewReplacer(
+	"à", "a", "á", "a", "ạ", "a", "ả", "a", "ã", "a", "ầ", "a", "ấ", "a", "ậ", "a", "ẩ", "a", "ẫ", "a",
+	"ằ", "a", "ắ", "a", "ặ", "a", "ẳ", "a", "ẵ", "a",
+	"â", "a", "ă", "a",
+	"đ", "d",
+	"è", "e", "é", "e", "ẹ", "e", "ẻ", "e", "ẽ", "e", "ề", "e", "ế", "e", "ệ", "e", "ể", "e", "ễ", "e", "ê", "e",
+	"ì", "i", "í", "i", "ị", "i", "ỉ", "i", "ĩ", "i",
+	"ò", "o", "ó", "o", "ọ", "o", "ỏ", "o", "õ", "o", "ồ", "o", "ố", "o", "ộ", "o", "ổ", "o", "ỗ", "o", "ờ", "o", "ớ", "o", "ợ", "o", "ở", "o", "ỡ", "o", "ô", "o", "ơ", "o",
+	"ù", "u", "ú", "u", "ụ", "u", "ủ", "u", "ũ", "u", "ừ", "u", "ứ", "u", "ự", "u", "ử", "u", "ữ", "u", "ư", "u",
+	"ỳ", "y", "ý", "y", "ỵ", "y", "ỷ", "y", "ỹ", "y",
+)
+
+var (
+	cityCountrySuffixRe = regexp.MustCompile(`(?i)(?:\s*[,/\-–—]\s*(?:viet\s*nam|việt\s*nam|vn)|\s*\(\s*(?:viet\s*nam|việt\s*nam|vn)\s*\))\s*$`)
+	punctToSpaceRe      = regexp.MustCompile(`[.,/\\\-–—_()\[\]:;]+`)
+)
+
+var cityAliases = map[string]string{
+	"ha noi":                "Hanoi",
+	"hanoi":                 "Hanoi",
+	"hn":                    "Hanoi",
+	"hanoi city":            "Hanoi",
+	"ha noi city":           "Hanoi",
+	"tp ha noi":             "Hanoi",
+	"thanh pho ha noi":      "Hanoi",
+	"ho chi minh":           "Ho Chi Minh",
+	"ho chi minh city":      "Ho Chi Minh",
+	"tp ho chi minh":        "Ho Chi Minh",
+	"thanh pho ho chi minh": "Ho Chi Minh",
+	"tp hcm":                "Ho Chi Minh",
+	"tphcm":                 "Ho Chi Minh",
+	"hcmc":                  "Ho Chi Minh",
+	"hcm":                   "Ho Chi Minh",
+	"sai gon":               "Ho Chi Minh",
+	"saigon":                "Ho Chi Minh",
+	"da nang":               "Da Nang",
+	"danang":                "Da Nang",
+	"da nang city":          "Da Nang",
+	"tp da nang":            "Da Nang",
+	"thanh pho da nang":     "Da Nang",
+	"can tho":               "Can Tho",
+	"cantho":                "Can Tho",
+	"tp can tho":            "Can Tho",
+	"hai phong":             "Hai Phong",
+	"haiphong":              "Hai Phong",
+	"tp hai phong":          "Hai Phong",
+	"bac ninh":              "Bac Ninh",
+	"binh duong":            "Binh Duong",
+	"dong nai":              "Dong Nai",
+	"hung yen":              "Hung Yen",
+	"hai duong":             "Hai Duong",
+	"quang ninh":            "Quang Ninh",
+	"phu tho":               "Phu Tho",
+	"ha nam":                "Ha Nam",
+	"soc trang":             "Soc Trang",
+	"nghe an":               "Nghe An",
+	"nha trang":             "Nha Trang",
+	"khanh hoa":             "Nha Trang",
+	"hue":                   "Hue",
+	"thua thien hue":        "Hue",
+	"remote":                "Remote",
+	"wfh":                   "Remote",
+	"work from home":        "Remote",
+}
+
+func foldASCIIKey(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = vnCityDiacritics.Replace(s)
+	s = punctToSpaceRe.ReplaceAllString(s, " ")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// NormalizeCity canonicalizes Vietnam city/province names and Remote markers into
+// consistent English labels (e.g. "Hà Nội" -> "Hanoi", "TP.HCM" -> "Ho Chi Minh").
+func NormalizeCity(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for {
+		next := strings.TrimSpace(cityCountrySuffixRe.ReplaceAllString(s, ""))
+		if next == s {
+			break
+		}
+		s = next
+	}
+	if s == "" {
+		return ""
+	}
+	key := foldASCIIKey(s)
+	if canonical, ok := cityAliases[key]; ok {
+		return canonical
+	}
+	return s
+}
+
+func hasWordToken(folded, tok string) bool {
+	if folded == "" || tok == "" {
+		return false
+	}
+	return strings.Contains(" "+folded+" ", " "+tok+" ")
+}
+
+// NormalizeLevel canonicalizes raw seniority labels into one of:
+// Intern, Fresher, Junior, Mid-level, Senior, Lead, Manager, Director.
+// Returns "" when raw does not match a recognized seniority level.
+func NormalizeLevel(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	key := foldASCIIKey(s)
+	switch key {
+	case "intern", "internship", "trainee", "thuc tap", "thuc tap sinh":
+		return "Intern"
+	case "fresher", "entry", "entry level", "graduate", "new grad", "moi ra truong":
+		return "Fresher"
+	case "junior", "jr", "associate":
+		return "Junior"
+	case "mid", "mid level", "middle", "intermediate", "experienced", "experienced non manager", "non manager", "nhan vien", "chuyen vien":
+		return "Mid-level"
+	case "senior", "sr", "expert", "specialist":
+		return "Senior"
+	case "lead", "tech lead", "technical lead", "team lead", "team leader", "leader", "staff", "principal", "architect", "truong nhom":
+		return "Lead"
+	case "manager", "engineering manager", "em", "head", "supervisor", "quan ly", "truong phong":
+		return "Manager"
+	case "director", "vp", "vice president", "c level", "cto", "cio", "ceo", "executive", "giam doc":
+		return "Director"
+	}
+
+	// Strip "non manager" before checking "manager" so "Senior (non-manager)" -> "Senior"
+	// and "Experienced (non-manager)" -> "Mid-level" rather than "Manager".
+	cleanKey := strings.Join(strings.Fields(strings.ReplaceAll(" "+key+" ", " non manager ", " ")), " ")
+
+	switch {
+	case hasWordToken(cleanKey, "intern") || hasWordToken(cleanKey, "internship") || hasWordToken(cleanKey, "thuc tap"):
+		return "Intern"
+	case hasWordToken(cleanKey, "fresher") || hasWordToken(cleanKey, "entry level") || hasWordToken(cleanKey, "new grad"):
+		return "Fresher"
+	case hasWordToken(cleanKey, "director") || hasWordToken(cleanKey, "vice president") || hasWordToken(cleanKey, "c level") || hasWordToken(cleanKey, "executive") || hasWordToken(cleanKey, "vp"):
+		return "Director"
+	case hasWordToken(cleanKey, "manager") || hasWordToken(cleanKey, "supervisor") || hasWordToken(cleanKey, "head") || hasWordToken(cleanKey, "em"):
+		return "Manager"
+	case hasWordToken(cleanKey, "lead") || hasWordToken(cleanKey, "leader") || hasWordToken(cleanKey, "principal") || hasWordToken(cleanKey, "staff"):
+		return "Lead"
+	case hasWordToken(cleanKey, "senior") || hasWordToken(cleanKey, "sr"):
+		return "Senior"
+	case hasWordToken(cleanKey, "mid") || hasWordToken(cleanKey, "middle") || hasWordToken(cleanKey, "mid level") || hasWordToken(cleanKey, "intermediate") || hasWordToken(cleanKey, "experienced"):
+		return "Mid-level"
+	case hasWordToken(cleanKey, "junior") || hasWordToken(cleanKey, "jr"):
+		return "Junior"
+	}
+	return ""
+}

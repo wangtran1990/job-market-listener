@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { useJobDetail } from "../../api/queries";
-import { formatSalaryVND, formatWorkMode } from "../../utils/format";
+import { formatSalaryVND, formatWorkMode, getSourceLabel } from "../../utils/format";
 import { getSafeExternalUrl } from "../../utils/url";
 
 interface JobDetailDrawerProps {
@@ -146,7 +146,9 @@ export function JobDetailDrawer({
                 {sources.length > 0 && (
                   <div className="meta-item">
                     <span className="meta__label">Nguồn</span>
-                    <span className="meta__value">{sources.join(", ")}</span>
+                    <span className="meta__value">
+                      {sources.map(getSourceLabel).join(", ")}
+                    </span>
                   </div>
                 )}
               </div>
@@ -196,7 +198,7 @@ export function JobDetailDrawer({
                           rel="noopener noreferrer"
                           className="source-link"
                         >
-                          {sl.source} → Mở trang gốc
+                          {getSourceLabel(sl.source)} → Mở trang gốc
                         </a>
                       </li>
                     ))}

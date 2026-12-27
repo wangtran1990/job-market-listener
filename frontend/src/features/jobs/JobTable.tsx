@@ -1,5 +1,5 @@
 import type { JobSummaryDTO } from "../../api/types";
-import { formatSalaryVND, formatWorkMode } from "../../utils/format";
+import { formatSalaryVND, formatWorkMode, getSourceLabel } from "../../utils/format";
 
 interface JobTableProps {
   items: JobSummaryDTO[];
@@ -58,7 +58,7 @@ export function JobTable({
               const metaParts = [
                 job.role,
                 job.level,
-                sources.length > 0 ? sources.join(", ") : null,
+                sources.length > 0 ? sources.map(getSourceLabel).join(", ") : null,
               ].filter(Boolean);
 
               return (
