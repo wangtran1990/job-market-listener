@@ -418,6 +418,9 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 func TestCrawlRunnerSmartRecruitersSkipKnownAndTouch(t *testing.T) {
 	lock := &testLock{}
+	knownDay := time.Now().UTC().AddDate(0, 0, -5).Truncate(time.Second)
+	newDay := time.Now().UTC().AddDate(0, 0, -1).Truncate(time.Second)
+
 	var detailCalls int32
 	client := &http.Client{
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -432,7 +435,7 @@ func TestCrawlRunnerSmartRecruitersSkipKnownAndTouch(t *testing.T) {
 							"id": "known-1",
 							"name": "Senior Go Engineer",
 							"ref": "https://api.smartrecruiters.com/v1/companies/Grab/postings/known-1",
-							"releasedDate": "2026-12-20T10:00:00Z",
+							"releasedDate": "` + knownDay.Format(time.RFC3339) + `",
 							"location": {"city": "Ho Chi Minh", "country": "vn"},
 							"company": {"name": "Grab"},
 							"department": {"label": "Engineering"}
@@ -441,7 +444,7 @@ func TestCrawlRunnerSmartRecruitersSkipKnownAndTouch(t *testing.T) {
 							"id": "new-2",
 							"name": "Staff Backend Engineer",
 							"ref": "https://api.smartrecruiters.com/v1/companies/Grab/postings/new-2",
-							"releasedDate": "2026-12-25T10:00:00Z",
+							"releasedDate": "` + newDay.Format(time.RFC3339) + `",
 							"location": {"city": "Ho Chi Minh", "country": "vn"},
 							"company": {"name": "Grab"},
 							"department": {"label": "Engineering"}
@@ -495,7 +498,7 @@ func TestCrawlRunnerSmartRecruitersSkipKnownAndTouch(t *testing.T) {
 	r.drainFn = func(ctx context.Context) error { return nil }
 	r.listKnownTSFn = func(ctx context.Context, source string) (map[string]time.Time, error) {
 		return map[string]time.Time{
-			"Grab:known-1": time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC),
+			"Grab:known-1": knownDay,
 		}, nil
 	}
 	r.touchLastFn = func(ctx context.Context, source string, runID int64, sourceJobIDs []string) (int64, error) {

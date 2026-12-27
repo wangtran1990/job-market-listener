@@ -459,3 +459,22 @@ func TestFetcherJSONAndPostJSON(t *testing.T) {
 		t.Errorf("expected WARN log from doJSON, got: %s", logBuf.String())
 	}
 }
+
+func TestFetcherJSONOversizedBodyReturnsExplicitError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		chunk := bytes.Repeat([]byte("a"), 64*1024)
+		for written := 0; written <= (10<<20)+64*1024; written += len(chunk) {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	f := NewFetcher(WithClient(srv.Client()), WithDelays(0, 0), WithLogger(slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))))
+	_, err := f.FetchJSON(context.Background(), srv.URL+"/huge", nil)
+	if err == nil || !strings.Contains(err.Error(), "exceeded 10485760 byte limit") {
+		t.Fatalf("FetchJSON huge err = %v, want explicit 10 MiB limit error", err)
+	}
+}

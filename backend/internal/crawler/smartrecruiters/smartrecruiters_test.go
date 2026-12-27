@@ -14,6 +14,9 @@ import (
 )
 
 func TestAdapterCrawlSkipsKnownDetailAndBlocksOffHostRef(t *testing.T) {
+	recentNew := time.Now().UTC().AddDate(0, 0, -2).Format(time.RFC3339)
+	recentKnown := time.Now().UTC().AddDate(0, 0, -5).Format(time.RFC3339)
+
 	var detailCalls []string
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -23,7 +26,7 @@ func TestAdapterCrawlSkipsKnownDetailAndBlocksOffHostRef(t *testing.T) {
 				t.Errorf("expected country=vn query param, got %q", r.URL.RawQuery)
 			}
 			_, _ = w.Write([]byte(`{
-				"totalFound": 4,
+				"totalFound": 5,
 				"offset": 0,
 				"limit": 100,
 				"content": [
@@ -31,7 +34,7 @@ func TestAdapterCrawlSkipsKnownDetailAndBlocksOffHostRef(t *testing.T) {
 						"id": "job-new-1",
 						"name": "Senior Backend Engineer (Go)",
 						"ref": "` + srv.URL + `/v1/companies/Grab/postings/job-new-1",
-						"releasedDate": "2026-12-22T10:00:00Z",
+						"releasedDate": "` + recentNew + `",
 						"location": {"city": "Ho Chi Minh", "country": "vn", "hybrid": true},
 						"company": {"name": "Grab"},
 						"department": {"label": "Engineering"},
@@ -41,7 +44,7 @@ func TestAdapterCrawlSkipsKnownDetailAndBlocksOffHostRef(t *testing.T) {
 						"id": "job-known-2",
 						"name": "Staff Data Engineer",
 						"ref": "` + srv.URL + `/v1/companies/Grab/postings/job-known-2",
-						"releasedDate": "2026-12-20T10:00:00Z",
+						"releasedDate": "` + recentKnown + `",
 						"location": {"city": "Ho Chi Minh", "country": "vn"},
 						"company": {"name": "Grab"},
 						"department": {"label": "Data"}
@@ -50,7 +53,7 @@ func TestAdapterCrawlSkipsKnownDetailAndBlocksOffHostRef(t *testing.T) {
 						"id": "job-nonit-3",
 						"name": "GrabFood Driver Partner",
 						"ref": "` + srv.URL + `/v1/companies/Grab/postings/job-nonit-3",
-						"releasedDate": "2026-12-22T10:00:00Z",
+						"releasedDate": "` + recentNew + `",
 						"location": {"city": "Ho Chi Minh", "country": "vn"},
 						"company": {"name": "Grab"},
 						"department": {"label": "Operations"}
@@ -59,10 +62,19 @@ func TestAdapterCrawlSkipsKnownDetailAndBlocksOffHostRef(t *testing.T) {
 						"id": "job-ssrf-4",
 						"name": "Cloud Security Engineer",
 						"ref": "https://evil.example.com/v1/steal",
-						"releasedDate": "2026-12-22T10:00:00Z",
+						"releasedDate": "` + recentNew + `",
 						"location": {"city": "Hanoi", "country": "vn"},
 						"company": {"name": "Grab"},
 						"department": {"label": "Security"}
+					},
+					{
+						"id": "job-zombie-5",
+						"name": "Senior Java Engineer",
+						"ref": "` + srv.URL + `/v1/companies/Grab/postings/job-zombie-5",
+						"releasedDate": "2019-06-15T10:00:00Z",
+						"location": {"city": "Ho Chi Minh", "country": "vn"},
+						"company": {"name": "Grab"},
+						"department": {"label": "Engineering"}
 					}
 				]
 			}`))
@@ -113,7 +125,7 @@ func TestAdapterCrawlSkipsKnownDetailAndBlocksOffHostRef(t *testing.T) {
 	}
 
 	if len(detailCalls) != 1 || detailCalls[0] != "/v1/companies/Grab/postings/job-new-1" {
-		t.Fatalf("detailCalls = %v, want only job-new-1 (known/non-IT/SSRF skipped before detail fetch)", detailCalls)
+		t.Fatalf("detailCalls = %v, want only job-new-1 (known/non-IT/SSRF/zombie skipped before detail fetch)", detailCalls)
 	}
 	if len(skippedIDs) != 1 || skippedIDs[0] != "Grab:job-known-2" {
 		t.Fatalf("skippedIDs = %v, want [Grab:job-known-2]", skippedIDs)

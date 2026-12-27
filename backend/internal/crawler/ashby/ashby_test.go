@@ -8,11 +8,15 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"job-market-listener/backend/internal/crawler"
 )
 
 func TestAdapterCrawlFiltersSecondaryLocationsAndEscapesSpaceSlug(t *testing.T) {
+	recent1 := time.Now().UTC().AddDate(0, 0, -4).Format(time.RFC3339)
+	recent2 := time.Now().UTC().AddDate(0, 0, -2).Format(time.RFC3339)
+
 	var sawEscapedPath bool
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -33,7 +37,7 @@ func TestAdapterCrawlFiltersSecondaryLocationsAndEscapesSpaceSlug(t *testing.T) 
 						"isRemote": true,
 						"workplaceType": "Remote",
 						"isListed": true,
-						"publishedAt": "2026-12-23T06:00:00Z",
+						"publishedAt": "` + recent1 + `",
 						"jobUrl": "https://evil.example.com/override",
 						"descriptionPlain": "Build modern dbt and Snowflake pipelines",
 						"compensation": {"compensationTierSummary": "$3,000 - $4,500 USD"}
@@ -44,6 +48,7 @@ func TestAdapterCrawlFiltersSecondaryLocationsAndEscapesSpaceSlug(t *testing.T) 
 						"department": "Engineering",
 						"location": "Hanoi, Vietnam",
 						"isListed": false,
+						"publishedAt": "` + recent1 + `",
 						"descriptionPlain": "Should be skipped"
 					},
 					{
@@ -51,7 +56,7 @@ func TestAdapterCrawlFiltersSecondaryLocationsAndEscapesSpaceSlug(t *testing.T) 
 						"title": "Platform SRE",
 						"department": "Infrastructure",
 						"location": "Hanoi, Vietnam",
-						"publishedAt": "2026-12-24T06:00:00Z",
+						"publishedAt": "` + recent2 + `",
 						"jobUrl": "` + srv.URL + `/Infinite%20Lambda/uuid-3",
 						"descriptionHtml": "<p>Operate <b>Kubernetes</b> clusters</p>"
 					},
@@ -60,7 +65,16 @@ func TestAdapterCrawlFiltersSecondaryLocationsAndEscapesSpaceSlug(t *testing.T) 
 						"title": "Marketing Specialist",
 						"department": "Marketing",
 						"location": "Ho Chi Minh City, Vietnam",
+						"publishedAt": "` + recent2 + `",
 						"descriptionPlain": "Non-IT"
+					},
+					{
+						"id": "uuid-5",
+						"title": "Stale Backend Engineer",
+						"department": "Engineering",
+						"location": "Ho Chi Minh City, Vietnam",
+						"publishedAt": "2022-05-01T00:00:00Z",
+						"descriptionPlain": "Old posting >180d"
 					}
 				]
 			}`))

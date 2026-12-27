@@ -3,6 +3,7 @@ package crawler
 import (
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestIsVietnamLocation(t *testing.T) {
@@ -114,6 +115,9 @@ func TestIsITRole(t *testing.T) {
 		{"Technical Recruiter", "Engineering", false},
 		{"Talent Acquisition Specialist", "People", false},
 		{"Sales Executive", "Commercial", false},
+		{"Sales Development Representative", "SAP", false},
+		{"Academic Partnerships Specialist", "SAP", false},
+		{"Territory Ecosystem Manager", "SAP", false},
 		{"Business Development Manager", "Growth", false},
 		{"Marketing Manager", "Marketing", false},
 		{"Customer Service Representative", "Support", false},
@@ -147,5 +151,36 @@ func TestParseBoardListAndTruncateRunes(t *testing.T) {
 	}
 	if got := TruncateRunes("abc", 0); got != "" {
 		t.Errorf("TruncateRunes zero = %q, want empty", got)
+	}
+}
+
+func TestIsRecentPostingAt(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	recent := now.Add(-10 * 24 * time.Hour)
+	exactBoundary := now.Add(-DefaultMaxATSPostingAge)
+	justPast := now.Add(-DefaultMaxATSPostingAge - time.Second)
+	zombie2019 := time.Date(2019, 5, 1, 0, 0, 0, 0, time.UTC)
+	zombie2022 := time.Date(2022, 3, 15, 0, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name   string
+		posted *time.Time
+		maxAge time.Duration
+		want   bool
+	}{
+		{"nil timestamp allowed", nil, DefaultMaxATSPostingAge, true},
+		{"non-positive maxAge disables check", &zombie2019, 0, true},
+		{"recent 10d", &recent, DefaultMaxATSPostingAge, true},
+		{"exact 180d boundary", &exactBoundary, DefaultMaxATSPostingAge, true},
+		{"just past 180d", &justPast, DefaultMaxATSPostingAge, false},
+		{"stale 2019 zombie", &zombie2019, DefaultMaxATSPostingAge, false},
+		{"stale 2022 zombie", &zombie2022, DefaultMaxATSPostingAge, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsRecentPostingAt(tc.posted, now, tc.maxAge); got != tc.want {
+				t.Errorf("IsRecentPostingAt = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

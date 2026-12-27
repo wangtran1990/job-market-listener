@@ -26,8 +26,6 @@ const (
 
 // DefaultBoards is the curated list of Vietnam IT Ashby job board names.
 var DefaultBoards = []string{
-	"bjakcareer",
-	"doit",
 	"beyondsoft",
 	"anyone-ai",
 	"Infinite Lambda",
@@ -37,8 +35,6 @@ var DefaultBoards = []string{
 }
 
 var boardDisplayNames = map[string]string{
-	"bjakcareer":          "Bjak",
-	"doit":                "DoiT",
 	"beyondsoft":          "Beyondsoft",
 	"anyone-ai":           "Anyone AI",
 	"infinite lambda":     "Infinite Lambda",
@@ -227,6 +223,12 @@ func (a *Adapter) crawlBoard(ctx context.Context, slug string, seen map[string]s
 			city = "Remote"
 		}
 
+		postedAt := parseRFC3339(j.PublishedAt)
+		if !crawler.IsRecentPosting(postedAt, crawler.DefaultMaxATSPostingAge) {
+			skipped++
+			continue
+		}
+
 		rawJob := crawler.RawJob{
 			Source:      name,
 			SourceJobID: sourceJobID,
@@ -235,7 +237,7 @@ func (a *Adapter) crawlBoard(ctx context.Context, slug string, seen map[string]s
 			CompanyRaw:  company,
 			City:        city,
 			Body:        buildBody(j, company, matchedLoc),
-			PostedAt:    parseRFC3339(j.PublishedAt),
+			PostedAt:    postedAt,
 		}
 		known, eerr := emit(rawJob)
 		if eerr != nil {
