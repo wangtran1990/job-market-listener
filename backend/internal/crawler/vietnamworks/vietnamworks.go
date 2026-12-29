@@ -171,7 +171,6 @@ func (a *Adapter) Crawl(ctx context.Context, emit func(crawler.RawJob) (known bo
 		}
 
 		pageUnseen := 0
-		pageKnown := 0
 		for _, item := range resp.Data {
 			rawJob, ok := convertJob(item, a.webBaseURL)
 			if !ok {
@@ -182,18 +181,14 @@ func (a *Adapter) Crawl(ctx context.Context, emit func(crawler.RawJob) (known bo
 			}
 			seen[rawJob.SourceJobID] = struct{}{}
 			pageUnseen++
-			known, err := emit(rawJob)
-			if err != nil {
+			// VietnamWorks pins priority/sponsored jobs to early pages regardless of sort order,
+			// so we must NOT stop on an all-known page; unchanged jobs are already skipped
+			// cheaply by content_hash in the runner.
+			if _, err := emit(rawJob); err != nil {
 				return err
-			}
-			if known {
-				pageKnown++
 			}
 		}
 		if pageUnseen == 0 {
-			break
-		}
-		if pageKnown == pageUnseen {
 			break
 		}
 		if resp.Meta.NbPages > 0 && page+1 >= resp.Meta.NbPages {
