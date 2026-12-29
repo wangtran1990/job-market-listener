@@ -177,8 +177,101 @@ func TestAdapterCrawlRequestPayloadAndPagination(t *testing.T) {
 	}
 }
 
-func TestAdapterCrawlEarlyStopKnownAndDuplicatePage(t *testing.T) {
-	t.Run("stops on all known page", func(t *testing.T) {
+func TestAdapterCrawlPaginationStopsAndKnownPages(t *testing.T) {
+	t.Run("continues past all-known pinned page 0 until nbPages", func(t *testing.T) {
+		var seenPages []int
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req searchRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			seenPages = append(seenPages, req.Page)
+			switch req.Page {
+			case 0:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"meta": map[string]any{"code": 200, "nbPages": 3, "page": 0},
+					"data": []map[string]any{
+						{"jobId": 101, "jobTitle": "Pinned Job A", "jobUrl": srv.URL + "/pinned-101-jv", "companyName": "VNG"},
+						{"jobId": 102, "jobTitle": "Pinned Job B", "jobUrl": srv.URL + "/pinned-102-jv", "companyName": "FPT"},
+					},
+				})
+			case 1:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"meta": map[string]any{"code": 200, "nbPages": 3, "page": 1},
+					"data": []map[string]any{
+						{"jobId": 201, "jobTitle": "Fresh Go Dev", "jobUrl": srv.URL + "/fresh-201-jv", "companyName": "MoMo"},
+					},
+				})
+			case 2:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"meta": map[string]any{"code": 200, "nbPages": 3, "page": 2},
+					"data": []map[string]any{
+						{"jobId": 301, "jobTitle": "Fresh SRE", "jobUrl": srv.URL + "/fresh-301-jv", "companyName": "Tiki"},
+					},
+				})
+			default:
+				t.Errorf("unexpected page %d beyond nbPages=3", req.Page)
+				_ = json.NewEncoder(w).Encode(map[string]any{"meta": map[string]any{"code": 200}, "data": []any{}})
+			}
+		}))
+		defer srv.Close()
+
+		f := crawler.NewFetcher(crawler.WithClient(srv.Client()), crawler.WithDelays(0, 0), crawler.WithMaxListPages(5))
+		a := New(f)
+		a.apiURL = srv.URL
+		a.webBaseURL = srv.URL
+
+		var emittedIDs []string
+		err := a.Crawl(context.Background(), func(rj crawler.RawJob) (bool, error) {
+			emittedIDs = append(emittedIDs, rj.SourceJobID)
+			// Page 0 postings are 100% known (pinned priority jobs); pages 1-2 have new postings.
+			return rj.SourceJobID == "101" || rj.SourceJobID == "102", nil
+		})
+		if err != nil {
+			t.Fatalf("Crawl: %v", err)
+		}
+		if len(seenPages) != 3 || seenPages[0] != 0 || seenPages[1] != 1 || seenPages[2] != 2 {
+			t.Fatalf("seenPages = %v, want [0 1 2]", seenPages)
+		}
+		if strings.Join(emittedIDs, ",") != "101,102,201,301" {
+			t.Fatalf("emittedIDs = %v, want [101 102 201 301]", emittedIDs)
+		}
+	})
+
+	t.Run("respects maxPages bound when all pages are known", func(t *testing.T) {
+		var calls int
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req searchRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			calls++
+			id := 1000 + req.Page
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"meta": map[string]any{"code": 200, "nbPages": 10, "page": req.Page},
+				"data": []map[string]any{
+					{"jobId": id, "jobTitle": "Known Job", "jobUrl": srv.URL + "/known-jv", "companyName": "VNG"},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		f := crawler.NewFetcher(crawler.WithClient(srv.Client()), crawler.WithDelays(0, 0), crawler.WithMaxListPages(3))
+		a := New(f)
+		a.apiURL = srv.URL
+		a.webBaseURL = srv.URL
+
+		var count int
+		if err := a.Crawl(context.Background(), func(rj crawler.RawJob) (bool, error) {
+			count++
+			return true, nil
+		}); err != nil {
+			t.Fatalf("Crawl: %v", err)
+		}
+		if calls != 3 || count != 3 {
+			t.Fatalf("calls=%d count=%d, want 3/3", calls, count)
+		}
+	})
+
+	t.Run("stops on duplicate page (pageUnseen == 0)", func(t *testing.T) {
 		var calls int
 		var srv *httptest.Server
 		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -197,23 +290,38 @@ func TestAdapterCrawlEarlyStopKnownAndDuplicatePage(t *testing.T) {
 		a.apiURL = srv.URL
 		a.webBaseURL = srv.URL
 
-		if err := a.Crawl(context.Background(), func(rj crawler.RawJob) (bool, error) { return true, nil }); err != nil {
+		var count int
+		if err := a.Crawl(context.Background(), func(rj crawler.RawJob) (bool, error) {
+			count++
+			return false, nil
+		}); err != nil {
 			t.Fatalf("Crawl: %v", err)
 		}
-		if calls != 1 {
-			t.Fatalf("calls = %d, want 1 (early stop when all known)", calls)
+		if count != 1 || calls != 2 {
+			t.Fatalf("count=%d calls=%d, want 1/2", count, calls)
 		}
 	})
 
-	t.Run("stops on duplicate page", func(t *testing.T) {
+	t.Run("stops on all-anonymous page (pageUnseen == 0)", func(t *testing.T) {
 		var calls int
 		var srv *httptest.Server
 		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req searchRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
 			calls++
+			if req.Page == 0 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"meta": map[string]any{"code": 200, "nbPages": 10},
+					"data": []map[string]any{
+						{"jobId": 1, "jobTitle": "Go Dev", "jobUrl": srv.URL + "/go-1-jv", "companyName": "VNG"},
+					},
+				})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"meta": map[string]any{"code": 200, "nbPages": 10},
 				"data": []map[string]any{
-					{"jobId": 1, "jobTitle": "Go Dev", "jobUrl": srv.URL + "/go-1-jv", "companyName": "VNG"},
+					{"jobId": 2, "jobTitle": "Anon Dev", "jobUrl": srv.URL + "/anon-2-jv", "companyName": "Hidden", "isAnonymous": true},
 				},
 			})
 		}))
