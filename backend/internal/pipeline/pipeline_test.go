@@ -168,6 +168,8 @@ type memStore struct {
 	tokensUsed    int64
 	usagePurposes []string
 	mergeCalls    int
+	createCalls   int
+	updateCalls   int
 	candidates    []store.DedupCandidate
 	lastDedupCity *string
 }
@@ -318,10 +320,39 @@ func (m *memStore) ops() storeOps {
 		createCanonical: func(ctx context.Context, c store.CanonicalJob, embedding []float32) (int64, error) {
 			m.mu.Lock()
 			defer m.mu.Unlock()
+			m.createCalls++
 			id := int64(len(m.canonicals) + 1)
 			c.ID = id
 			m.canonicals[id] = c
 			return id, nil
+		},
+		updateCanonical: func(ctx context.Context, id int64, c store.CanonicalJob, embedding []float32, lastSeen time.Time) (bool, int, error) {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			m.updateCalls++
+			existing, ok := m.canonicals[id]
+			if !ok {
+				return false, 0, nil
+			}
+			// Merge unique sources like the SQL query.
+			srcSet := map[string]struct{}{}
+			var mergedSources []string
+			for _, s := range existing.Sources {
+				if _, seen := srcSet[s]; !seen {
+					srcSet[s] = struct{}{}
+					mergedSources = append(mergedSources, s)
+				}
+			}
+			for _, s := range c.Sources {
+				if _, seen := srcSet[s]; !seen {
+					srcSet[s] = struct{}{}
+					mergedSources = append(mergedSources, s)
+				}
+			}
+			c.ID = id
+			c.Sources = mergedSources
+			m.canonicals[id] = c
+			return true, len(mergedSources), nil
 		},
 		mergeIntoCanonical: func(ctx context.Context, canonicalID int64, source string, skills []string, lastSeen time.Time) error {
 			m.mu.Lock()
@@ -786,5 +817,191 @@ func TestPipelineFloatExpYearsAndCityLevelNormalization(t *testing.T) {
 	}
 	if !foundHanoi {
 		t.Errorf("expected canonical for Data Lead with normalized fallback city Hanoi, got %+v", ms.canonicals)
+	}
+}
+
+func TestPipelineUpdateExistingCanonicalInPlace(t *testing.T) {
+	t.Run("single-source linked posting updates canonical in place with canonical_created", func(t *testing.T) {
+		ms := newMemStore()
+		ms.canonicals[42] = store.CanonicalJob{
+			ID:      42,
+			Title:   "Old Title",
+			Sources: []string{"vietnamworks"},
+		}
+		_, client := newFakeLLMServer(t)
+		p := newTestPipeline(ms, client, 1_000_000).WithWorkers(1)
+
+		cid := int64(42)
+		ms.AddPosting(store.JobPosting{
+			ID: 1, Source: "vietnamworks", SourceJobID: "1", CanonicalJobID: &cid,
+			RawTitle: "Updated Go Engineer", URL: "u1", URLNorm: "u1", ContentHash: "h2",
+			LastSeenAt: time.Now(), ExtractionStatus: "pending", DedupStatus: "pending",
+		})
+
+		if err := p.Run(context.Background()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if ms.updateCalls != 1 || ms.createCalls != 0 {
+			t.Fatalf("updateCalls=%d createCalls=%d, want 1/0", ms.updateCalls, ms.createCalls)
+		}
+		if ms.dedupStatusOf(1) != "canonical_created" {
+			t.Errorf("dedup_status = %q, want canonical_created", ms.dedupStatusOf(1))
+		}
+		if ms.canonicals[42].Title != "Updated Go Engineer" {
+			t.Errorf("canonical title = %q, want Updated Go Engineer", ms.canonicals[42].Title)
+		}
+		if len(ms.canonicals) != 1 {
+			t.Errorf("canonicals count = %d, want 1 (no orphan created)", len(ms.canonicals))
+		}
+	})
+
+	t.Run("multi-source linked posting updates canonical in place with linked status", func(t *testing.T) {
+		ms := newMemStore()
+		ms.canonicals[55] = store.CanonicalJob{
+			ID:      55,
+			Title:   "Old Shared Title",
+			Sources: []string{"vietnamworks", "topdev"},
+		}
+		_, client := newFakeLLMServer(t)
+		p := newTestPipeline(ms, client, 1_000_000).WithWorkers(1)
+
+		cid := int64(55)
+		ms.AddPosting(store.JobPosting{
+			ID: 2, Source: "vietnamworks", SourceJobID: "2", CanonicalJobID: &cid,
+			RawTitle: "Updated Shared Title", URL: "u2", URLNorm: "u2", ContentHash: "h2",
+			LastSeenAt: time.Now(), ExtractionStatus: "pending", DedupStatus: "pending",
+		})
+
+		if err := p.Run(context.Background()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if ms.updateCalls != 1 || ms.createCalls != 0 {
+			t.Fatalf("updateCalls=%d createCalls=%d, want 1/0", ms.updateCalls, ms.createCalls)
+		}
+		if ms.dedupStatusOf(2) != "linked" {
+			t.Errorf("dedup_status = %q, want linked (sourceCount=2)", ms.dedupStatusOf(2))
+		}
+		if len(ms.canonicals[55].Sources) != 2 {
+			t.Errorf("sources = %v, want 2 preserved sources", ms.canonicals[55].Sources)
+		}
+	})
+
+	t.Run("missing linked canonical falls back to createCanonical", func(t *testing.T) {
+		ms := newMemStore()
+		_, client := newFakeLLMServer(t)
+		p := newTestPipeline(ms, client, 1_000_000).WithWorkers(1)
+
+		missingID := int64(999)
+		ms.AddPosting(store.JobPosting{
+			ID: 3, Source: "topdev", SourceJobID: "3", CanonicalJobID: &missingID,
+			RawTitle: "Recovered Role", URL: "u3", URLNorm: "u3", ContentHash: "h3",
+			LastSeenAt: time.Now(), ExtractionStatus: "pending", DedupStatus: "pending",
+		})
+
+		if err := p.Run(context.Background()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if ms.updateCalls != 1 || ms.createCalls != 1 {
+			t.Fatalf("updateCalls=%d createCalls=%d, want 1/1 (fallback after missing canonical)", ms.updateCalls, ms.createCalls)
+		}
+		if ms.dedupStatusOf(3) != "canonical_created" {
+			t.Errorf("dedup_status = %q, want canonical_created", ms.dedupStatusOf(3))
+		}
+		if gotID := ms.dedupResults[3]; gotID == nil || *gotID != 1 {
+			t.Errorf("new canonical_id = %v, want 1", gotID)
+		}
+	})
+}
+
+func TestPipelineSalarySanitization(t *testing.T) {
+	tests := []struct {
+		name           string
+		llmJSON        string
+		wantCurrency   string
+		wantMinVND     *int64
+		wantMaxVND     *int64
+		wantMinCleared bool
+	}{
+		{
+			name:         "missing currency with >= 1M inferred as VND",
+			llmJSON:      `{"role":"Backend","level":"Mid-level","skills":["Go"],"salary_min":20000000,"salary_max":30000000,"salary_currency":null,"salary_period":"month","salary_negotiable":false,"city":"Hanoi","work_mode":"onsite","summary":"ok"}`,
+			wantCurrency: "VND",
+			wantMinVND:   ipr(20_000_000),
+			wantMaxVND:   ipr(30_000_000),
+		},
+		{
+			name:           "missing currency with ambiguous < 1M cleared and succeeds",
+			llmJSON:        `{"role":"Backend","level":"Senior","skills":["Go"],"salary_min":2000,"salary_max":3000,"salary_currency":null,"salary_period":"month","salary_negotiable":false,"city":"Hanoi","work_mode":"remote","summary":"ok"}`,
+			wantCurrency:   "",
+			wantMinCleared: true,
+		},
+		{
+			name:           "unsupported currency EUR cleared and succeeds",
+			llmJSON:        `{"role":"Backend","level":"Senior","skills":["Go"],"salary_min":4000,"salary_max":5000,"salary_currency":"EUR","salary_period":"month","salary_negotiable":false,"city":"Ho Chi Minh","work_mode":"hybrid","summary":"ok"}`,
+			wantCurrency:   "",
+			wantMinCleared: true,
+		},
+		{
+			name:         "lowercase vnd normalized",
+			llmJSON:      `{"role":"Backend","level":"Junior","skills":["Go"],"salary_min":15000000,"salary_max":18000000,"salary_currency":"vnd","salary_period":"month","salary_negotiable":false,"city":"Hanoi","work_mode":"onsite","summary":"ok"}`,
+			wantCurrency: "VND",
+			wantMinVND:   ipr(15_000_000),
+			wantMaxVND:   ipr(18_000_000),
+		},
+		{
+			name:         "dollar symbol normalized to USD",
+			llmJSON:      `{"role":"Backend","level":"Senior","skills":["Go"],"salary_min":2000,"salary_max":3000,"salary_currency":"$","salary_period":"month","salary_negotiable":false,"city":"Ho Chi Minh","work_mode":"hybrid","summary":"ok"}`,
+			wantCurrency: "USD",
+			wantMinVND:   ipr(51_000_000),
+			wantMaxVND:   ipr(76_500_000),
+		},
+		{
+			name:         "VND symbol VNĐ and inverted min > max swapped",
+			llmJSON:      `{"role":"Backend","level":"Mid-level","skills":["Go"],"salary_min":35000000,"salary_max":25000000,"salary_currency":"VNĐ","salary_period":"month","salary_negotiable":false,"city":"Da Nang","work_mode":"onsite","summary":"ok"}`,
+			wantCurrency: "VND",
+			wantMinVND:   ipr(25_000_000),
+			wantMaxVND:   ipr(35_000_000),
+		},
+		{
+			name:           "negative and zero salary bounds cleared",
+			llmJSON:        `{"role":"Backend","level":"Intern","skills":["Go"],"salary_min":-100,"salary_max":0,"salary_currency":"USD","salary_period":"month","salary_negotiable":true,"city":"Hanoi","work_mode":"onsite","summary":"ok"}`,
+			wantCurrency:   "",
+			wantMinCleared: true,
+		},
+	}
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := newMemStore()
+			fl, client := newFakeLLMServer(t)
+			fl.responses = []string{tc.llmJSON}
+			p := newTestPipeline(ms, client, 1_000_000).WithWorkers(1)
+
+			id := int64(i + 1)
+			ms.AddPosting(store.JobPosting{
+				ID: id, Source: "vietnamworks", SourceJobID: "s", RawTitle: "Go Dev",
+				URL: "u", URLNorm: "u", ContentHash: "h", LastSeenAt: time.Now(),
+				ExtractionStatus: "pending", DedupStatus: "pending",
+			})
+			if err := p.Run(context.Background()); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if ms.statusOf(id) != "done" || ms.dead[id] {
+				t.Fatalf("status=%q dead=%v, want done/false (must not die on salary edge case)", ms.statusOf(id), ms.dead[id])
+			}
+			m := ms.extracted[id]
+			if gotCur := strPtrDeref(m.SalaryCurrency); gotCur != tc.wantCurrency {
+				t.Errorf("SalaryCurrency = %q, want %q", gotCur, tc.wantCurrency)
+			}
+			if tc.wantMinCleared {
+				if m.SalaryMin != nil || m.SalaryMax != nil || m.SalaryMinVND != nil || m.SalaryMaxVND != nil {
+					t.Errorf("expected salary cleared, got min=%v max=%v minVND=%v maxVND=%v", m.SalaryMin, m.SalaryMax, m.SalaryMinVND, m.SalaryMaxVND)
+				}
+				return
+			}
+			if !eqI64(m.SalaryMinVND, tc.wantMinVND) || !eqI64(m.SalaryMaxVND, tc.wantMaxVND) {
+				t.Errorf("SalaryVND = (%v, %v), want (%v, %v)", derefI64(m.SalaryMinVND), derefI64(m.SalaryMaxVND), derefI64(tc.wantMinVND), derefI64(tc.wantMaxVND))
+			}
+		})
 	}
 }

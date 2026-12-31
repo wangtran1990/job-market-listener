@@ -253,6 +253,11 @@ func runPostCrawlMaintenance(ctx context.Context, st *store.Store, cfg config.Co
 			log.Info("pruned old crawl runs", "count", n, "retention_days", cfg.CrawlRunRetentionDays)
 		}
 	}
+	if n, err := st.PruneOrphanCanonicals(ctx); err != nil {
+		log.Warn("prune orphan canonical jobs failed", "error", err)
+	} else {
+		log.Info("pruned orphan canonical jobs", "count", n)
+	}
 }
 
 func runCrawl(ctx context.Context, args []string) error {

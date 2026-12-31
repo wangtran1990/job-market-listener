@@ -58,6 +58,7 @@ type storeOps struct {
 	markExtractFailed      func(ctx context.Context, id int64, errMsg string, maxAttempts int) error
 	findDedupCandidates    func(ctx context.Context, title string, embedding []float32, companyNorm string, city *string, postedAt *time.Time, excludeSource string) ([]store.DedupCandidate, error)
 	createCanonical        func(ctx context.Context, c store.CanonicalJob, embedding []float32) (int64, error)
+	updateCanonical        func(ctx context.Context, id int64, c store.CanonicalJob, embedding []float32, lastSeen time.Time) (bool, int, error)
 	mergeIntoCanonical     func(ctx context.Context, canonicalID int64, source string, skills []string, lastSeen time.Time) error
 	markDedupResult        func(ctx context.Context, postingID int64, canonicalID *int64, status string) error
 	getDedupDecision       func(ctx context.Context, postingID, canonicalID int64) (*store.DedupDecision, error)
@@ -77,6 +78,7 @@ func opsFromStore(st *store.Store) storeOps {
 		markExtractFailed:      st.MarkExtractFailed,
 		findDedupCandidates:    st.FindDedupCandidates,
 		createCanonical:        st.CreateCanonical,
+		updateCanonical:        st.UpdateCanonical,
 		mergeIntoCanonical:     st.MergeIntoCanonical,
 		markDedupResult:        st.MarkDedupResult,
 		getDedupDecision:       st.GetDedupDecision,
@@ -970,6 +972,33 @@ func pickCity(extracted, raw *string) *string {
 }
 
 func (p *Pipeline) dedupItem(ctx context.Context, cb *runCircuit, j store.JobPosting, companyNorm string, city *string, postedAt *time.Time, embedding []float32, skills []string) error {
+	if j.CanonicalJobID != nil && *j.CanonicalJobID > 0 && p.ops.updateCanonical != nil {
+		updated, sourceCount, err := p.ops.updateCanonical(ctx, *j.CanonicalJobID, p.buildCanonical(j, skills), embedding, j.LastSeenAt)
+		if err != nil {
+			return fmt.Errorf("update canonical: %w", err)
+		}
+		if updated {
+			status := "canonical_created"
+			if sourceCount > 1 {
+				status = "linked"
+			}
+			if err := p.ops.markDedupResult(ctx, j.ID, j.CanonicalJobID, status); err != nil {
+				return fmt.Errorf("mark dedup result: %w", err)
+			}
+			p.logger.Info("dedup decide",
+				"posting_id", j.ID,
+				"action", "update_existing",
+				"target", *j.CanonicalJobID,
+				"reason", "posting already linked to canonical",
+			)
+			return nil
+		}
+		p.logger.Warn("linked canonical missing; falling back to dedup",
+			"posting_id", j.ID,
+			"canonical_id", *j.CanonicalJobID,
+		)
+	}
+
 	candidates, err := p.ops.findDedupCandidates(ctx, j.RawTitle, embedding, companyNorm, city, postedAt, j.Source)
 	if err != nil {
 		return fmt.Errorf("find dedup candidates: %w", err)
@@ -1101,14 +1130,14 @@ func (p *Pipeline) tier3(ctx context.Context, cb *runCircuit, j store.JobPosting
 	return nil
 }
 
-func (p *Pipeline) createCanonical(ctx context.Context, j store.JobPosting, embedding []float32, skills []string) (int64, error) {
+func (p *Pipeline) buildCanonical(j store.JobPosting, skills []string) store.CanonicalJob {
 	m := j.ExtractedMetrics
 	if m == nil {
 		m = &store.ExtractedMetrics{}
 	}
 	city := pickCity(m.City, j.City)
 	embedModel := p.embedModel
-	c := store.CanonicalJob{
+	return store.CanonicalJob{
 		Title:             j.RawTitle,
 		CompanyRaw:        orEmpty(j.CompanyRaw),
 		CompanyNorm:       orEmpty(j.CompanyNorm),
@@ -1134,7 +1163,10 @@ func (p *Pipeline) createCanonical(ctx context.Context, j store.JobPosting, embe
 		EmbeddingModel:    &embedModel,
 		ExtractionVersion: p.version,
 	}
-	return p.ops.createCanonical(ctx, c, embedding)
+}
+
+func (p *Pipeline) createCanonical(ctx context.Context, j store.JobPosting, embedding []float32, skills []string) (int64, error) {
+	return p.ops.createCanonical(ctx, p.buildCanonical(j, skills), embedding)
 }
 
 func (p *Pipeline) fail(ctx context.Context, j store.JobPosting, stage, msg string) error {
@@ -1323,6 +1355,57 @@ func validateAndSanitizeMetrics(m *store.ExtractedMetrics) error {
 			m.Level = nil
 		} else {
 			m.Level = &lvl
+		}
+	}
+
+	sanitizeSalaryBound := func(p *float64) *float64 {
+		if p == nil || math.IsNaN(*p) || math.IsInf(*p, 0) || *p <= 0 {
+			return nil
+		}
+		return p
+	}
+	m.SalaryMin = sanitizeSalaryBound(m.SalaryMin)
+	m.SalaryMax = sanitizeSalaryBound(m.SalaryMax)
+	if m.SalaryMin != nil && m.SalaryMax != nil && *m.SalaryMin > *m.SalaryMax {
+		mn, mx := *m.SalaryMax, *m.SalaryMin
+		m.SalaryMin, m.SalaryMax = &mn, &mx
+	}
+
+	clearSalary := func() {
+		m.SalaryMin = nil
+		m.SalaryMax = nil
+		m.SalaryCurrency = nil
+		m.SalaryMinVND = nil
+		m.SalaryMaxVND = nil
+	}
+	if m.SalaryCurrency != nil && strings.TrimSpace(*m.SalaryCurrency) != "" {
+		norm := NormalizeSalaryCurrency(*m.SalaryCurrency)
+		if norm != "" {
+			m.SalaryCurrency = &norm
+		} else {
+			clearSalary()
+		}
+	} else {
+		m.SalaryCurrency = nil
+		if m.SalaryMin != nil || m.SalaryMax != nil {
+			hi := math.Max(float64Ptr(m.SalaryMin), float64Ptr(m.SalaryMax))
+			if hi >= 1_000_000 {
+				vnd := "VND"
+				m.SalaryCurrency = &vnd
+			} else {
+				clearSalary()
+			}
+		}
+	}
+	if m.SalaryMin == nil && m.SalaryMax == nil {
+		m.SalaryCurrency = nil
+	}
+	if m.SalaryPeriod != nil {
+		p := strings.ToLower(strings.TrimSpace(*m.SalaryPeriod))
+		if p == "" {
+			m.SalaryPeriod = nil
+		} else {
+			m.SalaryPeriod = &p
 		}
 	}
 
