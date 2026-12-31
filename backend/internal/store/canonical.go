@@ -143,6 +143,101 @@ WHERE id = $1
 	return nil
 }
 
+// UpdateCanonical updates an existing canonical job in place when a linked posting is
+// re-extracted after its content_hash changed, preserving cross-source metadata and
+// returning (false, 0, nil) if the canonical row no longer exists.
+func (s *Store) UpdateCanonical(ctx context.Context, id int64, c CanonicalJob, embedding []float32, lastSeen time.Time) (updated bool, sourceCount int, err error) {
+	skills := c.Skills
+	if skills == nil {
+		skills = []string{}
+	}
+	langReq := c.LanguageReq
+	if langReq == nil {
+		langReq = []string{}
+	}
+	sources := c.Sources
+	if sources == nil {
+		sources = []string{}
+	}
+	if lastSeen.IsZero() {
+		lastSeen = time.Now().UTC()
+	}
+	var vecParam any
+	if len(embedding) > 0 {
+		vecParam = pgvector.NewVector(embedding)
+	}
+
+	const q = `
+UPDATE canonical_jobs
+SET title              = $2,
+    company_raw        = $3,
+    company_norm       = $4,
+    role               = $5,
+    level              = $6,
+    skills             = CASE
+                           WHEN cardinality(COALESCE(sources, '{}')) > 1
+                           THEN ARRAY(SELECT DISTINCT x FROM unnest(COALESCE(skills, '{}') || COALESCE($7::TEXT[], '{}')) AS x WHERE x IS NOT NULL)
+                           ELSE $7::TEXT[]
+                         END,
+    salary_min         = $8,
+    salary_max         = $9,
+    salary_currency    = $10,
+    salary_negotiable  = $11,
+    salary_min_vnd     = $12,
+    salary_max_vnd     = $13,
+    city               = $14,
+    district           = $15,
+    work_mode          = $16,
+    exp_years_min      = $17,
+    exp_years_max      = $18,
+    language_req       = $19,
+    domain             = $20,
+    summary            = $21,
+    sources            = ARRAY(SELECT DISTINCT x FROM unnest(COALESCE(sources, '{}') || COALESCE($22::TEXT[], '{}')) AS x WHERE x IS NOT NULL),
+    posted_at          = COALESCE($23, posted_at),
+    embedding          = COALESCE($24::vector, embedding),
+    embedding_model    = COALESCE($25, embedding_model),
+    extraction_version = $26,
+    last_seen_at       = GREATEST(last_seen_at, first_seen_at, $27),
+    updated_at         = now()
+WHERE id = $1
+RETURNING cardinality(sources)
+`
+	err = s.pool.QueryRow(ctx, q,
+		id,
+		c.Title, c.CompanyRaw, c.CompanyNorm, c.Role, c.Level, skills,
+		c.SalaryMin, c.SalaryMax, c.SalaryCurrency, c.SalaryNegotiable,
+		c.SalaryMinVND, c.SalaryMaxVND, c.City, c.District, c.WorkMode,
+		c.ExpYearsMin, c.ExpYearsMax, langReq, c.Domain, c.Summary,
+		sources, c.PostedAt, vecParam, c.EmbeddingModel, c.ExtractionVersion, lastSeen,
+	).Scan(&sourceCount)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, 0, nil
+		}
+		return false, 0, fmt.Errorf("update canonical: %w", err)
+	}
+	return true, sourceCount, nil
+}
+
+// PruneOrphanCanonicals deletes canonical_jobs rows older than 1 minute that have no
+// referencing job_postings rows. Related dedup_decisions rows cascade cleanly.
+func (s *Store) PruneOrphanCanonicals(ctx context.Context) (int64, error) {
+	const q = `
+DELETE FROM canonical_jobs c
+WHERE c.created_at < NOW() - INTERVAL '1 minute'
+  AND NOT EXISTS (
+      SELECT 1 FROM job_postings jp
+      WHERE jp.canonical_job_id = c.id
+  )
+`
+	cmd, err := s.pool.Exec(ctx, q)
+	if err != nil {
+		return 0, fmt.Errorf("prune orphan canonicals: %w", err)
+	}
+	return cmd.RowsAffected(), nil
+}
+
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
 func escapeLikePattern(q string) string {

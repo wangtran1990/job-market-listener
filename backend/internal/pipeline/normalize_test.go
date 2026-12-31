@@ -261,3 +261,42 @@ func TestNormalizeLevel(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeSalaryCurrency(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"VND", "VND"},
+		{"vnd", "VND"},
+		{"VNĐ", "VND"},
+		{"vnđ", "VND"},
+		{"đ", "VND"},
+		{"Đ", "VND"},
+		{"dong", "VND"},
+		{"VN Dong", "VND"},
+		{"Vietnam Dong", "VND"},
+		{"VND/month", "VND"},
+		{"VND/thang", "VND"},
+		{"VND/tháng", "VND"},
+		{"USD", "USD"},
+		{"usd", "USD"},
+		{"$", "USD"},
+		{"US$", "USD"},
+		{"USD$", "USD"},
+		{"dollar", "USD"},
+		{"Dollars", "USD"},
+		{"USD/month", "USD"},
+		{"EUR", ""},
+		{"SGD", ""},
+		{"JPY", ""},
+		{"GBP", ""},
+	}
+	for _, tc := range tests {
+		if got := NormalizeSalaryCurrency(tc.in); got != tc.want {
+			t.Errorf("NormalizeSalaryCurrency(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

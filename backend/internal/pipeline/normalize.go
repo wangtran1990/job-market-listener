@@ -227,6 +227,23 @@ func asInt(v any) (int, bool) {
 
 func ptrI64(v int64) *int64 { return &v }
 
+// NormalizeSalaryCurrency canonicalizes common VND/USD currency strings and symbols
+// returned by LLMs. Unsupported currencies (e.g. EUR, SGD, JPY) and empty strings return "".
+func NormalizeSalaryCurrency(raw string) string {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	switch s {
+	case "VND", "VNĐ", "Đ", "DONG", "VN DONG", "VIETNAM DONG", "VND/MONTH", "VND/THANG", "VND/THÁNG":
+		return "VND"
+	case "USD", "$", "US$", "USD$", "DOLLAR", "DOLLARS", "USD/MONTH":
+		return "USD"
+	default:
+		return ""
+	}
+}
+
 var vnCityDiacritics = strings.NewReplacer(
 	"à", "a", "á", "a", "ạ", "a", "ả", "a", "ã", "a", "ầ", "a", "ấ", "a", "ậ", "a", "ẩ", "a", "ẫ", "a",
 	"ằ", "a", "ắ", "a", "ặ", "a", "ẳ", "a", "ẵ", "a",
